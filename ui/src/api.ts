@@ -24,6 +24,23 @@ export function clearToken(): void {
 }
 let memory: string | null = null;
 
+/** Downloads an API response as a file (the token is sent as a header, so a plain link cannot do it). */
+export async function download(path: string): Promise<void> {
+  const token = getToken();
+  let response: Response;
+  try { response = await fetch(path, { headers: token ? { authorization: `Bearer ${token}` } : {} }); }
+  catch { throw new ApiError(0, 'Cannot reach the engine. Check that the container is running.'); }
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new ApiError(response.status, typeof body.message === 'string' ? body.message : `Download failed (${response.status}).`);
+  }
+  const name = /filename="([^"]+)"/.exec(response.headers.get('content-disposition') ?? '')?.[1] ?? 'download';
+  const url = URL.createObjectURL(await response.blob());
+  const a = document.createElement('a');
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
@@ -52,7 +69,7 @@ export type RunAction = 'validate' | 'deploy' | 'observe' | 'inspect' | 'cleanup
 export interface RunStep { id: string; step: string; status: string; observedAt: string; summary: Record<string, unknown> }
 export interface Run { id: string; runLabel: string; projectId: string; workloadId: string; workload: string; planId: string; revision: string; context: string; state: string; detail: string | null; actions: RunAction[]; closed: boolean; createdAt: string; updatedAt: string; steps: RunStep[]; job: { id: string; state: string; progress: string | null } | null }
 export interface RunListItem { id: string; state: string; detail: string | null; workload: string; workloadId: string; projectId: string; projectName: string; createdAt: string; updatedAt: string }
-export interface Job { id: string; type: string; projectId: string | null; state: 'Queued' | 'Running' | 'Succeeded' | 'Failed'; attempts: number; progress: string | null; result: unknown; error: string | null; createdAt: string; updatedAt: string }
+export interface Job { id: string; type: string; projectId: string | null; state: 'Queued' | 'Running' | 'Succeeded' | 'Failed' | 'Paused'; attempts: number; progress: string | null; result: unknown; error: string | null; createdAt: string; updatedAt: string }
 export interface Workload { id: string; resource: string; kind: string; namespace: string; name: string; state: string; blockers: number; reviews: number; updatedAt: string; platform: string | null; platformDetected: string | null; platformOverride: 'app' | 'platform' | null }
 export interface WorkloadList { snapshotId: string | null; findingsBySeverity: Record<string, number>; estateFindings: number; items: Workload[] }
 export interface Finding { id: string; resource: string; severity: string; category: string; title: string; evidence: string; action: string; validation: string }

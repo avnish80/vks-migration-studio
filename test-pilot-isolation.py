@@ -45,6 +45,30 @@ class Isolation(base.Runner):
             return out
         result,_=self.deploy(validation=self.validation(),command=scaled)
         self.assertEqual(result['status'],'Failed');self.assertIn('single replica',result['error'])
+    def with_vs(self,vs,fail=False):
+        def command(ctx,args,body=None,timeout=60):
+            if args[:2]==['api-resources','-o']:return 'virtualservices.networking.istio.io\n'
+            if args[:2]==['get','virtualservices.networking.istio.io']:
+                self.assertIn('--all-namespaces',args)
+                if fail:raise r.KubectlError('forbidden','','Error from server (Forbidden)')
+                return json.dumps({'items':vs})
+            return self.with_items([])(ctx,args,body,timeout)
+        return command
+    def test_virtual_services_routing_to_the_pilot_block(self):
+        hosts=[('app','web'),('other','web.app.svc.cluster.local'),('other','web.app')]
+        for vs_ns,host in hosts:
+            vs={'kind':'VirtualService','metadata':{'name':'r','namespace':vs_ns},'spec':{'http':[{'route':[{'destination':{'host':host}}]}]}}
+            self.setUp();result,_=self.deploy(validation=self.validation(),command=self.with_vs([vs]))
+            self.assertEqual(result['status'],'Failed',host);self.assertIn('VirtualService %s/r routes mesh traffic'%vs_ns,result['error']);self.assertEqual(self.objects,{})
+        mirror={'kind':'VirtualService','metadata':{'name':'m','namespace':'app'},'spec':{'http':[{'route':[{'destination':{'host':'api'}}],'mirror':{'host':'web'}}]}}
+        self.setUp();result,_=self.deploy(validation=self.validation(),command=self.with_vs([mirror]));self.assertEqual(result['status'],'Failed')
+    def test_unrelated_virtual_services_allow_deploy(self):
+        vs=[{'kind':'VirtualService','metadata':{'name':'x','namespace':'other'},'spec':{'http':[{'route':[{'destination':{'host':'web'}}]}],'tcp':[{'route':[{'destination':{'host':'api.example.com'}}]}]}},
+            {'kind':'VirtualService','metadata':{'name':'y','namespace':'app'},'spec':{'http':'malformed','tls':[None]}}]
+        result,_=self.deploy(validation=self.validation(),command=self.with_vs(vs));self.assertEqual(result['status'],'Passed',result.get('error'))
+    def test_virtual_services_that_cannot_be_listed_fail_closed(self):
+        result,_=self.deploy(validation=self.validation(),command=self.with_vs([],fail=True))
+        self.assertEqual(result['status'],'Failed');self.assertIn('VirtualServices in all namespaces',result['error']);self.assertEqual(self.objects,{})
 for name in [n for n in dir(base.Runner) if n.startswith('test_')]:
     if name not in Isolation.__dict__:setattr(Isolation,name,None)  # run only the isolation cases here
 

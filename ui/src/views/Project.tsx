@@ -39,11 +39,11 @@ export function ProjectView({ id }: { id: string }) {
     for (const j of list) {
       const before = known.current.get(j.id);
       known.current.set(j.id, j.state);
-      const terminal = j.state === 'Succeeded' || j.state === 'Failed';
+      const terminal = j.state === 'Succeeded' || j.state === 'Failed' || j.state === 'Paused';
       if (!terminal || before === j.state || (before === undefined && j.updatedAt < mounted.current)) continue;
       finished = true;
       if (j.state === 'Failed') setError(j.error ?? 'The job failed.');
-      else setNotice('Inventory collected and analysed.');
+      else if (j.state === 'Succeeded') setNotice('Inventory collected and analysed.');   // a pause is shown in its own banner
     }
     setJobs(list);
     return finished;
@@ -119,6 +119,14 @@ export function ProjectView({ id }: { id: string }) {
       </section>
 
       {active.map(j => <div key={j.id} className="alert info" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {j.progress ?? 'Waiting to start…'}</div>)}
+      {jobs.filter(j => j.state === 'Paused').map(j => (
+        <div key={j.id} className="alert warn" role="status">
+          <div>
+            <strong>Collection paused.</strong> {j.error}
+            <div className="actions"><button className="btn outline small" disabled={busy} onClick={() => void act(() => api(`/api/jobs/${j.id}/resume`, { method: 'POST' }))}>Resume</button></div>
+          </div>
+        </div>
+      ))}
 
       {workloads && workloads.items.length === 0 && !active.length && (
         <div className="card empty">

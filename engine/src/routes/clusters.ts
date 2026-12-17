@@ -4,13 +4,14 @@ import type { Config } from '../config.js';
 import type { DB } from '../db/index.js';
 import { record } from '../audit.js';
 import { clusterUid, KubeError, listContexts } from '../kube.js';
+import type { JobRunner } from '../jobs.js';
 
 type Row = { id: string; context_name: string; name: string | null; role: 'source' | 'target'; observed_uid: string | null; last_seen_at: string | null; last_error: string | null; retired_at: string | null; created_at: string };
 const view = (c: Row & { pilot_context_name?: string | null }) => ({ id: c.id, contextName: c.context_name, name: c.name ?? c.context_name, role: c.role, clusterUid: c.observed_uid, pilotContextName: c.pilot_context_name ?? null, lastSeenAt: c.last_seen_at, lastError: c.last_error, createdAt: c.created_at });
 
 const kubeReply = (e: unknown) => e instanceof KubeError ? { status: e.reason === 'NoKubeconfig' || e.reason === 'NoKubectl' ? 503 : 502, body: { error: e.reason, message: e.message } } : undefined;
 
-export function clusterRoutes(app: FastifyInstance, db: DB, config: Config): void {
+export function clusterRoutes(app: FastifyInstance, db: DB, config: Config, jobs: JobRunner): void {
   app.get('/api/kube/contexts', async (_req, reply) => {
     try {
       const contexts = await listContexts(config);
@@ -61,6 +62,11 @@ export function clusterRoutes(app: FastifyInstance, db: DB, config: Config): voi
       update = { last_error: e.message };
     }
     await db.updateTable('clusters').set(update).where('id', '=', c.id).execute();
+    // The login works again: pick up collections that paused on it.
+    if (update.last_error === null) {
+      const paused = await db.selectFrom('jobs').select(['id', 'payload']).where('type', '=', 'collect').where('state', '=', 'Paused').where('payload', 'like', `%"clusterId":"${c.id}"%`).execute();
+      for (const j of paused) if ((JSON.parse(j.payload) as { clusterId?: string }).clusterId === c.id) await jobs.resume(j.id);
+    }
     return view({ ...c, ...update } as Row);
   });
 

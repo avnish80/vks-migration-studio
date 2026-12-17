@@ -47,6 +47,13 @@ function generate(raw,options={}){
  const cloudSA=Object.keys(sa?.metadata?.annotations||{}).some(k=>/eks.amazonaws.com|iam.gke.io|azure.workload/.test(k));
  if(cloudSA&&mappedSA===sourceSA)block('Cloud workload identity detected. Explicitly map a reviewed target service account and permissions.');
  need(`${ns}/ServiceAccount/${mappedSA}`,'Verify service account, token audiences and least-privilege permissions, including access to external services.');
+ const sourceMesh=E.mesh(items.find(r=>r.kind==='Namespace'&&r.metadata.name===ns),work.spec?.template?.metadata);
+ if(sourceMesh){
+  const targetNs=target?.items.find(r=>r.kind==='Namespace'&&r.metadata.name===ns),targetMesh=targetNs?E.mesh(targetNs,work.spec?.template?.metadata):null;
+  need(`${ns}/Namespace`,!target||!targetNs?`Mesh: the source runs in Istio (${sourceMesh.mode}). Check whether the target namespace is in a mesh; without one the pilot runs without mTLS, mesh authorization or mesh routing.`
+   :targetMesh?`Mesh: source and target namespace are both in Istio (source ${sourceMesh.mode}, target ${targetMesh.mode}). The pilot joins the target mesh: provide the AuthorizationPolicies, PeerAuthentications and DestinationRules it needs there.`
+   :`Mesh: the source runs in Istio (${sourceMesh.mode}) but the target namespace is not in a mesh. The pilot runs without mTLS, mesh authorization or mesh routing, so its result does not cover mesh behaviour.`);
+ }
  if(cloudSA&&mappedSA!==sourceSA&&!target?.items.some(r=>r.kind==='ServiceAccount'&&(r.metadata.namespace||'default')===ns&&r.metadata.name===mappedSA))block('Remapped cloud identity service account is not observed in the target inventory.');
  const sourceNS=items.find(r=>r.kind==='Namespace'&&r.metadata.name===ns);
  need('Namespace/'+ns,'Prepare destination namespace with equivalent admission labels, quotas, limits and effective isolation. Source labels: '+JSON.stringify(sourceNS?.metadata.labels||{}));

@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { Config } from './config.js';
 import type { Core } from './core.js';
 import type { DB } from './db/index.js';
-import { JobFailure, type JobHandler } from './jobs.js';
+import { JobFailure, JobPaused, type JobHandler } from './jobs.js';
 import { clusterUid, KubeError, kubeEnv } from './kube.js';
 import { inventoryClusterUid, InventoryError, storeSnapshot } from './inventory.js';
 
@@ -27,7 +27,13 @@ export function collectHandler(db: DB, core: Core, config: Config): JobHandler {
       await progress('Checking cluster identity');
       let uid: string;
       try { uid = await clusterUid(config, cluster.context_name); }
-      catch (e) { const message = e instanceof KubeError ? e.message : 'Could not reach the cluster.'; await setError(db, clusterId, message); throw new JobFailure(message); }
+      catch (e) {
+        const message = e instanceof KubeError ? e.message : 'Could not reach the cluster.';
+        await setError(db, clusterId, message);
+        // An expired or revoked login is fixed by a person, not by retrying: keep the job until then.
+        if (e instanceof KubeError && e.reason === 'Unauthorized') throw new JobPaused(loginPaused(cluster.context_name));
+        throw new JobFailure(message);
+      }
       if (cluster.observed_uid && uid !== cluster.observed_uid) {
         const message = `Context ${cluster.context_name} now points to a different cluster than when it was registered. Check the kubeconfig, then register it again.`;
         await setError(db, clusterId, message);
@@ -36,6 +42,11 @@ export function collectHandler(db: DB, core: Core, config: Config): JobHandler {
 
       await progress('Collecting inventory (read-only; large clusters take a few minutes)');
       const raw = await runCollector(config, cluster.context_name);
+      // A login that expires part-way leaves an incomplete inventory: keep nothing and wait for a new login.
+      if (collectionErrors(raw).some(e => e.reason === 'Unauthorized')) {
+        await setError(db, clusterId, 'The cluster stopped accepting the credentials during collection.');
+        throw new JobPaused(loginPaused(cluster.context_name));
+      }
       // Bind the snapshot to the cluster we checked, not to whatever the context points at now.
       const collectedUid = inventoryClusterUid(raw as never);
       if (!collectedUid) throw new JobFailure('The collection could not read the kube-system namespace, so it cannot be tied to this cluster. Check that the kubeconfig user can list namespaces.');
@@ -58,9 +69,18 @@ async function setError(db: DB, clusterId: string, message: string) {
   await db.updateTable('clusters').set({ last_error: message }).where('id', '=', clusterId).execute();
 }
 
+export function loginPaused(context: string): string {
+  return `Paused: the login for context ${context} was rejected (expired or revoked). Log in again and update the kubeconfig the engine reads, then resume. Checking the cluster on the Clusters page resumes it too.`;
+}
+
+function collectionErrors(raw: unknown): { resource?: string; reason?: string }[] {
+  const errors = (raw as { collection?: { errors?: unknown } })?.collection?.errors;
+  return Array.isArray(errors) ? errors.filter(e => e && typeof e === 'object') : [];
+}
+
 /** Explains an empty collection from the collector's own error categories. */
 function collectionProblem(raw: unknown): string | undefined {
-  const errors = (raw as { collection?: { errors?: { reason?: string }[] } })?.collection?.errors ?? [];
+  const errors = collectionErrors(raw);
   if (!errors.length) return undefined;
   const reasons = [...new Set(errors.map(e => e.reason).filter(Boolean))].slice(0, 3).join(', ');
   return `The collector could not read any resources (${reasons}). Check that the kubeconfig user can list resources in this cluster.`;

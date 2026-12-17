@@ -35,7 +35,7 @@ const call = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT', url: string, 
 async function waitForJob(id: string) {
   for (let i = 0; i < 200; i++) {
     const job = (await call('GET', `/api/jobs/${id}`)).json();
-    if (['Succeeded', 'Failed'].includes(job.state)) return job;
+    if (['Succeeded', 'Failed', 'Paused'].includes(job.state)) return job;
     await new Promise(r => setTimeout(r, 50));
   }
   throw new Error('job did not finish');
@@ -109,6 +109,47 @@ describe('inventory', () => {
     expect(blobs.some(b => zlib.gunzipSync(b.compressed).toString().includes('ENV_SECRET_VALUE'))).toBe(false);
     const audit = (await call('GET', '/api/audit')).json().items.map((a: { action: string }) => a.action);
     expect(audit).toEqual(expect.arrayContaining(['cluster.register', 'inventory.collect', 'inventory.store', 'job.collect.succeeded']));
+  });
+
+  it('pauses a collection when the login expires, and resumes it once the login works again', async () => {
+    await setup();
+    const pid = await project();
+    const src = (await register('lab-source', 'source')).json().id;
+    await call('PATCH', `/api/projects/${pid}/clusters`, { sourceClusterId: src });
+    fs.writeFileSync(path.join(kubeDir, 'lab-source.expired'), '');
+    const first = await call('POST', `/api/projects/${pid}/collect`, { side: 'source' });
+    let job = await waitForJob(first.json().jobId);
+    expect(job.state).toBe('Paused');
+    expect(job.error).toContain('login for context lab-source was rejected');
+    expect((await call('GET', '/api/clusters')).json().items.find((c: { id: string }) => c.id === src).lastError).toBeTruthy();
+    // Collecting again resumes the paused job rather than starting another one.
+    const again = await call('POST', `/api/projects/${pid}/collect`, { side: 'source' });
+    expect(again.statusCode).toBe(202);
+    expect(again.json()).toMatchObject({ jobId: job.id, resumed: true });
+    expect((await waitForJob(job.id)).state).toBe('Paused');
+    // A successful cluster check after a new login resumes it.
+    fs.rmSync(path.join(kubeDir, 'lab-source.expired'));
+    expect((await call('POST', `/api/clusters/${src}/check`)).json().lastError).toBeNull();
+    job = await waitForJob(job.id);
+    expect(job.state, job.error).toBe('Succeeded');
+    expect((await call('POST', `/api/jobs/${job.id}/resume`)).statusCode).toBe(409);
+    const audit = (await call('GET', '/api/audit?limit=50')).json().items.map((a: { action: string }) => a.action);
+    expect(audit).toEqual(expect.arrayContaining(['job.collect.paused', 'job.resumed']));
+  });
+
+  it('keeps nothing from a collection during which the login expired', async () => {
+    await setup();
+    const pid = await project();
+    const src = (await register('lab-source', 'source')).json().id;
+    await call('PATCH', `/api/projects/${pid}/clusters`, { sourceClusterId: src });
+    fs.writeFileSync(path.join(kubeDir, 'lab-source.expires-mid'), '');
+    const job = await waitForJob((await call('POST', `/api/projects/${pid}/collect`, { side: 'source' })).json().jobId);
+    expect(job.state).toBe('Paused');
+    expect((await call('GET', `/api/projects/${pid}/snapshots`)).json().items).toHaveLength(0);
+    fs.rmSync(path.join(kubeDir, 'lab-source.expires-mid'));
+    expect((await call('POST', `/api/jobs/${job.id}/resume`)).statusCode).toBe(202);
+    expect((await waitForJob(job.id)).state).toBe('Succeeded');
+    expect((await call('POST', '/api/jobs/no-such-job/resume')).statusCode).toBe(404);
   });
 
   it('refuses to collect when the context now reaches a different cluster', async () => {
