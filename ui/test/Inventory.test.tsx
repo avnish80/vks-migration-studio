@@ -196,6 +196,7 @@ describe('stateful data', () => {
     fireEvent.click(await screen.findByLabelText('Open app/pg-data'));
     expect(await screen.findByText(/PostgreSQL \(image postgres:16\)/)).toBeTruthy();
     expect((screen.getByLabelText('Method') as HTMLSelectElement).value).toBe('Application replication');
+    expect((screen.getByLabelText('Source and target vCenter') as HTMLSelectElement).value).toBe('unknown');
     expect((screen.getByLabelText('Target StorageClass') as HTMLSelectElement).value).toBe('vsan');
     fireEvent.change(screen.getByLabelText('Owner'), { target: { value: 'db team' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save decision' }));

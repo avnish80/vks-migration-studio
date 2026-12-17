@@ -8,11 +8,17 @@ type Decision = Record<string, string>;
 interface StorageRow { id: string; decision: Decision; status: string; missing: string[]; blockers: string[]; unknowns: string[]; evidenceMissing: string[]; targetClassObserved: boolean; targetProvisioner: string | null }
 interface StoragePlan { rows: StorageRow[]; groups: unknown[]; gaps: { resource: string; reason: string }[]; steps: unknown[] }
 interface Recommendation { id: string; [k: string]: unknown }
-interface Recommendations { rows: Recommendation[]; totals: Record<string, { volumes: number; gib: number }>; copyMiBps: number; rsyncMaxGiB: number }
+interface Recommendations { rows: Recommendation[]; totals: Record<string, { volumes: number; gib: number }>; copyMiBps: number; rsyncMaxGiB: number; vcenter: string | null }
+type VCenter = 'same' | 'different';
+
+/** Whether source and target share a vCenter: the operator's answer, kept with the project. An inventory cannot show it. */
+function vcenterOf(settings: string): VCenter | null {
+  try { const v = (JSON.parse(settings) as { dataMovement?: { vcenter?: unknown } }).dataMovement?.vcenter; return v === 'same' || v === 'different' ? v : null; } catch { return null; }
+}
 
 function modules(core: Core) {
   return {
-    storage: core.modules.storage as { plan: (raw: unknown, target: unknown, settings: Record<string, Decision>) => StoragePlan; validateSettings: (raw: unknown, settings: unknown) => Record<string, Decision>; STRATEGIES: string[]; FIELDS: string[] },
+    storage: core.modules.storage as { plan: (raw: unknown, target: unknown, settings: Record<string, Decision>, options?: { vcenter: string | null }) => StoragePlan; validateSettings: (raw: unknown, settings: unknown) => Record<string, Decision>; STRATEGIES: string[]; FIELDS: string[] },
     mover: core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => Recommendations; METHODS: Record<string, { label: string; strategy: string; downtime: string }> },
   };
 }
@@ -41,22 +47,23 @@ export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
   }, async (request, reply) => {
     const copyMiBps = request.query.copyMiBps === undefined ? 100 : Number(request.query.copyMiBps);
     if (copyMiBps < 1 || copyMiBps > 100000) return reply.code(400).send({ error: 'BadRequest', message: 'copyMiBps must be between 1 and 100000.' });
-    const p = await db.selectFrom('projects').select('id').where('id', '=', request.params.id).executeTakeFirst();
+    const p = await db.selectFrom('projects').select(['id', 'settings']).where('id', '=', request.params.id).executeTakeFirst();
     if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    const vcenter = vcenterOf(p.settings);
     const source = await latest(db, p.id, 'source'), target = await latest(db, p.id, 'target');
-    if (!source) return { sourceSnapshotId: null, targetSnapshotId: target?.id ?? null, rows: [], gaps: [], groups: [], totals: {}, strategies: storage.STRATEGIES, targetClasses: [], copyMiBps };
+    if (!source) return { sourceSnapshotId: null, targetSnapshotId: target?.id ?? null, rows: [], gaps: [], groups: [], totals: {}, strategies: storage.STRATEGIES, targetClasses: [], copyMiBps, vcenter };
     // Decisions recorded against claims that are gone from the latest inventory are kept but not applied.
     const all = await decisions(db, p.id);
     const known = new Set(mover.recommend(source.inventory, null, {}).rows.map(r => r.id));
     const applicable = Object.fromEntries(Object.entries(all).filter(([id]) => known.has(id)));
-    const plan = storage.plan(source.inventory, target?.inventory ?? null, applicable);
-    const recs = mover.recommend(source.inventory, target?.inventory ?? null, { copyMiBps });
+    const plan = storage.plan(source.inventory, target?.inventory ?? null, applicable, { vcenter });
+    const recs = mover.recommend(source.inventory, target?.inventory ?? null, { copyMiBps, vcenter });
     const byId = new Map(plan.rows.map(r => [r.id, r]));
     const targetClasses = ((target?.inventory as { items?: { kind?: string; metadata?: { name?: string; annotations?: Record<string, string> }; provisioner?: string }[] })?.items ?? [])
       .filter(r => r.kind === 'StorageClass' && r.metadata?.name)
       .map(r => ({ name: r.metadata!.name!, provisioner: r.provisioner ?? '', default: r.metadata?.annotations?.['storageclass.kubernetes.io/is-default-class'] === 'true' }));
     return {
-      sourceSnapshotId: source.id, targetSnapshotId: target?.id ?? null, copyMiBps: recs.copyMiBps, rsyncMaxGiB: recs.rsyncMaxGiB,
+      sourceSnapshotId: source.id, targetSnapshotId: target?.id ?? null, copyMiBps: recs.copyMiBps, rsyncMaxGiB: recs.rsyncMaxGiB, vcenter,
       strategies: storage.STRATEGIES, targetClasses, totals: recs.totals, gaps: plan.gaps, groups: plan.groups,
       orphanedDecisions: Object.keys(all).filter(id => !known.has(id)),
       rows: recs.rows.map(r => {
@@ -64,6 +71,27 @@ export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
         return { ...r, decision: s?.decision ?? {}, status: s ? (Object.keys(s.decision ?? {}).length ? s.status : 'No decision') : 'No decision', missing: s?.missing ?? [], blockers: s?.blockers ?? [], unknowns: s?.unknowns ?? [] };
       }),
     };
+  });
+
+  /** Record whether the source and target clusters share a vCenter ('unknown' clears the answer). */
+  app.put<{ Params: { id: string }; Body: { vcenter: 'same' | 'different' | 'unknown' } }>('/api/projects/:id/storage/options', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['vcenter'], properties: { vcenter: { type: 'string', enum: ['same', 'different', 'unknown'] } } } },
+  }, async (request, reply) => {
+    const { vcenter } = request.body;
+    const done = await db.transaction().execute(async trx => {
+      const p = await trx.selectFrom('projects').select(['id', 'settings']).where('id', '=', request.params.id).executeTakeFirst();
+      if (!p) return false;
+      let settings: Record<string, unknown> = {};
+      try { const parsed: unknown = JSON.parse(p.settings); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) settings = parsed as Record<string, unknown>; } catch { /* unreadable settings are replaced */ }
+      const prior = settings.dataMovement && typeof settings.dataMovement === 'object' && !Array.isArray(settings.dataMovement) ? settings.dataMovement as Record<string, unknown> : {};
+      const dataMovement = { ...prior };
+      if (vcenter === 'unknown') delete dataMovement.vcenter; else dataMovement.vcenter = vcenter;
+      await trx.updateTable('projects').set({ settings: JSON.stringify({ ...settings, dataMovement }), updated_at: new Date().toISOString() }).where('id', '=', p.id).execute();
+      return true;
+    });
+    if (!done) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    await record(db, 'storage.options', `project/${request.params.id}`, { vcenter });
+    return { vcenter: vcenter === 'unknown' ? null : vcenter };
   });
 
   /** Record (or clear, with an empty decision) the operator's decision for one volume. */

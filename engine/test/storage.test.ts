@@ -42,6 +42,25 @@ describe('data movement plan', () => {
     for (const q of ['0', '100001', '1.5', 'fast']) expect((await call('GET', `/api/projects/${pid}/storage?copyMiBps=${q}`)).statusCode, q).toBe(400);
   });
 
+  it('keeps the vCenter relation with the project and applies it to the recommendations', async () => {
+    const pid = await project();
+    expect((await call('GET', `/api/projects/${pid}/storage`)).json().vcenter).toBeNull();
+    const fcd = { apiVersion: 'v1', kind: 'PersistentVolume', metadata: { name: 'pv-up' }, spec: { persistentVolumeReclaimPolicy: 'Retain', csi: { driver: 'csi.vsphere.vmware.com', volumeHandle: '0a1b2c3d-1111-2222-3333-444455556666' } } };
+    const withPv = { kind: 'List', items: [...(source.items as { metadata: { name: string }; spec?: Record<string, unknown> }[]).map(i => i.metadata.name === 'uploads' ? { ...i, spec: { ...i.spec, volumeName: 'pv-up' } } : i), fcd] };
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: withPv });
+    const method = async () => (await call('GET', `/api/projects/${pid}/storage`)).json().rows.find((r: { id: string }) => r.id === UP).method;
+    expect(await method()).toBe('fcd-adoption');
+    expect((await call('PUT', `/api/projects/${pid}/storage/options`, { vcenter: 'different' })).json()).toEqual({ vcenter: 'different' });
+    expect(await method()).toBe('vmotion-adoption');
+    expect((await call('GET', `/api/projects/${pid}/storage`)).json().vcenter).toBe('different');
+    expect((await call('PUT', `/api/projects/${pid}/storage/options`, { vcenter: 'unknown' })).json()).toEqual({ vcenter: null });
+    expect(await method()).toBe('fcd-adoption');
+    expect((await call('PUT', `/api/projects/${pid}/storage/options`, { vcenter: 'elsewhere' })).statusCode).toBe(400);
+    expect((await call('PUT', '/api/projects/nope/storage/options', { vcenter: 'same' })).statusCode).toBe(404);
+    const audit = (await call('GET', '/api/audit?limit=20')).json().items.filter((a: { action: string }) => a.action === 'storage.options');
+    expect(audit).toHaveLength(2);
+  });
+
   it('records, checks and clears a decision, and audits it', async () => {
     const pid = await project();
     const decision = { targetClass: 'nfs', strategy: 'vSphere volume adoption (FCD)', owner: 'db team', group: 'pg', rpoMinutes: '5', rtoMinutes: '60', quiesce: 'stop writers', rollbackAfterWrites: 'restore from backup', notes: '  ' };

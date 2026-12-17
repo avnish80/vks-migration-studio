@@ -263,7 +263,7 @@ Proposal: no single mover. The engine defines a `DataMover` interface (prepare, 
 
 | Mover | When | Notes |
 |---|---|---|
-| **FCD adoption** (zero copy) | Source is vSphere CSI on the same or a reachable vCenter (VKS to VKS, TKG to VKS) | Move the First Class Disk with vMotion and register it with `CnsRegisterVolume`. No data copy; RWO filesystem volumes only; versions must be validated |
+| **FCD adoption** (zero copy) | Source is vSphere CSI on the same or a reachable vCenter (VKS to VKS, TKG to VKS) | Keep the First Class Disk and register it with `CnsRegisterVolume` (across vCenters, move it first with a helper VM and vMotion; see data-movement.md). No data copy; RWO filesystem volumes only; versions must be validated |
 | **rsync (pv-migrate)** | Any filesystem PVC from any source platform | Pre-sync while the app runs, then a short final sync after quiesce. Needs TCP 22 from source to a temporary VKS LoadBalancer |
 | **Application-native replication** | Databases and queues (PostgreSQL, MySQL, Kafka, Redis) | Lowest downtime. The application owner runs replication; the engine checks lag and gates the cutover |
 | **Velero with Kopia data mover** | Networks where SSH cannot cross, or volumes the other movers cannot handle (check block-mode support for the Velero version used) | Copies through an S3 bucket; slower, but works where the others cannot |
