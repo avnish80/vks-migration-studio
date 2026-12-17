@@ -4,9 +4,10 @@ import { addUnsavedGuard } from '../router';
 
 const METHOD_LABEL: Record<string, string> = {
   'app-replication': 'Application replication',
-  'fcd-adoption': 'vSphere volume adoption',
-  'rsync-copy': 'File copy (rsync)',
-  'velero-kopia': 'Backup and restore (Velero/Kopia)',
+  'fcd-adoption': 'Zero-copy adoption',
+  'vmotion-adoption': 'vMotion, then adoption',
+  'rsync-copy': 'Direct copy (pv-migrate)',
+  'velero-kopia': 'Velero with S3',
 };
 const FIELDS: { key: string; label: string; hint?: string; long?: boolean }[] = [
   { key: 'owner', label: 'Owner', hint: 'Who decides and signs off for this data' },
@@ -45,6 +46,10 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
     } catch (e) { if (request === latest.current) setError(e instanceof Error ? e.message : 'Could not load the data plan.'); }
   }, [projectId, mibps]);
   useEffect(() => { void load(); }, [load, snapshotId]);
+  const setVcenter = async (vcenter: string) => {
+    try { await api(`/api/projects/${projectId}/storage/options`, { method: 'PUT', body: JSON.stringify({ vcenter }) }); await load(); }
+    catch (e) { setError(e instanceof Error ? e.message : 'Could not save the vCenter answer.'); }
+  };
   const open = (id: string) => { if (id === selected || !panelDirty.current || window.confirm('Discard the changes to this decision?')) { panelDirty.current = false; setSelected(id); } };
 
   // A secondary section: a load failure is noted quietly rather than as a page-level alert.
@@ -66,6 +71,12 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
         <label htmlFor="copy-rate">Copy throughput for estimates (MiB/s)</label>
         <input id="copy-rate" inputMode="numeric" aria-invalid={!rateValid} value={rate} onChange={e => setRate(e.target.value)} style={{ width: 90 }} />
         {!rateValid && <span className="text-danger">1 to 100000</span>}
+        <label htmlFor="vcenter-relation">Source and target vCenter</label>
+        <select id="vcenter-relation" value={plan.vcenter ?? 'unknown'} onChange={e => void setVcenter(e.target.value)}>
+          <option value="unknown">Not answered</option>
+          <option value="same">Same vCenter</option>
+          <option value="different">Different vCenters</option>
+        </select>
       </div>
       {error && <p className="hint">Could not refresh the data plan: {error}</p>}
       {!plan.targetSnapshotId && <p className="hint">No target inventory yet: collect the target to suggest StorageClasses and check them.</p>}
@@ -131,6 +142,7 @@ function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { pro
       <ul className="plain">{row.reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
       <p className="hint">Downtime: {row.downtime}{row.copyHours !== null ? ` · estimated copy ${row.copyHours < 0.1 ? 'under 6 minutes' : `${row.copyHours} h`} at ${plan.copyMiBps} MiB/s` : ''}</p>
       {row.alternatives.length > 0 && <p className="hint">Also possible: {row.alternatives.map(a => METHOD_LABEL[a] ?? a).join(', ')}</p>}
+      {row.reference && <p className="hint"><a href={row.reference} target="_blank" rel="noreferrer noopener">Validated procedure for this method</a></p>}
       {row.cautions.length > 0 && <div className="alert warn"><ul className="plain">{row.cautions.map((c, i) => <li key={i}>{c}</li>)}</ul></div>}
       {row.prerequisites.length > 0 && (<><h3>The target needs</h3><ul className="findings">{row.prerequisites.map((p, i) => <li key={i}>{p}</li>)}</ul></>)}
 

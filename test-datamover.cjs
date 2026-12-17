@@ -28,6 +28,7 @@ const row=id=>r.rows.find(x=>x.id===id);
 
 assert.equal(row('app/PersistentVolumeClaim/uploads').method,'fcd-adoption');
 assert(row('app/PersistentVolumeClaim/uploads').prerequisites.some(p=>p.includes('same vCenter')));
+assert(row('app/PersistentVolumeClaim/uploads').reference.endsWith('/vSphere-CSI-K8s-to-VKS'));
 assert(row('app/PersistentVolumeClaim/uploads').prerequisites.some(p=>p.includes('reclaim policy to Retain')),'Delete reclaim policy would delete the adopted disk');
 assert.equal(row('app/PersistentVolumeClaim/uploads').copyHours,null,'adoption copies nothing');
 assert.equal(row('app/PersistentVolumeClaim/pg-data').method,'app-replication');
@@ -76,8 +77,19 @@ assert.equal(extra([pvc('x','files','1Gi','vsan-default'),owned('cluster.x-k8s.i
 assert.equal(extra([pvc('x','files','1Gi','vsan-default'),owned('postgresql.cnpg.io/v1','Cluster')])[0].method,'app-replication');
 assert.equal(extra([pvc('x','files','1Gi','vsan-default'),owned('x/v1','constructor')])[0].method,'rsync-copy');
 // A VKS guest-cluster (paravirtual CSI) volume is not a First Class Disk.
-const guest=extra([pvc('x','g','1Gi','vsan-default'),pv('g','csi.vsphere.vmware.com','a1b2c3d4-guest-cluster-uid-pvc-e5f6')])[0];
-assert.equal(guest.method,'rsync-copy');assert(guest.cautions.some(c=>c.includes('paravirtual CSI')));
+// A VKS source volume (its handle is the Supervisor claim) is zero-copy too: the chain is rebuilt.
+const guestItems=[ns('x'),sc('vsan-default','csi.vsphere.vmware.com'),pvc('x','g','1Gi','vsan-default'),pv('g','csi.vsphere.vmware.com','a1b2c3d4-guest-cluster-uid-pvc-e5f6')];
+const guest=D.recommend({kind:'List',items:guestItems},target).rows[0];
+assert.equal(guest.method,'fcd-adoption');assert.equal(guest.vksSource,true);
+assert(guest.prerequisites.some(p=>p.includes('Supervisor namespaces')));assert(guest.cautions.some(c=>c.includes('not recorded')));
+// The vCenter relation decides between zero-copy and helper-VM vMotion.
+const same=D.recommend({kind:'List',items:guestItems},target,{vcenter:'same'}).rows[0];
+assert.equal(same.method,'fcd-adoption');assert(!same.cautions.some(c=>c.includes('not recorded')));assert(!same.alternatives.includes('vmotion-adoption'));
+const other=D.recommend({kind:'List',items:guestItems},target,{vcenter:'different'}).rows[0];
+assert.equal(other.method,'vmotion-adoption');assert(other.reasons[0].includes('helper VM'));assert(other.prerequisites.some(p=>p.includes('never reuse the source disk ID')));
+assert(other.copyHours!==null,'vMotion moves the blocks');assert(!other.alternatives.includes('fcd-adoption'));assert(other.reference.endsWith('/VKS-to-VKS'));
+assert.equal(D.recommend(source,target,{vcenter:'different'}).rows.find(x=>x.id==='app/PersistentVolumeClaim/uploads').method,'vmotion-adoption');
+assert.equal(D.recommend(source,target,{vcenter:'different'}).rows.find(x=>x.id==='app/PersistentVolumeClaim/files').method,'rsync-copy','non-vSphere volumes are copied either way');
 // Shared vSphere volumes are not adopted.
 assert.equal(extra([pvc('x','rwx','1Gi','vsan-default',{modes:['ReadWriteMany']}),pv('rwx','csi.vsphere.vmware.com','00000009-1111-2222-3333-444455556666')])[0].method,'rsync-copy');
 // A template with no claims counts once per replica.
@@ -100,8 +112,9 @@ assert(fcd('app/PersistentVolumeClaim/share').includes('vSAN file share'));
 assert(fcd('app/PersistentVolumeClaim/share').includes('single-writer'));
 const retained={kind:'List',items:source.items.map(i=>i.kind==='PersistentVolume'&&i.metadata.name==='pv-uploads'?{...i,spec:{...i.spec,persistentVolumeReclaimPolicy:'Retain'}}:i)};
 assert.equal(fcd('app/PersistentVolumeClaim/uploads',retained),'','a retained single-writer disk can be adopted');
-const guestSrc={kind:'List',items:[...source.items.filter(i=>i.metadata.name!=='pv-uploads'),pv('uploads','csi.vsphere.vmware.com','guest-uid-pvc-uid','Retain')]};
-assert(fcd('app/PersistentVolumeClaim/uploads',guestSrc).includes('not a First Class Disk ID'));
+const guestSrc={kind:'List',items:[...source.items.filter(i=>i.metadata.name!=='pv-uploads'),pv('uploads','csi.vsphere.vmware.com','guest-uid-pvc-uid')]};
+assert.equal(fcd('app/PersistentVolumeClaim/uploads',guestSrc),'','a VKS source volume can be adopted through the Supervisor');
+assert(S.plan(guestSrc,target,{'app/PersistentVolumeClaim/uploads':{...d,targetClass:'vsan-default',strategy:'Cross-vCenter vMotion and adoption'}}).rows.find(x=>x.id==='app/PersistentVolumeClaim/uploads').unknowns.some(u=>u.includes('protected at the Supervisor')));
 // Malformed input does not throw.
 assert.doesNotThrow(()=>D.recommend({kind:'List',items:[pvc('x','odd','lots','c'),{kind:'StatefulSet',metadata:{name:'s',namespace:'x'},spec:{volumeClaimTemplates:[{}]}}]},null));
 console.log('datamover ok');

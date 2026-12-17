@@ -1,84 +1,89 @@
-# Data movement, part 2: copying data (design for approval)
+# Data movement
 
-Status: **proposal**. Part 1 (shipped) recommends a method per volume and records decisions; it moves
-nothing. Part 2 is the first time the engine writes to the **source** cluster and moves data between
-clusters, so the decisions below need an owner's yes before any code.
+Status: methods and recommender shipped in 1.4.0-alpha.1 (planning only). Execution is delivered in
+the steps under "Build order".
 
-## What part 2 does
+The methods follow the VKS validated migration playbook
+([vmware/vks-validated-solutions, VKS-Migrations](https://github.com/vmware/vks-validated-solutions/tree/main/VKS-Migrations),
+Apache-2.0) and its white papers. The Studio recommends one method per volume, says why, lists the
+alternatives that are possible, and records the team's choice. The customer always chooses.
 
-A **data rehearsal** for one volume, or one consistency group: copy the source volume into a new
-PersistentVolumeClaim on the target, repeat incremental syncs, verify the copy, and measure throughput.
-It is a rehearsal: the source keeps running and keeps serving, and the final sync (writers stopped,
-target takes over) stays behind the closed production gate, as today.
+## The five methods
 
-| Method | Part 2 | Why |
-|---|---|---|
-| File copy (rsync) | **Executed** by the engine | Simple, incremental, and what most small file volumes need |
-| Backup and restore (Velero/Kopia) | **Orchestrated**: the engine runs `velero backup` on the source and `velero restore` on the target and tracks both | Velero must already be installed on both sides; the engine does not install it |
-| vSphere volume adoption (FCD) | **Not yet**: checklist only | Needs vCenter or Supervisor credentials and has no copy to fall back on; a later part, after this one is proven |
-| Application replication | **Not executed**: checklist and verification only | Databases replicate with their own tools; the engine records and checks, it does not run replication |
+| # | Method | When | Data copied | Typical time |
+|---|--------|------|-------------|--------------|
+| 1 | Zero-copy adoption | Source volume is a vSphere disk (vSphere CSI, or a VKS volume) and source and target share a vCenter | Nothing | Minutes, independent of size |
+| 2 | vMotion to the target vCenter, then adoption | As 1, but the target is on another vCenter | Disk blocks, by vMotion | Depends on vMotion throughput |
+| 3 | Direct copy with pv-migrate | Any file volume the target cannot adopt | Files, rsync over SSH | Seed ahead of time; short final sync |
+| 4 | Velero with S3 | Raw block volumes, very large volumes, no direct network path, or a backup is wanted anyway | Backup to S3, restore | Backup plus restore |
+| 5 | Application replication | Databases and operators that replicate or back up their own data | By the application | Switch-over only |
 
-## How a rsync rehearsal works
+Application replication is recommended first whenever the application is recognised: a volume copy
+of a running database is not consistent.
 
-1. **Validate** (read-only): the source claim is unchanged since the plan; the target class exists and
-   has room (best effort); the target claim name is free; the network path works (step 3).
-2. **Prepare the target**: create the target PVC (size ≥ source, mapped class, same volume mode) and a
-   receiver Pod that mounts it, labelled with the run like pilots are.
-3. **Start a sender on the source**: a Pod in the source namespace mounts the source claim
-   **read-only**. For a ReadWriteOnce claim already in use, it is scheduled on the node that has it
-   attached (the only way to share an RWO volume), so its reads are crash-consistent, not consistent.
-4. **Copy**: rsync from sender to receiver over one of the paths below; then incremental passes on
-   request, each recording bytes, files and duration (that measured throughput replaces the estimate).
-5. **Verify**: file count and total size, plus checksums of a sample (all files below a size limit);
-   results are evidence on the run.
-6. **Clean up**: delete the sender and receiver Pods. Keep or delete the target PVC: the operator
-   chooses, with the same typed confirmation as pilot clean-up. The source claim is never changed.
+### 1. Zero-copy adoption
 
-## Decisions for you
+- **vSphere CSI source** (OpenShift, upstream, Rancher on vSphere): the PersistentVolume's handle is
+  the First Class Disk ID. Set reclaim policy `Retain`, scale the application to zero, confirm the
+  disk is detached, then a `CnsRegisterVolume` in the target vSphere Namespace creates the
+  Supervisor claim, and a static PersistentVolume in the target cluster uses it.
+- **VKS source**: the handle is the name of a Supervisor claim, whose PersistentVolume holds the
+  disk ID. The chain VKS PV -> Supervisor PVC -> Supervisor PV -> disk is rebuilt for the target
+  cluster: same Supervisor namespace (reuse the Supervisor claim), another namespace or Supervisor
+  on the same vCenter (re-register the disk there).
 
-**1. Network path between the clusters** (the main choice)
+### 2. vMotion to the target vCenter, then adoption
 
-- **A. Through the engine (recommended to start).** The engine opens `kubectl port-forward` to both
-  helper Pods and relays the stream. No new network exposure on either cluster and nothing to
-  open in firewalls, but throughput is limited by the engine's host and link (tens to low
-  hundreds of MiB/s). Fits rehearsals and small volumes.
-- **B. Direct, receiver exposed on the target.** The receiver gets a temporary LoadBalancer Service
-  (an NSX/Avi VIP on VKS) restricted by `loadBalancerSourceRanges` to the source cluster's egress, and
-  rsync runs over SSH with a one-time key. Fast, but it creates a temporary external endpoint and
-  needs the source to reach the target VIP.
-- **C. Through object storage.** Sender backs up to an S3 bucket (vSAN S3 or MinIO) with Kopia;
-  receiver restores. No direct path between clusters; needs a bucket and credentials. This is close to
-  what Velero does, so it overlaps with the Velero method.
+1. Stop the application and confirm the volume is detached.
+2. Protect the disk (Retain, or a Supervisor snapshot), then remove the source claim.
+3. Create a powered-off helper VM on the source vCenter and attach the disk to it.
+4. Move the helper VM, with the disk, to the target vCenter with cross-vCenter vMotion.
+5. Detach the disk from the helper VM without deleting it; delete the helper VM.
+6. Look the disk up again on the target vCenter (its ID is discovered again, never reused), register
+   it with `CnsRegisterVolume`, and bind a static PersistentVolume in the target cluster.
 
-**2. New permissions on the source** (a first write access there)
+### 3. Direct copy with pv-migrate
 
-A per-namespace **data login** on the source that can create and delete Pods (only those labelled by
-the engine), read PersistentVolumeClaims and port-forward to Pods. It cannot change or delete
-claims or workloads. Same pattern as the pilot login: one service account per namespace, created by a
-script you run, never by the engine. The pilot login on the target gains create/delete on
-PersistentVolumeClaims in its namespace.
+The source cluster pushes with rsync over SSH (TCP 22) to a temporary SSH endpoint behind a
+LoadBalancer on VKS (`--strategies loadbalancer`). Nothing is opened on the source. A first copy
+runs while the application is live; a final sync runs after it is scaled to zero. Manifests move
+separately (the Studio's own plan, or Velero).
 
-**3. Where the rehearsal sits**
+### 4. Velero with S3
 
-- **A. Its own "Data rehearsal" run** on the Stateful data page, separate from workload pilots
-  (recommended: data and app pilots have different timings and owners).
-- **B. A step inside a StatefulSet pilot**: pilot the StatefulSet with copied data. Comes after A,
-  since StatefulSet pilots do not exist yet.
+Velero with the CSI data mover on both clusters and S3-compatible storage both can reach (vSAN
+object storage, MinIO). Size the bucket at about 1.2 times the largest batch.
 
-## Safety rules (not up for decision)
+## Which one is recommended
 
-- The source claim is mounted read-only and never modified, resized, snapshotted or deleted.
-- Every object the engine creates carries the run label; clean-up deletes only recorded UIDs, as for
-  pilots.
-- A rehearsal never stops source writers and never repoints traffic; the final sync and cutover stay
-  behind the closed production gate.
-- Copies of a live volume are crash-consistent at best; the run says so, and application-level checks
-  (for databases, their own tools) are required before data is trusted.
-- Bytes are never logged or stored by the engine; only counts, sizes, timings and checksums.
+1. Recognised database or operator -> application replication.
+2. vSphere disk, single writer, vSphere class on the target -> zero-copy adoption; if the project
+   says the vCenters differ -> vMotion, then adoption.
+3. Raw block volume, or larger than the direct-copy limit (200 GiB by default) -> Velero with S3.
+4. Otherwise -> direct copy with pv-migrate.
 
-## Proposed order
+Whether source and target share a vCenter cannot be read from a Kubernetes inventory. The operator
+answers it once per project (Stateful data -> Source and target vCenter). Until answered, zero-copy
+is recommended with a prompt to confirm.
 
-1. rsync rehearsal through the engine (path A), with the data login and run page.
-2. Velero/Kopia orchestration (needs Velero on both sides; your lab has it on 9yfw).
-3. Direct path B as an option for large volumes.
-4. vSphere volume adoption, after a separate review of vCenter/Supervisor access.
+## Safety rules (all methods)
+
+- The source claim and its data are never modified by a copy; for adoption the disk is protected
+  (Retain or snapshot) before any source object is removed.
+- Source and target never mount the same disk at once.
+- Nothing is forced and no finalizer is removed. A step that does not finish stops the run.
+- The engine stores no credentials. Logins are created by scripts the operator runs.
+
+## Build order
+
+1. **Recommender and methods** (this release): the ladder above, the vCenter answer, links to the
+   validated procedure for each method.
+2. **Execute direct copies**: per-namespace data login on the source, pv-migrate pre-copy and final
+   sync as engine jobs, progress and verification.
+3. **Orchestrate Velero with S3**: check Velero and the data mover on both sides, run backup and
+   restore, map classes with resource modifiers.
+4. **Zero-copy, assisted then executed**: generate the exact steps and verify each one (needs a
+   Supervisor-namespace login); later run them.
+
+The earlier idea of relaying data through the engine is dropped: it would make the engine a
+bottleneck and a holder of data in transit.
