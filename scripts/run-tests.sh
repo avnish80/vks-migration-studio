@@ -15,4 +15,5 @@ done
 for f in test-*.py; do
   if python3 -B "$f" >/tmp/vms-test.log 2>&1; then echo "PASS $f"; else echo "FAIL $f"; cat /tmp/vms-test.log; report "$f"; fail=1; fi
 done
+if scripts/check-version.sh >/tmp/vms-test.log 2>&1; then echo "PASS version"; else echo "FAIL version"; cat /tmp/vms-test.log; report version; fail=1; fi
 exit $fail

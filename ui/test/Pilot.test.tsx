@@ -115,4 +115,23 @@ describe('pilot section', () => {
     expect(body.settings.smokePort).toBe(80);
     expect(window.location.search).toBe('?run=r1');
   });
+
+  it('says when a plan is older than the latest inventory', async () => {
+    window.history.replaceState(null, '', '/estate?project=p1');
+    const plan = { id: 'pl', workloadId: 'w1', workload: 'app/Deployment/web', revision: 'f'.repeat(64), createdAt: '2026-10-18T11:40:22Z', blockers: [{ resource: 'app/Service/web-lb', reason: 'old blocker' }], prerequisites: [], settings: {}, manifests: { items: [] }, stale: 'This plan was made before the latest change to the target inventory. Change the plan to refresh it.' };
+    mockApi({
+      'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: 't', createdAt: '', updatedAt: '' } }),
+      'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/snapshots': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [{ id: 'w1', resource: 'app/Deployment/web', kind: 'Deployment', namespace: 'app', name: 'web', state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '' }] } }),
+      'GET /api/projects/p1/workloads/w1': () => ({ status: 200, body: { id: 'w1', resource: 'app/Deployment/web', kind: 'Deployment', namespace: 'app', name: 'web', state: 'Assessed', findings: [], edges: [] } }),
+      'GET /api/projects/p1/workloads/w1/pilot': () => ({ status: 200, body: { workload: 'app/Deployment/web', state: 'Assessed', containers: [{ name: 'web', image: 'example.net/web:1.0', init: false }], plan, planInputs: null, runs: [], target: { name: 'vks', pilotContext: 'vks-pilot' } } }),
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText('web'));
+    expect(await screen.findByText(/made before the latest change to the target inventory/)).toBeTruthy();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Change plan' })[0]!);
+    expect(await screen.findByRole('button', { name: 'Create plan' })).toBeTruthy();
+  });
 });

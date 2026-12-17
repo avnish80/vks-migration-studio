@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, download, type AuditEntry } from '../api';
+import { formatTime } from '../time';
 
 export function Audit() {
   const [items, setItems] = useState<AuditEntry[] | null>(null);
@@ -27,7 +28,7 @@ export function Audit() {
         <table>
           <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Subject</th></tr></thead>
           <tbody>{items.map(a => (
-            <tr key={a.seq}><td>{new Date(a.at).toLocaleString()}</td><td>{a.actor}</td><td className="mono">{a.action}</td><td className="mono">{a.subject}</td></tr>
+            <tr key={a.seq}><td>{formatTime(a.at)}</td><td>{a.actor}</td><td className="mono">{a.action}</td><td className="mono">{a.subject}</td></tr>
           ))}</tbody>
         </table>
       )}

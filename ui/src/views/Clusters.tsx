@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError, type Cluster, type KubeContext, type Side } from '../api';
+import { formatTime } from '../time';
 
 export function Clusters() {
   const [contexts, setContexts] = useState<KubeContext[] | null>(null);
@@ -48,7 +49,7 @@ export function Clusters() {
               <td>{c.name}<div className="hint mono">{c.contextName}</div></td>
               <td><span className={`badge ${c.role}`}>{c.role}</span></td>
               <td className="mono" title="kube-system namespace UID">{c.clusterUid?.slice(0, 8)}…</td>
-              <td>{c.lastError ? <span className="text-danger">{c.lastError}</span> : c.lastSeenAt ? `Reachable · checked ${new Date(c.lastSeenAt).toLocaleString()}` : 'Not checked'}</td>
+              <td>{c.lastError ? <span className="text-danger">{c.lastError}</span> : c.lastSeenAt ? `Reachable · checked ${formatTime(c.lastSeenAt)}` : 'Not checked'}</td>
               <td>{c.role === 'target' ? <PilotLogin cluster={c} contexts={(contexts ?? []).filter(x => !x.registered || x.name === c.pilotContextName).map(x => x.name)} onSaved={load} /> : <span className="hint">—</span>}</td>
               <td className="row-actions">
                 <button className="btn outline small" disabled={busy === c.id} onClick={() => void check(c)}>{busy === c.id ? 'Checking…' : 'Check'}</button>

@@ -174,6 +174,19 @@ const platform: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform };
+const storage: Migration = {
+  async up(db: Kysely<any>) {
+    // The operator's data movement decision per source volume (claim or StatefulSet template) of a project.
+    await db.schema.createTable('storage_decisions')
+      .addColumn('project_id', 'text', c => c.notNull().references('projects.id'))
+      .addColumn('claim_id', 'text', c => c.notNull())
+      .addColumn('decision', 'text', c => c.notNull())
+      .addColumn('updated_at', 'text', c => c.notNull())
+      .addPrimaryKeyConstraint('storage_decisions_pk', ['project_id', 'claim_id'])
+      .execute();
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };

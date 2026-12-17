@@ -59,6 +59,24 @@ async function ready(image = 'example.net/web:1.0') {
 }
 async function plan(pid: string, wid: string, body: object) { return call('POST', `/api/projects/${pid}/workloads/${wid}/plans`, body); }
 
+describe('plan freshness', () => {
+  it('says when a plan predates the latest inventory or a change of pilot login', async () => {
+    const { tgt, pid, wid } = await ready(`example.net/web@${DIGEST}`);
+    await call('PUT', `/api/clusters/${tgt}/pilot-context`, { contextName: 'lab-target-pilot' });
+    await plan(pid, wid, {});
+    const info = async () => (await call('GET', `/api/projects/${pid}/workloads/${wid}/pilot`)).json().plan;
+    expect((await info()).stale).toBeNull();
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: target });
+    expect((await info()).stale).toBeNull();   // the same resources again: not a change
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: { ...target, items: [...target.items, { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'extra' } }] } });
+    expect((await info()).stale).toContain('the target inventory');
+    await plan(pid, wid, {});
+    expect((await info()).stale).toBeNull();
+    await call('PUT', `/api/clusters/${tgt}/pilot-context`, { contextName: null });
+    expect((await info()).stale).toContain('pilot login');
+  });
+});
+
 describe('pilot login', () => {
   it('binds only a context that reaches the same target cluster', async () => {
     const { tgt } = await ready();

@@ -63,7 +63,7 @@ export type Side = 'source' | 'target';
 export interface KubeContext { name: string; cluster: string; server: string; namespace: string; current: boolean; registered: boolean }
 export interface Cluster { id: string; contextName: string; name: string; role: Side; clusterUid: string | null; pilotContextName: string | null; lastSeenAt: string | null; lastError: string | null; createdAt: string }
 export interface Prerequisite { resource: string; action: string; status: string }
-export interface Plan { id: string; workloadId: string; workload: string; revision: string; createdAt: string; blockers: { resource: string; reason: string }[]; prerequisites: Prerequisite[]; settings: Record<string, unknown>; manifests: { items: unknown[] } }
+export interface Plan { id: string; workloadId: string; workload: string; revision: string; createdAt: string; stale?: string | null; blockers: { resource: string; reason: string }[]; prerequisites: Prerequisite[]; settings: Record<string, unknown>; manifests: { items: unknown[] } }
 export interface PilotInfo { workload: string; state: string; containers: { name: string; image: string; init: boolean }[]; plan: Plan | null; planInputs: { images?: Record<string, string>; serviceAccount?: string; settings?: Record<string, unknown> } | null; runs: { id: string; state: string; createdAt: string }[]; target: { name: string; pilotContext: string | null } | null }
 export type RunAction = 'validate' | 'deploy' | 'observe' | 'inspect' | 'cleanup' | 'discard';
 export interface RunStep { id: string; step: string; status: string; observedAt: string; summary: Record<string, unknown> }
@@ -78,3 +78,16 @@ export interface Snapshot { id: string; side: Side; origin: 'collected' | 'impor
 export interface Diff { snapshotId: string; previousId: string | null; counts: Record<string, number>; rows: { id: string; change: string }[]; truncated: boolean }
 export interface AuditEntry { seq: number; at: string; actor: string; action: string; subject: string; detail: Record<string, unknown> }
 export interface Version { version: string; coreModules: string[] }
+
+export interface VolumePlan {
+  id: string; kind: string; namespace: string; name: string; request: string; gib: number | null; accessModes: string[]; volumeMode: string;
+  sourceClass: string; driver: string | null; consumers: string[]; application: { name: string; how: string; evidence: string } | null;
+  method: string; label: string; strategy: string; downtime: string; reasons: string[]; cautions: string[]; prerequisites: string[]; alternatives: string[];
+  targetClass: { name: string; provisioner: string; why: string } | null; copyHours: number | null;
+  decision: Record<string, string>; status: string; missing: string[]; blockers: string[]; unknowns: string[];
+}
+export interface StoragePlan {
+  sourceSnapshotId: string | null; targetSnapshotId: string | null; copyMiBps: number; rsyncMaxGiB?: number; strategies: string[];
+  targetClasses: { name: string; provisioner: string; default: boolean }[]; totals: Record<string, { volumes: number; gib: number }>;
+  gaps: { resource: string; reason: string }[]; groups: unknown[]; orphanedDecisions?: string[]; rows: VolumePlan[];
+}

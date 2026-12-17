@@ -6,7 +6,7 @@ import type { JobRunner } from '../jobs.js';
 import { record } from '../audit.js';
 import { getBlob } from '../blobs.js';
 import { canI, clusterUid, KubeError, listContexts } from '../kube.js';
-import { createPlan, PilotError, planView, requestStep, runView, startRun, type Step } from '../pilot.js';
+import { createPlan, PilotError, planStaleness, planView, requestStep, runView, startRun, type Step } from '../pilot.js';
 
 const fail = (reply: FastifyReply, e: unknown) => {
   if (e instanceof PilotError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
@@ -53,7 +53,7 @@ export function pilotRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
       containers = [...(spec?.initContainers ?? []).map(c => ({ name: c.name, image: c.image, init: true })), ...(spec?.containers ?? []).map(c => ({ name: c.name, image: c.image, init: false }))];
     }
     const planRow = await db.selectFrom('plans').selectAll().where('workload_id', '=', w.id).orderBy('created_at', 'desc').limit(1).executeTakeFirst();
-    const plan = planRow ? planView(planRow, await getBlob(db, planRow.blob_hash)) : null;
+    const plan = planRow ? { ...planView(planRow, await getBlob(db, planRow.blob_hash)), stale: await planStaleness(db, planRow) } : null;
     const runs = await db.selectFrom('runs').select(['id', 'state', 'created_at', 'updated_at', 'plan_id']).where('workload_id', '=', w.id).orderBy('created_at', 'desc').limit(20).execute();
     const project = await db.selectFrom('projects').select('target_cluster_id').where('id', '=', w.project_id).executeTakeFirst();
     const target = project?.target_cluster_id ? await db.selectFrom('clusters').select(['name', 'context_name', 'pilot_context_name']).where('id', '=', project.target_cluster_id).executeTakeFirst() : undefined;

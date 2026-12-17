@@ -173,3 +173,34 @@ describe('audit export', () => {
     click.mockRestore();
   });
 });
+
+describe('stateful data', () => {
+  it('shows each volume with its recommended method and records a decision', async () => {
+    window.history.replaceState(null, '', '/estate?project=p1');
+    const row = { id: 'app/PersistentVolumeClaim/pg-data', kind: 'PersistentVolumeClaim', namespace: 'app', name: 'pg-data', request: '100Gi', gib: 100, accessModes: ['ReadWriteOnce'], volumeMode: 'Filesystem',
+      sourceClass: 'vsan', driver: 'csi.vsphere.vmware.com', consumers: ['app/Deployment/pg'], application: { name: 'PostgreSQL', how: 'replication', evidence: 'image postgres:16' },
+      method: 'app-replication', label: 'Application replication', strategy: 'Application replication', downtime: 'Minimal', reasons: ['PostgreSQL (image postgres:16): use replication.'], cautions: [], prerequisites: ['A replica on the target'], alternatives: ['fcd-adoption'],
+      targetClass: { name: 'vsan', provisioner: 'csi.vsphere.vmware.com', why: 'same name as the source' }, copyHours: null, decision: {}, status: 'No decision', missing: [], blockers: [], unknowns: [] };
+    let saved: unknown;
+    const calls = mockApi({
+      'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
+      'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/snapshots': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [{ id: 'w1', resource: 'app/Deployment/pg', kind: 'Deployment', namespace: 'app', name: 'pg', state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null }] } }),
+      'GET /api/projects/p1/storage?copyMiBps=100': () => ({ status: 200, body: { sourceSnapshotId: 's', targetSnapshotId: 't', copyMiBps: 100, strategies: ['Application replication', 'Rsync volume copy'], targetClasses: [{ name: 'vsan', provisioner: 'csi.vsphere.vmware.com', default: true }],
+        totals: { 'app-replication': { volumes: 1, gib: 100 } }, gaps: [], groups: [], rows: [saved ? { ...row, decision: saved, status: 'Plan incomplete' } : row] } }),
+      'PUT /api/projects/p1/storage': init => { saved = JSON.parse(String(init?.body)).decision; return { status: 200, body: {} }; },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText('Open app/pg-data'));
+    expect(await screen.findByText(/PostgreSQL \(image postgres:16\)/)).toBeTruthy();
+    expect((screen.getByLabelText('Method') as HTMLSelectElement).value).toBe('Application replication');
+    expect((screen.getByLabelText('Target StorageClass') as HTMLSelectElement).value).toBe('vsan');
+    fireEvent.change(screen.getByLabelText('Owner'), { target: { value: 'db team' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save decision' }));
+    await waitFor(() => expect(saved).toMatchObject({ owner: 'db team', strategy: 'Application replication', targetClass: 'vsan' }));
+    expect(JSON.parse(String(calls.find(c => c.init?.method === 'PUT')!.init!.body)).claimId).toBe('app/PersistentVolumeClaim/pg-data');
+    expect(await screen.findByText('Plan incomplete')).toBeTruthy();
+  });
+});

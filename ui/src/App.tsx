@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError, captureTokenFromUrl, clearToken, getToken, setToken, type Version } from './api';
 import { hasUnsaved, navigate, useLocation, type Route } from './router';
+import { browserZone, getZone, setZone, zones } from './time';
 import { Clusters } from './views/Clusters';
 import { Runs } from './views/Runs';
 import { Estate } from './views/Estate';
@@ -53,14 +54,30 @@ const NAV: { group: string; items: { to: Route; label: string; soon?: string }[]
   { group: 'Platform', items: [{ to: '/clusters', label: 'Clusters' }, { to: '/audit', label: 'Audit log' }] },
 ];
 
+/** Time zone for timestamps: the browser's own, or one the person picks (kept in this browser). */
+function ZonePicker() {
+  const [value, setValue] = useState(getZone());
+  return (
+    <label className="meta zone">Times in{' '}
+      <select aria-label="Time zone for timestamps" value={value} onChange={e => { setZone(e.target.value); setValue(getZone()); }}>
+        <option value="">This browser ({browserZone()})</option>
+        {zones().map(z => <option key={z} value={z}>{z}</option>)}
+      </select>
+    </label>
+  );
+}
+
 function Shell({ version, onSignOut }: { version: string; onSignOut: () => void }) {
   const { route, params } = useLocation();
+  const [, setTick] = useState(0);
+  // Timestamps read the chosen zone when they render: re-render the page when it changes.
+  useEffect(() => { const f = () => setTick(t => t + 1); window.addEventListener('studio:timezone', f); return () => window.removeEventListener('studio:timezone', f); }, []);
   return (
     <div className="app">
       <header className="header">
         <div className="brand"><img src="/favicon.svg" alt="" /> VKS Migration Studio <small>{version}</small></div>
         <div className="spacer" />
-        <span className="meta">Local engine · 127.0.0.1</span>
+        <ZonePicker />
         <button className="link" onClick={() => { if (!hasUnsaved() || window.confirm('You have unsaved changes on this page. Sign out without saving?')) onSignOut(); }}>Sign out</button>
       </header>
       <div className="strip" role="note"><strong>Pre-release.</strong> Pilot and planning only. The production gate is closed and no production traffic is moved.</div>

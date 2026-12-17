@@ -35,7 +35,7 @@ describe('start-up', () => {
   it('migrates a file database idempotently', async () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'studio-db-')), 'studio.db');
     let db = openDatabase(file);
-    expect(await migrate(db)).toEqual(['001_initial', '002_inventory', '003_pilots', '004_platform']);
+    expect(await migrate(db)).toEqual(['001_initial', '002_inventory', '003_pilots', '004_platform', '005_storage']);
     await db.destroy();
     db = openDatabase(file);
     expect(await migrate(db)).toEqual([]);
@@ -45,7 +45,7 @@ describe('start-up', () => {
 
   it('loads every reused planning module from dist/', async () => {
     const core = loadCore(loadConfig({}).coreDir);
-    expect(Object.keys(core.modules)).toHaveLength(16);
+    expect(Object.keys(core.modules)).toHaveLength(17);
     const engine = core.modules.engine as { analyze: (raw: unknown) => { findings: unknown[] } };
     const demo = JSON.parse(fs.readFileSync(path.join(core.dir, 'demo.json'), 'utf8'));
     expect(engine.analyze(demo).findings.length).toBeGreaterThan(0);

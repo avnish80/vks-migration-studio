@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type Cluster, type Diff, type Finding, type Job, type Project, type Side, type Snapshot, type Workload, type WorkloadDetail, type WorkloadList } from '../api';
 import { navigate } from '../router';
 import { PilotSection } from './PilotSection';
+import { formatTime } from '../time';
+import { StatefulData } from './StatefulData';
 
 const STATE_LABEL: Record<string, string> = { Assessed: 'Assessed', Blocked: 'Blocked', NotInLatestSnapshot: 'Not in latest inventory' };
 
@@ -151,6 +153,7 @@ export function ProjectView({ id }: { id: string }) {
         {view === 'platform' && <p className="hint">Services that come with the cluster or its platform: VKS system components, Carvel packages, mesh, certificates, identity and backup. They are usually installed on the target from its own packages rather than migrated. The counts above leave them out.</p>}
         <Workloads key={view} items={view === 'apps' ? apps : platform} platform={view === 'platform'} onOpen={setSelected} />
         <EstateFindings key={workloads.snapshotId ?? 'none'} projectId={id} />
+        <StatefulData projectId={id} snapshotId={workloads.snapshotId ?? null} />
       </>)}
 
       {snapshots.length > 0 && <Snapshots key={snapshots[0]?.id} projectId={id} items={snapshots} />}
@@ -299,7 +302,7 @@ function Snapshots({ projectId, items }: { projectId: string; items: Snapshot[] 
         <thead><tr><th>Collected</th><th>Side</th><th>From</th><th>Resources</th><th>Coverage</th><th /></tr></thead>
         <tbody>{items.map(s => (
           <tr key={s.id}>
-            <td title={`Stored ${new Date(s.storedAt).toLocaleString()}`}>{new Date(s.collectedAt).toLocaleString()}</td><td>{s.side}</td>
+            <td title={`Stored ${formatTime(s.storedAt)}`}>{formatTime(s.collectedAt)}</td><td>{s.side}</td>
             <td>{s.origin === 'collected' ? s.context : s.origin === 'demo' ? 'Demo inventory' : 'Imported file'}</td>
             <td>{s.resources}</td>
             <td>{s.coverage.errors.length ? <span title={s.coverage.errors.map(e => `${e.resource}: ${e.reason}`).join('\n')}>{s.coverage.errors.length} kinds not readable</span> : s.origin === 'collected' ? 'All queried kinds read' : '—'}</td>

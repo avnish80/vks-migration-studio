@@ -11,7 +11,7 @@ const inv={kind:'List',items:[
 ]};
 const r=E.analyze(inv,{kubernetes:'1.33'});
 const mesh=id=>r.findings.find(f=>f.resource===id&&f.title==='Service mesh membership');
-assert(mesh('amb/Deployment/a')?.evidence.includes('ambient'));assert(mesh('amb/Deployment/a').evidence.includes('waypoint waypoint'));
+assert(mesh('amb/Deployment/a')?.evidence.includes('ambient'));assert(mesh('amb/Deployment/a').evidence.includes('uses waypoint "waypoint"'));
 assert(mesh('side/Deployment/b')?.evidence.includes('sidecar'));
 assert(!mesh('side/Deployment/c'),'sidecar injection turned off on the pod');
 assert(!mesh('plain/Deployment/d'));
