@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# End-to-end volume copy between two real clusters (kind-source, kind-target), driven only through
+# the engine API: decision, copy while the application runs, refused final copy, final copy. Used by CI.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work="${COPY_E2E_WORK:-$(mktemp -d)}"; mkdir -p "$work"
+TOKEN=$(printf 'e%.0s' $(seq 1 40)); A="Authorization: Bearer $TOKEN"; J='content-type: application/json'; U=http://127.0.0.1:18091/api
+py() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
+api() { local method=$1 path=$2; shift 2; curl -fsS -X "$method" -H "$A" -H "$J" "$U$path" "$@"; }
+trap 'status=$?; if [ $status -ne 0 ]; then
+  [ -n "${copy:-}" ] && api GET "/copies/$copy" | py "print(\"COPY\", d[\"state\"], d.get(\"detail\")); [print(\"ATTEMPT\", h[\"n\"], h[\"phase\"], h[\"status\"], h.get(\"reason\")) for h in d[\"history\"]]; [print(\"LOG\", l) for l in d[\"log\"][-25:]]" || true
+  tail -5 "$work/engine.log" 2>/dev/null || true
+  for c in kind-source kind-target; do kubectl --context $c -n app get pods,pvc,svc,jobs 2>&1 | tail -15 || true; done
+fi' EXIT
+wait_copy() {   # wait until the copy leaves its busy state; print the state
+  for _ in $(seq 1 300); do
+    s=$(api GET "/copies/$1" | py 'print(d["state"])')
+    case "$s" in Seeding|Finalizing) sleep 2;; *) echo "$s"; return;; esac
+  done
+  echo timeout
+}
+expect_copy() { local got; got=$(wait_copy "$1"); [ "$got" = "$2" ] || { echo "Expected $2, got $got"; exit 1; }; echo "copy: $2"; }
+# The files in the target claim, read by a short-lived Pod (removed again, so the claim is free).
+target_files() {
+  kubectl --context kind-target -n app delete pod check --ignore-not-found --wait=true >/dev/null
+  kubectl --context kind-target -n app run check --image=busybox:1.36 --restart=Never --overrides='{"spec":{"containers":[{"name":"check","image":"busybox:1.36","command":["sh","-c","cd /data && for f in $(find . -type f | sort); do echo \"$f=$(cat $f)\"; done"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}],"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"data"}}]}}' >/dev/null
+  kubectl --context kind-target -n app wait --for=jsonpath='{.status.phase}'=Succeeded pod/check --timeout=180s >/dev/null
+  kubectl --context kind-target -n app logs check
+  kubectl --context kind-target -n app delete pod check --wait=true >/dev/null
+}
+
+echo "== Source application with a volume"
+kubectl --context kind-source create namespace app
+kubectl --context kind-target create namespace app
+kubectl --context kind-source -n app apply -f - <<'YAML'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: data }
+spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: writer }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: writer } }
+  template:
+    metadata: { labels: { app: writer } }
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: writer
+          image: busybox:1.36
+          command: [sh, -c, "mkdir -p /data/dir && echo one > /data/first.txt && echo old > /data/gone.txt && echo nested > /data/dir/n.txt && sleep 86400"]
+          volumeMounts: [{ name: d, mountPath: /data }]
+      volumes: [{ name: d, persistentVolumeClaim: { claimName: data } }]
+YAML
+kubectl --context kind-source -n app rollout status deploy/writer --timeout=180s
+
+echo "== Logins"
+scripts/collector-kubeconfig.sh kind-source "$work/source.kc"
+scripts/collector-kubeconfig.sh kind-target "$work/target.kc"
+scripts/data-kubeconfig.sh kind-source app source "$work/source-data.kc"
+scripts/data-kubeconfig.sh kind-target app target "$work/target-data.kc"
+# The source data login must not be able to create claims or change workloads.
+for verb in "create persistentvolumeclaims" "delete persistentvolumeclaims" "patch deployments.apps" "delete pods"; do
+  if kubectl --kubeconfig "$work/source-data.kc" -n app auth can-i $verb -q; then echo "source data login can $verb"; exit 1; fi
+done
+(umask 077; KUBECONFIG="$work/source.kc:$work/target.kc:$work/source-data.kc:$work/target-data.kc" kubectl config view --flatten > "$work/studio.kc")
+
+echo "== Engine"
+pv-migrate --version
+KUBECONFIG="$work/studio.kc" STUDIO_DATA_DIR="$work/data" STUDIO_PORT=18091 STUDIO_TOKEN="$TOKEN" node engine/build/server.js > "$work/engine.log" 2>&1 &
+for _ in $(seq 1 30); do curl -fsS $U/health >/dev/null 2>&1 && break; sleep 1; done
+src=$(api POST /clusters -d '{"contextName":"kind-source","role":"source"}' | py 'print(d["id"])')
+tgt=$(api POST /clusters -d '{"contextName":"kind-target","role":"target"}' | py 'print(d["id"])')
+pid=$(api POST /projects -d '{"name":"copy-e2e"}' | py 'print(d["id"])')
+api PATCH "/projects/$pid/clusters" -d "{\"sourceClusterId\":\"$src\",\"targetClusterId\":\"$tgt\"}" >/dev/null
+for side in source target; do
+  job=$(api POST "/projects/$pid/collect" -d "{\"side\":\"$side\"}" | py 'print(d["jobId"])')
+  for _ in $(seq 1 120); do s=$(api GET "/jobs/$job" | py 'print(d["state"], d.get("error") or "")'); case "$s" in Succeeded*) break;; Failed*) echo "$side collection: $s"; exit 1;; esac; sleep 2; done
+  echo "collected $side"
+done
+
+echo "== Decision and copy"
+claim=app/PersistentVolumeClaim/data
+api GET "/projects/$pid/storage" | py "r=next(x for x in d['rows'] if x['id']=='$claim'); print('recommended:', r['method']); sys.exit(0 if r['method']=='rsync-copy' else 1)"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$A" -H "$J" "$U/projects/$pid/copies" -d "{\"claimId\":\"$claim\"}")
+[ "$code" = 409 ] || { echo "a copy without a recorded decision was not refused ($code)"; exit 1; }
+api PUT "/projects/$pid/storage" -d "{\"claimId\":\"$claim\",\"decision\":{\"targetClass\":\"standard\",\"strategy\":\"Rsync volume copy\"}}" >/dev/null
+copy=$(api POST "/projects/$pid/copies" -d "{\"claimId\":\"$claim\",\"strategy\":\"nodeport\"}" | py 'print(d["id"])')
+
+echo "== First copy, application running"
+api POST "/copies/$copy/seed" -d '{}' >/dev/null
+expect_copy "$copy" Seeded
+label=$(kubectl --context kind-target -n app get pvc data -o jsonpath='{.metadata.labels.migration-studio\.openai/copy}')
+[ "$label" = "$copy" ] || { echo "target claim label ($label) is not the copy id"; exit 1; }
+files=$(target_files); echo "$files"
+[ "$files" = "./dir/n.txt=nested
+./first.txt=one
+./gone.txt=old" ] || { echo "unexpected files after the first copy"; exit 1; }
+for c in kind-source kind-target; do   # pv-migrate removed its temporary objects
+  left=$(kubectl --context $c -n app get secrets,jobs,deployments,services -l app.kubernetes.io/name=pv-migrate -o name)
+  [ -z "$left" ] || { echo "pv-migrate objects left on $c: $left"; exit 1; }
+done
+
+echo "== Changes on the source, then a final copy"
+pod=$(kubectl --context kind-source -n app get pods -l app=writer -o jsonpath='{.items[0].metadata.name}')
+kubectl --context kind-source -n app exec "$pod" -- sh -c 'echo two > /data/second.txt && rm /data/gone.txt && echo changed > /data/first.txt'
+# While the application runs, the final copy is refused and nothing changes.
+api POST "/copies/$copy/final" -d '{"confirmTarget":"app/data","writersStopped":true}' >/dev/null
+expect_copy "$copy" Seeded
+api GET "/copies/$copy" | py 'print("refused:", d["detail"]); sys.exit(0 if "Scale the application to zero" in (d["detail"] or "") else 1)'
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$A" -H "$J" "$U/copies/$copy/final" -d '{"confirmTarget":"app/wrong","writersStopped":true}')
+[ "$code" = 400 ] || { echo "a wrong confirmation was not refused ($code)"; exit 1; }
+kubectl --context kind-source -n app scale deploy/writer --replicas=0
+for _ in $(seq 1 60); do [ -z "$(kubectl --context kind-source -n app get pods -l app=writer -o name)" ] && break; sleep 2; done
+api POST "/copies/$copy/final" -d '{"confirmTarget":"app/data","writersStopped":true}' >/dev/null
+expect_copy "$copy" Copied
+files=$(target_files); echo "$files"
+[ "$files" = "./dir/n.txt=nested
+./first.txt=changed
+./second.txt=two" ] || { echo "unexpected files after the final copy"; exit 1; }
+# The source is untouched: same claim, still Bound, the Deployment still there at zero.
+[ "$(kubectl --context kind-source -n app get pvc data -o jsonpath='{.status.phase}')" = Bound ] || { echo "source claim is not Bound"; exit 1; }
+api GET "/copies/$copy" | py '[print(h["n"], h["phase"], h["status"], h.get("seconds")) for h in reversed(d["history"])]'
+echo "Volume copy end to end: OK"

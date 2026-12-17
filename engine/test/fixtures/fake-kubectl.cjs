@@ -9,9 +9,11 @@ const ctx = ctxIndex >= 0 ? args[ctxIndex + 1] : undefined;
 const out = v => { process.stdout.write(JSON.stringify(v)); process.exit(0); };
 const fail = msg => { process.stderr.write(msg); process.exit(1); };
 
+// Extra contexts (for example data logins) come from contexts.json next to the kubeconfig.
+const extra = fs.existsSync(path.join(dir, 'contexts.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'contexts.json'), 'utf8')) : [];
 if (args.includes('config') && args.includes('view')) out({
   'current-context': 'lab-source',
-  contexts: ['lab-source', 'lab-target', 'lab-target-pilot', 'alias-of-source', 'denied', 'down'].map(n => ({ name: n, context: { cluster: n + '-cluster', user: 'admin@corp' } })),
+  contexts: ['lab-source', 'lab-target', 'lab-target-pilot', 'alias-of-source', 'denied', 'down', ...extra].map(n => ({ name: n, context: { cluster: n + '-cluster', user: 'admin@corp' } })),
   clusters: ['lab-source', 'lab-target', 'lab-target-pilot', 'alias-of-source', 'denied', 'down'].map(n => ({ name: n + '-cluster', cluster: { server: 'https://' + n + '.example:6443', 'certificate-authority-data': 'DATA+OMITTED' } })),
   users: [{ name: 'admin@corp', user: { token: 'REDACTED' } }],
 });

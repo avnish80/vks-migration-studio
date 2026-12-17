@@ -69,6 +69,39 @@ docker exec vks-studio cat /data/token
 
 Reach it through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 <jump-host>`), not by publishing the port. To upgrade, `docker pull` the new tag, `docker rm -f vks-studio` and run it again: data and token stay in the volume.
 
+### Copy a volume (direct copy with pv-migrate)
+
+For a claim whose recorded decision is **Rsync volume copy**, the engine can run the copy. It uses
+[pv-migrate](https://github.com/utkuozdemir/pv-migrate) 3.7.0 (in the image): the source pushes with
+rsync over SSH to a temporary endpoint on the target. The source claim is mounted read-only and the
+engine never scales, changes or deletes anything on the source.
+
+1. **Create a data login for the namespace on each cluster** and add both to the engine's kubeconfig
+   (same way as the pilot login). The engine finds them by name, `<context>-data-<namespace>`.
+
+   ```bash
+   scripts/data-kubeconfig.sh <source-context> <namespace> source
+   scripts/data-kubeconfig.sh <target-context> <namespace> target
+   ```
+
+   Read `deploy/kubernetes/data-rbac.yaml` first: pv-migrate installs Helm releases, so this login
+   can read and write Secrets in that namespace. Remove it when the copies are done.
+2. **Stateful data → open the claim → Copy → Prepare copy.** Choose *Run without root* where the
+   namespace enforces the restricted Pod Security Standard (the VKS default); file ownership and
+   modes are then not preserved.
+3. **Copy now** while the application runs. Repeat it to shorten the final copy.
+4. **Scale the application to zero on the source yourself**, then run the **final copy** (type the
+   claim to confirm). It refuses to run while any Pod uses the claim. Into a claim the copy created,
+   it also removes files that no longer exist on the source.
+5. The copy is not a validation: compare the data before starting the application on the target.
+
+The target needs a LoadBalancer address the source cluster can reach on the SSH port (pv-migrate
+falls back to a node port). Both clusters pull `docker.io/utkuozdemir/pv-migrate-sshd` and
+`pv-migrate-rsync`; for a private registry, mount a Helm values file and set
+`STUDIO_PV_MIGRATE_VALUES` to its path. `STUDIO_COPY_PARALLEL` (default 2) sets how many copies run
+at once. Stop the container with `docker stop -t 120` so a running copy can remove its temporary
+objects.
+
 ### Operations
 
 - **Expired logins.** A collection whose login is rejected (an expired `kubectl vsphere login`, a revoked token) is **paused**, not failed, and keeps no partial inventory. Log in again and update the kubeconfig, then press **Resume** on the project page, collect again, or **Check** the cluster on **Clusters**: each resumes it.

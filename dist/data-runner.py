@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Copies one PersistentVolumeClaim's files to a target cluster with pv-migrate (rsync over SSH, pushed
+from the source). Follows the checks of the VKS validated procedure (vmware/vks-validated-solutions,
+VKS-Migrations/Any-K8s-to-VKS, Apache-2.0).
+
+  data-runner.py preflight --request request.json --out receipt.json
+  data-runner.py copy      --request request.json --out receipt.json --log copy.log
+
+Rules this runner keeps:
+  - The source claim is mounted read-only by pv-migrate and is never changed, scaled or deleted here.
+  - A "seed" copy may run while the application is live; a "final" copy refuses to run while any
+    Pod still uses the source or target claim.
+  - Files on the target that no longer exist on the source are removed only on a final copy into a
+    claim this runner created for this copy.
+  - Nothing is forced. A check that cannot be answered counts as failed.
+"""
+import argparse,datetime,decimal,json,os,re,signal,subprocess,sys,time
+from pathlib import Path
+
+LABEL='migration-studio.openai/copy'
+RELEASE_PREFIX='pv-migrate-'
+RESTRICTED_VALUES=Path(__file__).with_name('pv-migrate-restricted-values.yaml')
+NAME=re.compile(r'^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
+OPERATION=re.compile(r'^[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$')
+
+def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+class Refused(Exception):
+    """A check failed before anything was started."""
+
+class Kubectl(RuntimeError):
+    def __init__(self,message,stderr=''):super().__init__(message);self.stderr=stderr
+
+def kubectl(context,args,body=None,timeout=60):
+    try:result=subprocess.run(['kubectl','--context='+context,'--request-timeout=30s']+args,input=body,capture_output=True,text=True,timeout=timeout)
+    except subprocess.TimeoutExpired:raise Kubectl('kubectl did not answer in time')
+    if result.returncode:raise Kubectl('kubectl request failed',result.stderr)
+    return result.stdout
+
+def get(context,args):
+    """One object as a dict, None when it does not exist. Any other failure is an error."""
+    try:return json.loads(kubectl(context,['get']+args+['-o','json']))
+    except Kubectl as e:
+        if 'NotFound' in e.stderr or 'not found' in e.stderr:return None
+        if 'Forbidden' in e.stderr or 'forbidden' in e.stderr:raise Refused('The data login is not allowed to read '+' '.join(a for a in args if not a.startswith('-'))+'. Create it again with scripts/data-kubeconfig.sh.')
+        raise Refused('The cluster did not answer a request for '+' '.join(a for a in args if not a.startswith('-'))+'.')
+
+def quantity(value):
+    """A Kubernetes storage quantity in bytes (exact)."""
+    decimal.getcontext().prec=100;D=decimal.Decimal
+    m=re.fullmatch(r'([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))((?:[eE][+-]?[0-9]+)|(?:[KMGTPE]i)|[numkKMGTPE]?)',str(value))
+    if not m:raise Refused('Unsupported storage quantity: '+str(value))
+    number,suffix=m.groups()
+    if suffix.endswith('i'):scale=D(1024)**('KMGTPE'.index(suffix[0])+1)
+    elif suffix[:1] in ('e','E') and len(suffix)>1:scale=D(10)**int(suffix[1:])
+    else:scale=D(10)**{'n':-9,'u':-6,'m':-3,'':0,'k':3,'K':3,'M':6,'G':9,'T':12,'P':15,'E':18}[suffix]
+    result=D(number)*scale
+    if result<=0:raise Refused('Storage quantity must be positive: '+str(value))
+    return result
+
+def validate_request(r):
+    if not isinstance(r,dict) or r.get('kind')!='VolumeCopyRequest' or r.get('phase') not in ('seed','final'):raise Refused('Invalid copy request')
+    for side in ('source','target'):
+        s=r.get(side)
+        if not isinstance(s,dict):raise Refused('Invalid copy request')
+        ctx=s.get('context')
+        if not isinstance(ctx,str) or not ctx or len(ctx)>300 or ctx.startswith('-') or re.search(r'\s',ctx):raise Refused('Invalid context name')
+        for k in ('namespace','claim'):
+            if not isinstance(s.get(k),str) or not NAME.match(s[k]):raise Refused('Invalid '+k+' name')
+        if not isinstance(s.get('clusterUid'),str) or not s['clusterUid']:raise Refused('The cluster identity of the '+side+' is not known; check the cluster on the Clusters page first.')
+    if r['source']['clusterUid']==r['target']['clusterUid']:raise Refused('Source and target are the same cluster.')
+    if not isinstance(r.get('copyId'),str) or not re.fullmatch(r'[a-f0-9-]{8,64}',r['copyId']):raise Refused('Invalid copy request')
+    if not isinstance(r.get('operationId'),str) or not OPERATION.match(r['operationId']):raise Refused('Invalid copy request')
+    if r.get('strategy') not in ('loadbalancer','nodeport'):raise Refused('Invalid copy request')
+    c=r.get('createClass')
+    if c is not None and (not isinstance(c,str) or not NAME.match(c)):raise Refused('Invalid target StorageClass name')
+    for f in r.get('valuesFiles') or []:
+        if not isinstance(f,str) or not os.path.isfile(f):raise Refused('Helm values file not found: '+str(f))
+    return r
+
+def users(context,namespace,claim):
+    """Pods that still use the claim (finished Pods do not count)."""
+    pods=get(context,['pods','-n',namespace])
+    if pods is None or not isinstance(pods.get('items'),list):raise Refused('Could not list Pods in '+namespace+'.')
+    return sorted(p['metadata']['name'] for p in pods['items']
+        if p.get('status',{}).get('phase') not in ('Succeeded','Failed')
+        and any((v.get('persistentVolumeClaim') or {}).get('claimName')==claim for v in p.get('spec',{}).get('volumes',[]) or []))
+
+def leftovers(context,namespace,prefix):
+    """Helm releases an earlier, interrupted attempt of this copy left behind."""
+    secrets=get(context,['secrets','-n',namespace,'-l','owner=helm'])
+    if secrets is None:raise Refused('Could not list Helm releases in '+namespace+'.')
+    names=set()
+    for s in secrets.get('items',[]):
+        n=s.get('metadata',{}).get('labels',{}).get('name','')
+        if n.startswith(prefix):names.add(n)
+    return sorted(names)
+
+def namespace_checks(side,s,non_root,checks):
+    system=get(s['context'],['namespace','kube-system'])
+    uid=(system or {}).get('metadata',{}).get('uid')
+    ok=uid==s['clusterUid']
+    checks.append({'name':side+' cluster identity','ok':ok,'detail':'' if ok else 'The login "'+s['context']+'" reaches a different cluster than the one registered.'})
+    if not ok:raise Refused(checks[-1]['detail'])
+    ns=get(s['context'],['namespace',s['namespace']])
+    if not ns or ns.get('metadata',{}).get('deletionTimestamp') or ns.get('status',{}).get('phase')!='Active':
+        raise Refused('Namespace '+s['namespace']+' does not exist or is being deleted on the '+side+'.')
+    level=ns['metadata'].get('labels',{}).get('pod-security.kubernetes.io/enforce','')
+    ok=non_root or level!='restricted'
+    checks.append({'name':side+' Pod Security','ok':ok,'detail':('enforces "'+level+'"' if level else 'no enforced level')+('' if ok else ': the copy Pods run as root by default. Choose "Run without root", or relax the namespace for the copy.')})
+    if not ok:raise Refused('Namespace '+s['namespace']+' on the '+side+' enforces the restricted Pod Security Standard. Choose "Run without root" (file ownership is then not preserved), or relax the namespace for the copy.')
+    return ns['metadata']['uid']
+
+def bound_claim(side,s,checks):
+    """The claim and its volume, checked as a Bound filesystem pair."""
+    pvc=get(s['context'],['pvc','-n',s['namespace'],s['claim']])
+    if pvc is None:return None,None
+    spec=pvc.get('spec',{});status=pvc.get('status',{})
+    if pvc['metadata'].get('deletionTimestamp'):raise Refused('The '+side+' claim '+s['namespace']+'/'+s['claim']+' is being deleted.')
+    if spec.get('volumeMode','Filesystem')!='Filesystem':raise Refused('The '+side+' claim is a raw block volume; a file copy cannot move it.')
+    if any(c.get('type') in ('Resizing','FileSystemResizePending') and c.get('status')=='True' for c in status.get('conditions') or []):raise Refused('The '+side+' claim is being resized; wait for it to finish.')
+    if status.get('phase')!='Bound' or not spec.get('volumeName'):return pvc,None
+    pv=get(s['context'],['pv',spec['volumeName']])
+    ref=(pv or {}).get('spec',{}).get('claimRef') or {}
+    if not pv or pv.get('status',{}).get('phase')!='Bound' or ref.get('uid')!=pvc['metadata']['uid'] or pv['spec'].get('volumeMode','Filesystem')!='Filesystem':
+        raise Refused('The '+side+' claim and its PersistentVolume do not form a Bound filesystem pair.')
+    checks.append({'name':side+' claim','ok':True,'detail':s['namespace']+'/'+s['claim']+' on '+pv['metadata']['name']+', '+str(pv['spec'].get('capacity',{}).get('storage'))})
+    return pvc,pv
+
+def same_backing(a,b):
+    ac=a['spec'].get('csi');bc=b['spec'].get('csi');an=a['spec'].get('nfs');bn=b['spec'].get('nfs')
+    return bool((ac and bc and ac.get('driver')==bc.get('driver') and ac.get('volumeHandle')==bc.get('volumeHandle')) or (an and bn and an.get('server')==bn.get('server') and an.get('path')==bn.get('path')))
+
+def preflight(r):
+    """Every check, in order. Returns what the copy needs; raises Refused with the first failure."""
+    checks=[];src=r['source'];dst=r['target'];final=r['phase']=='final';non_root=bool(r.get('nonRoot'))
+    namespace_checks('source',src,non_root,checks);namespace_checks('target',dst,non_root,checks)
+    spvc,spv=bound_claim('source',src,checks)
+    if spvc is None:raise Refused('The source claim '+src['namespace']+'/'+src['claim']+' does not exist.')
+    if spv is None:raise Refused('The source claim is not Bound.')
+    expected=r.get('expect') or {}
+    if expected.get('sourceClaimUid') and expected['sourceClaimUid']!=spvc['metadata']['uid']:raise Refused('The source claim was replaced since this copy began (its UID changed). Start a new copy.')
+    size=spv['spec']['capacity']['storage'];modes=spvc['spec'].get('accessModes') or []
+    tpvc,tpv=bound_claim('target',dst,checks)
+    ours=bool(tpvc) and tpvc['metadata'].get('labels',{}).get(LABEL)==r['copyId']
+    if tpvc is None:
+        if not r.get('createClass'):raise Refused('The target claim does not exist and no target StorageClass was chosen.')
+        if expected.get('targetClaimUid'):raise Refused('The target claim this copy wrote to is gone. Start a new copy.')
+        sc=get(dst['context'],['storageclass',r['createClass']])
+        if sc is None:raise Refused('StorageClass '+r['createClass']+' does not exist on the target.')
+        checks.append({'name':'target claim','ok':True,'detail':'will be created: '+size+', class '+r['createClass']})
+    else:
+        if expected.get('targetClaimUid') and expected['targetClaimUid']!=tpvc['metadata']['uid']:raise Refused('The target claim was replaced since this copy began (its UID changed). Start a new copy.')
+        if not any(m in ('ReadWriteOnce','ReadWriteMany','ReadWriteOncePod') for m in tpvc['spec'].get('accessModes') or []):raise Refused('The target claim is not writable.')
+        if tpv is None:
+            # A claim waiting for its first consumer binds when the copy mounts it; only one this copy created is trusted to.
+            if not ours:raise Refused('The target claim exists but is not Bound.')
+            capacity=tpvc['spec'].get('resources',{}).get('requests',{}).get('storage')
+        else:
+            if same_backing(spv,tpv):raise Refused('Source and target claims are the same underlying volume.')
+            capacity=tpvc.get('status',{}).get('capacity',{}).get('storage') or tpv['spec']['capacity']['storage']
+        if quantity(capacity)<quantity(size):raise Refused('The target claim ('+str(capacity)+') is smaller than the source volume ('+size+').')
+        if not ours:checks.append({'name':'target claim ownership','ok':True,'detail':'not created by this copy: files that exist only on the target are kept'})
+    busy_target=users(dst['context'],dst['namespace'],dst['claim']) if tpvc is not None else []
+    if busy_target:raise Refused('Pods on the target still use the claim: '+', '.join(busy_target[:5])+'. Stop them first.')
+    busy_source=users(src['context'],src['namespace'],src['claim'])
+    if final and busy_source:raise Refused('Pods on the source still use the claim: '+', '.join(busy_source[:5])+'. Scale the application to zero, wait for its Pods to end, then run the final copy.')
+    if busy_source and 'ReadWriteOncePod' in modes:raise Refused('The source claim is ReadWriteOncePod and in use: it cannot be read while the application runs. Run the final copy with the application stopped.')
+    checks.append({'name':'writers','ok':True,'detail':'source in use by '+', '.join(busy_source[:5]) if busy_source else 'no Pod uses the source or target claim'})
+    prefix=RELEASE_PREFIX+r['operationId'].rsplit('-',1)[0]+'-'
+    left={side:leftovers(s['context'],s['namespace'],prefix) for side,s in (('source',src),('target',dst))}
+    if left['source'] or left['target']:
+        raise Refused('An earlier attempt of this copy left Helm releases behind ('+', '.join(left['source']+left['target'])+'). Remove them with "helm uninstall" in the namespace, then try again.')
+    return {'checks':checks,'size':size,'modes':modes,'sourceClaimUid':spvc['metadata']['uid'],'targetClaimUid':tpvc['metadata']['uid'] if tpvc else None,
+            'targetExists':tpvc is not None,'ours':ours,'live':bool(busy_source),'sourceUsers':busy_source}
+
+def create_claim(r,facts):
+    dst=r['target']
+    claim={'apiVersion':'v1','kind':'PersistentVolumeClaim','metadata':{'name':dst['claim'],'namespace':dst['namespace'],'labels':{LABEL:r['copyId']},
+        'annotations':{'migration-studio.openai/copied-from':r['source']['namespace']+'/'+r['source']['claim']}},
+        'spec':{'storageClassName':r['createClass'],'accessModes':facts['modes'] or ['ReadWriteOnce'],'volumeMode':'Filesystem','resources':{'requests':{'storage':facts['size']}}}}
+    try:created=json.loads(kubectl(dst['context'],['create','-f','-','-o','json'],json.dumps(claim)))
+    except Kubectl as e:
+        raise Refused('The target claim could not be created'+(': the data login is not allowed to (create the target login with "target").' if 'orbidden' in e.stderr else '. Check the StorageClass and quota on the target.'))
+    return created['metadata']['uid']
+
+def migrate_args(r,facts,delete_extraneous):
+    src=r['source'];dst=r['target']
+    args=['--source',src['claim'],'--source-context',src['context'],'--source-namespace',src['namespace'],
+          '--dest',dst['claim'],'--dest-context',dst['context'],'--dest-namespace',dst['namespace'],
+          '--strategies',r['strategy'],'--rsync-push','--id',r['operationId'],
+          '--helm-timeout',r.get('helmTimeout','5m'),'--loadbalancer-timeout',r.get('loadBalancerTimeout','5m')]
+    if facts['live']:args.append('--ignore-mounted')
+    if delete_extraneous:args.append('--dest-delete-extraneous-files')
+    if r.get('nonRoot'):args+=['--non-root','--helm-values',str(RESTRICTED_VALUES)]
+    for f in r.get('valuesFiles') or []:args+=['--helm-values',f]
+    return args
+
+STOP=[]
+def run_migrate(binary,args,log,timeout):
+    """Runs pv-migrate with its output in the log file. Returns (exit code, why it was stopped or None)."""
+    with open(log,'ab') as out:
+        out.write(('$ pv-migrate '+' '.join(args)+'\n').encode())
+        out.flush()
+        try:proc=subprocess.Popen([binary]+args,stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
+        except FileNotFoundError:raise Refused('pv-migrate is not installed where the engine runs.')
+        deadline=time.time()+timeout
+        while True:
+            try:return proc.wait(timeout=0.5),None
+            except subprocess.TimeoutExpired:
+                if not STOP and time.time()<deadline:continue
+            why='stopped' if STOP else 'timeout'
+            proc.send_signal(signal.SIGTERM)   # pv-migrate removes its temporary objects on SIGTERM
+            try:proc.wait(timeout=180)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait()
+            return proc.returncode,why
+
+def tail(log,lines=40):
+    try:text=Path(log).read_text(errors='replace')
+    except OSError:return []
+    return [l[:400] for l in text.splitlines()[-lines:]]
+
+def execute(command,r,log,binary):
+    started=now();t0=time.time()
+    receipt={'kind':'VolumeCopyResult','schemaVersion':1,'command':command,'copyId':r.get('copyId'),'phase':r.get('phase'),'operationId':r.get('operationId'),'startedAt':started,'status':'Refused','checks':[]}
+    try:
+        validate_request(r)
+        facts=preflight(r)
+        receipt.update({'checks':facts['checks'],'sourceClaimUid':facts['sourceClaimUid'],'targetClaimUid':facts['targetClaimUid'],'size':facts['size'],'live':facts['live'],'sourceUsers':facts['sourceUsers'],'targetCreated':False})
+        if command=='preflight':
+            receipt['status']='Passed'
+            return receipt
+        ours=facts['ours']
+        if not facts['targetExists']:
+            receipt['targetClaimUid']=create_claim(r,facts);receipt['targetCreated']=True;ours=True
+        delete_extraneous=r['phase']=='final' and ours
+        args=migrate_args(r,facts,delete_extraneous)
+        receipt.update({'arguments':args,'deletedExtraneous':delete_extraneous,'status':'Failed'})
+        code,why=run_migrate(binary,args,log,int(r.get('timeoutSeconds',86400)))
+        receipt['exitCode']=code
+        if why=='stopped':receipt['reason']='The engine was stopped during the copy, and the copy was stopped with it. Run it again; files already copied are not copied twice.'
+        elif why:receipt['reason']='The copy did not finish in the time allowed and was stopped.'
+        elif code!=0:receipt['reason']='pv-migrate reported a failure. See the log.'
+        else:
+            # The copy only counts if both claims are still the ones that were checked.
+            src=r['source'];dst=r['target']
+            after_s=get(src['context'],['pvc','-n',src['namespace'],src['claim']]);after_t=get(dst['context'],['pvc','-n',dst['namespace'],dst['claim']])
+            if not after_s or after_s['metadata']['uid']!=receipt['sourceClaimUid'] or not after_t or after_t['metadata']['uid']!=receipt['targetClaimUid']:
+                receipt['reason']='A claim was replaced while the copy ran. Do not use the target copy.'
+            elif r['phase']=='final' and users(src['context'],src['namespace'],src['claim']):
+                receipt['reason']='A Pod started using the source claim during the final copy: the copy may be incomplete. Stop it and run the final copy again.'
+            else:receipt['status']='Passed'
+    except Refused as e:
+        if receipt['status']!='Failed':receipt['status']='Refused'
+        receipt['reason']=str(e)
+    except Exception as e:   # never leave the engine without a receipt
+        receipt['status']='Failed' if receipt.get('arguments') else 'Refused'
+        receipt['reason']='Unexpected error: '+type(e).__name__
+    receipt['finishedAt']=now();receipt['seconds']=round(time.time()-t0,1)
+    if command=='copy' and log:receipt['logTail']=tail(log)
+    return receipt
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('command',choices=['preflight','copy']);p.add_argument('--request',required=True);p.add_argument('--out',required=True);p.add_argument('--log');p.add_argument('--pv-migrate',default='pv-migrate')
+    a=p.parse_args()
+    signal.signal(signal.SIGTERM,lambda *_:STOP.append(1))
+    try:r=json.loads(Path(a.request).read_text())
+    except (OSError,ValueError):r={}
+    if a.command=='copy' and not a.log:p.error('--log is required for copy')
+    receipt=execute(a.command,r,a.log,a.pv_migrate)
+    tmp=a.out+'.tmp'
+    with open(tmp,'w') as f:json.dump(receipt,f,indent=1)
+    os.replace(tmp,a.out)
+    return 0 if receipt['status']=='Passed' else 1
+
+if __name__=='__main__':sys.exit(main())

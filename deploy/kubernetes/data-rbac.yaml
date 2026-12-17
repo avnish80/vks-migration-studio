@@ -1,0 +1,78 @@
+# Data login for VKS Migration Studio: lets the engine copy the volumes of ONE namespace
+# (__NAMESPACE__) with pv-migrate. Created by scripts/data-kubeconfig.sh (or .ps1), which replaces
+# __NAMESPACE__ and __NAME__ (vks-migration-studio-data-<namespace>) and, for a source cluster,
+# removes the lines marked target-only. Create one on the source and one on the target.
+#
+# What this login can do in __NAMESPACE__, and why:
+#   - pv-migrate installs a small Helm release per copy: on the source a Job that mounts the claim
+#     READ-ONLY and pushes with rsync over SSH; on the target an SSH endpoint that mounts the new claim.
+#   - Helm keeps its release records in Secrets, so this login can read and write Secrets in this
+#     namespace. Anyone who can create Jobs here can already mount them; treat this login like a
+#     namespace administrator's and remove it when the copies are done.
+#   - It cannot change or delete workloads' Pods, StatefulSets, PersistentVolumeClaims or data on
+#     the source. On the target it can create the destination claim; it cannot delete claims.
+#
+# The token does not expire. Revoke it (and everything here) with:
+#   kubectl -n __NAMESPACE__ delete rolebinding,role __NAME__
+#   kubectl delete clusterrolebinding __NAME__
+#   kubectl -n vks-migration-studio-data delete secret __NAME__-token
+#   kubectl -n vks-migration-studio-data delete serviceaccount __NAME__
+apiVersion: v1
+kind: Namespace
+metadata: { name: vks-migration-studio-data }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: __NAME__, namespace: vks-migration-studio-data }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: __NAME__-token
+  namespace: vks-migration-studio-data
+  annotations: { kubernetes.io/service-account.name: __NAME__ }
+type: kubernetes.io/service-account-token
+---
+# Cluster-wide, read-only: cluster and namespace identity, the volume behind a claim, its class, and
+# node addresses (pv-migrate falls back to a node port when a load balancer gets no address).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: vks-migration-studio-data }
+rules:
+  - { apiGroups: [""], resources: [namespaces, persistentvolumes], verbs: [get] }
+  - { apiGroups: [storage.k8s.io], resources: [storageclasses], verbs: [get] }
+  - { apiGroups: [""], resources: [nodes], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: __NAME__ }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: vks-migration-studio-data }
+subjects:
+  - { kind: ServiceAccount, name: __NAME__, namespace: vks-migration-studio-data }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: __NAME__, namespace: __NAMESPACE__ }
+rules:
+  # Read the claims and what mounts them.
+  - { apiGroups: [""], resources: [persistentvolumeclaims], verbs: [get, list] }
+  - { apiGroups: [""], resources: [persistentvolumeclaims], verbs: [create] }   # target-only
+  - { apiGroups: [""], resources: [pods], verbs: [get, list, watch] }
+  - { apiGroups: [""], resources: [pods/log], verbs: [get] }
+  - { apiGroups: [""], resources: [events], verbs: [get, list] }
+  - { apiGroups: [apps], resources: [replicasets], verbs: [get, list] }
+  # pv-migrate's temporary objects, installed and removed with Helm.
+  - { apiGroups: [""], resources: [secrets, serviceaccounts], verbs: [get, list, create, update, patch, delete] }
+  - { apiGroups: [batch], resources: [jobs], verbs: [get, list, watch, create, update, patch, delete] }
+  - { apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [get, list, create, update, patch, delete] }
+  - { apiGroups: [apps], resources: [deployments], verbs: [get, list, watch, create, update, patch, delete] }   # target-only
+  - { apiGroups: [""], resources: [services], verbs: [get, list, watch, create, update, patch, delete] }   # target-only
+  - { apiGroups: [apps], resources: [deployments], verbs: [get, list] }   # source-only
+  - { apiGroups: [""], resources: [services], verbs: [get, list] }   # source-only
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: __NAME__, namespace: __NAMESPACE__ }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: __NAME__ }
+subjects:
+  - { kind: ServiceAccount, name: __NAME__, namespace: vks-migration-studio-data }

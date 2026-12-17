@@ -187,6 +187,44 @@ const storage: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage };
+const copies: Migration = {
+  async up(db: Kysely<any>) {
+    await db.transaction().execute(async trx => {
+      // One volume copy (pv-migrate) from the project's source to its target, and each attempt's receipt.
+      await trx.schema.createTable('copies')
+        .addColumn('id', 'text', c => c.primaryKey())
+        .addColumn('project_id', 'text', c => c.notNull().references('projects.id'))
+        .addColumn('claim_id', 'text', c => c.notNull())
+        .addColumn('namespace', 'text', c => c.notNull())
+        .addColumn('claim', 'text', c => c.notNull())
+        .addColumn('target_class', 'text', c => c.notNull())
+        .addColumn('options', 'text', c => c.notNull())
+        .addColumn('state', 'text', c => c.notNull())
+        .addColumn('detail', 'text')
+        .addColumn('source_claim_uid', 'text')
+        .addColumn('target_claim_uid', 'text')
+        .addColumn('attempts', 'integer', c => c.notNull().defaultTo(0))
+        .addColumn('seeded_at', 'text')
+        .addColumn('created_at', 'text', c => c.notNull())
+        .addColumn('updated_at', 'text', c => c.notNull())
+        .execute();
+      await sql`create unique index copies_one_open_per_claim on copies (project_id, claim_id) where state not in ('Copied','Discarded')`.execute(trx);
+      await trx.schema.createTable('copy_attempts')
+        .addColumn('id', 'text', c => c.primaryKey())
+        .addColumn('copy_id', 'text', c => c.notNull().references('copies.id'))
+        .addColumn('n', 'integer', c => c.notNull())
+        .addColumn('phase', 'text', c => c.notNull())
+        .addColumn('status', 'text', c => c.notNull())
+        .addColumn('previous_state', 'text', c => c.notNull())
+        .addColumn('receipt', 'text')
+        .addColumn('started_at', 'text', c => c.notNull())
+        .addColumn('finished_at', 'text')
+        .execute();
+      await trx.schema.createIndex('copy_attempts_copy').on('copy_attempts').columns(['copy_id', 'n']).execute();
+    });
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };

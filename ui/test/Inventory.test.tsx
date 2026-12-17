@@ -204,4 +204,47 @@ describe('stateful data', () => {
     expect(JSON.parse(String(calls.find(c => c.init?.method === 'PUT')!.init!.body)).claimId).toBe('app/PersistentVolumeClaim/pg-data');
     expect(await screen.findByText('Plan incomplete')).toBeTruthy();
   });
+
+  it('prepares a copy, runs it, and asks for the claim before the final copy', async () => {
+    window.history.replaceState(null, '', '/estate?project=p1');
+    const row = { id: 'app/PersistentVolumeClaim/uploads', kind: 'PersistentVolumeClaim', namespace: 'app', name: 'uploads', request: '20Gi', gib: 20, accessModes: ['ReadWriteOnce'], volumeMode: 'Filesystem',
+      sourceClass: 'nfs', driver: 'nfs.csi.k8s.io', consumers: [], application: null, method: 'rsync-copy', label: 'Direct copy', strategy: 'Rsync volume copy', downtime: 'Short', reasons: ['File volume.'], cautions: [], prerequisites: [], alternatives: [],
+      targetClass: { name: 'vsan', provisioner: 'csi.vsphere.vmware.com', why: 'default' }, copyHours: 0.1, decision: { strategy: 'Rsync volume copy', targetClass: 'vsan' }, status: 'Plan incomplete', missing: [], blockers: [], unknowns: [] };
+    const base = { id: 'k1', projectId: 'p1', claimId: row.id, namespace: 'app', claim: 'uploads', targetClass: 'vsan', options: { nonRoot: true, strategy: 'loadbalancer' }, detail: null, attempts: 0, seededAt: null, createdAt: '', updatedAt: '',
+      logins: [{ side: 'source', context: 's-data-app', present: true, command: 'scripts/data-kubeconfig.sh s app source' }, { side: 'target', context: 't-data-app', present: true, command: 'scripts/data-kubeconfig.sh t app target' }], log: [], history: [] };
+    let copy: Record<string, unknown> | null = null;
+    const sent: Record<string, unknown> = {};
+    mockApi({
+      'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
+      'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/snapshots': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [{ id: 'w1', resource: 'app/Deployment/pg', kind: 'Deployment', namespace: 'app', name: 'pg', state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null }] } }),
+      'GET /api/projects/p1/storage?copyMiBps=100': () => ({ status: 200, body: { sourceSnapshotId: 's', targetSnapshotId: 't', copyMiBps: 100, vcenter: null, strategies: ['Rsync volume copy'], targetClasses: [{ name: 'vsan', provisioner: 'csi.vsphere.vmware.com', default: true }],
+        totals: { 'rsync-copy': { volumes: 1, gib: 20 } }, gaps: [], groups: [], rows: [row] } }),
+      'GET /api/projects/p1/copies': () => ({ status: 200, body: { items: copy ? [copy] : [] } }),
+      'GET /api/copies/k1': () => ({ status: 200, body: copy }),
+      'POST /api/projects/p1/copies': init => { sent.create = JSON.parse(String(init?.body)); copy = { ...base, state: 'Ready', actions: ['seed', 'final', 'discard'] }; return { status: 201, body: copy }; },
+      'POST /api/copies/k1/seed': () => { copy = { ...base, state: 'Seeded', attempts: 1, seededAt: '2026-12-18T01:00:00Z', actions: ['seed', 'final', 'discard'], log: ['copied'], history: [{ n: 1, phase: 'seed', status: 'Passed', startedAt: '2026-12-18T01:00:00Z', finishedAt: null, reason: null, seconds: 12, targetCreated: true }] }; return { status: 202, body: copy }; },
+      'POST /api/copies/k1/final': init => { sent.final = JSON.parse(String(init?.body)); copy = { ...base, state: 'Finalizing', attempts: 2, actions: [], history: [] }; return { status: 202, body: copy }; },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText('Open app/uploads'));
+    fireEvent.click(await screen.findByLabelText(/Run without root/));
+    fireEvent.click(screen.getByRole('button', { name: 'Prepare copy' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy now' }));
+    expect(sent.create).toEqual({ claimId: row.id, nonRoot: true, strategy: 'loadbalancer' });
+    expect(await screen.findByText('First copy done')).toBeTruthy();
+    expect(screen.getByText(/created the target claim/)).toBeTruthy();
+    const final = screen.getByRole('button', { name: 'Run final copy' }) as HTMLButtonElement;
+    expect(final.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Type app/uploads to confirm'), { target: { value: 'app/uploads' } });
+    expect(final.disabled).toBe(true);   // the stop must be confirmed too
+    fireEvent.click(screen.getByLabelText(/The application is stopped on the source/));
+    expect(final.disabled).toBe(false);
+    fireEvent.click(final);
+    expect(await screen.findByText('Final copy running')).toBeTruthy();
+    expect(sent.final).toEqual({ confirmTarget: 'app/uploads', writersStopped: true });
+    expect(screen.queryByRole('button', { name: 'Run final copy' })).toBeNull();
+  });
 });
