@@ -54,6 +54,28 @@ Use this when you can't run containers locally, or when the engine must reach cl
    ```
    On **Clusters**, choose `my-vks-context-pilot-payments` as the target's pilot login (the engine refuses the inventory login and any login that can write in every namespace). Each namespace gets its own login; the token does not expire, so revoke it when you are done (commands at the top of `deploy/kubernetes/pilot-rbac.yaml`). Within that namespace the login can change any Deployment or Service, so pilot in a namespace without production traffic. Collect the target inventory, then open a workload on the project page and **Plan a pilot**: give digest-pinned images and the smoke test, confirm the prerequisites, and follow the run page (validate → deploy → observe → inspect → clean up). The engine must be able to port-forward to the pilot Pod for the smoke test.
 
+### Run it with Docker instead
+
+On a jump host with Docker and access to both clusters, skip steps 3–4: put `studio.kubeconfig` in a folder owned by user 10001 and run
+
+```bash
+mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/config
+chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
+docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
+  -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
+  ghcr.io/avnish80/vks-migration-studio:1.3.0-alpha.1
+docker exec vks-studio cat /data/token
+```
+
+Reach it through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 <jump-host>`), not by publishing the port. To upgrade, `docker pull` the new tag, `docker rm -f vks-studio` and run it again: data and token stay in the volume.
+
+### Operations
+
+- **Expired logins.** A collection whose login is rejected (an expired `kubectl vsphere login`, a revoked token) is **paused**, not failed, and keeps no partial inventory. Log in again and update the kubeconfig, then press **Resume** on the project page, collect again, or **Check** the cluster on **Clusters**: each resumes it.
+- **Audit export.** **Audit log** → **Export JSON Lines** or **Export CSV** downloads the whole trail, oldest first. From a script: `curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/api/audit/export?format=jsonl&since=2026-12-01"` (`since` and `until` take ISO 8601 dates). Each export is itself recorded.
+- **Metrics.** `GET /api/metrics` serves Prometheus text with the same bearer token: version, uptime, projects, clusters by status, workloads by state (applications and platform add-ons), jobs by type and state (watch `state="Paused"`), pilot runs and step results, snapshots and audit events. To scrape it in the cluster, add the Service name to `STUDIO_ALLOWED_HOSTS` (for example `vks-migration-studio.vks-migration-studio.svc`) and give Prometheus the token as a bearer credential.
+- **Istio.** Collections read Istio VirtualServices, DestinationRules, Gateways and ServiceEntries, and workloads in a mesh (sidecar or ambient) get a *Service mesh membership* finding. Before a pilot deploys, the runner refuses if a VirtualService in any namespace routes to a pilot Service. Logins created before 1.3 lack these read permissions. To add them, re-run `collector-kubeconfig` and `pilot-kubeconfig` against the same contexts with a new output file name: that updates the permissions, the token stays the same, so your existing `studio.kubeconfig` keeps working and you can delete the new file.
+
 ## Try it in your browser (GitHub Codespaces)
 
 No local installs needed: everything runs in a cloud VM on your GitHub account.

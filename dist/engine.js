@@ -39,12 +39,14 @@ for(const v of p.volumes||[]){if(v.persistentVolumeClaim)link(r,`${m.namespace||
 if(p.serviceAccountName){link(r,`${m.namespace||'default'}/ServiceAccount/${p.serviceAccountName}`,'Workload identity');}
 if(p.nodeSelector||p.affinity||p.tolerations?.length)add(r,'Review','Compute','Scheduling constraints need mapping','Node selectors, affinity or tolerations exist in the pod specification.','Map target labels, taints and zones; validate placement and replica availability.');
 if(p.hostNetwork)add(r,'Review','Network','Host networking dependency','hostNetwork=true.','Verify target routing, admission policy, port conflicts and isolation.');
+if(r.kind!=='Pod'){const ms=mesh(resources.find(x=>x.kind==='Namespace'&&x.metadata?.name===(m.namespace||'default')),r.kind==='CronJob'?r.spec?.jobTemplate?.spec?.template?.metadata:r.spec?.template?.metadata);if(ms)add(r,'Review','Traffic','Service mesh membership',`Istio ${ms.mode} data plane${ms.waypoint?`; waypoint ${ms.waypoint}`:''}. Mesh mTLS, authorization and routing apply to this workload.`,'Install Istio on the target (the VKS Istio package or an equivalent) with the same data-plane mode, label the target namespace, and migrate the VirtualServices, DestinationRules, AuthorizationPolicies and PeerAuthentications it relies on. Without a mesh, mTLS, authorization and routing behave differently.');}
 const net=(r.spec?.template?.metadata?.annotations||m.annotations||{})['k8s.v1.cni.cncf.io/networks'];if(net)add(r,'Blocker','Network','Secondary network attachment requires mapping',String(net),'Map NAD, worker interfaces, VLAN, IPAM and supported destination topology; test interfaces and allowed/denied traffic.');
 if(r.kind==='StatefulSet'||p.volumes?.some(v=>v.persistentVolumeClaim))add(r,'Review','Storage','Stateful migration needs a consistency plan','StatefulSet or persistent volume attachment detected.','Choose replication or application-consistent backup, set RPO/RTO, quiesce writes and define reverse synchronization before cutover.');
 }
 if(r.kind==='PersistentVolumeClaim') {link(r,'storageclass:'+(s.storageClassName??'default'),'Storage class');add(r,'Review','Storage','Storage class and data mapping required',`Class ${s.storageClassName??'default'}; modes ${(s.accessModes||[]).join(', ')}; request ${s.resources?.requests?.storage||'unspecified'}.`,'Map to target CSI class; validate access mode, filesystem, volume capacity, snapshots and restore.');}
 if(r.kind==='Ingress'||r.kind==='HTTPRoute'||r.kind==='Gateway'){add(r,'Review','Traffic','Gateway behavior needs target mapping',`Class ${s.ingressClassName||s.gatewayClassName||a['kubernetes.io/ingress.class']||'unspecified'}; annotations: ${Object.keys(a).join(', ')||'none'}.`,'Map routing, TLS, authentication, timeouts, rewrites and WAF behavior. Validate with route-level tests before DNS change.');for(const rule of s.rules||[])for(const path of rule.http?.paths||[]){const n=path.backend?.service?.name||path.backend?.serviceName;if(n)link(r,`${m.namespace||'default'}/Service/${n}`,'Ingress backend');}for(const rule of s.rules||[])for(const ref of rule.backendRefs||[])link(r,`${ref.namespace||m.namespace||'default'}/${ref.kind||'Service'}/${ref.name}`,'Route backend');for(const ref of s.parentRefs||[])link(r,`${ref.namespace||m.namespace||'default'}/${ref.kind||'Gateway'}/${ref.name}`,'Route parent');}
 if(r.kind==='Service'){if(s.type==='LoadBalancer')add(r,'Review','Traffic','Load balancer integration must change',`LoadBalancer Service; annotation keys: ${Object.keys(a).join(', ')||'none'}.`,'Map target load balancer, address pools, health checks and internal/external exposure.');if(s.type==='ExternalName')link(r,'external:'+s.externalName,'External DNS dependency');if(s.selector)for(const w of workloads){const labels=w.spec?.template?.metadata?.labels||w.metadata?.labels||{};if((m.namespace||'default')===(w.metadata?.namespace||'default')&&Object.entries(s.selector).every(([k,v])=>labels[k]===v))link(r,id(w),'Label selector');}}
+if(r.apiVersion?.startsWith('networking.istio.io/')&&['VirtualService','DestinationRule','Gateway','ServiceEntry'].includes(r.kind)){add(r,'Review','Traffic','Mesh traffic rules need target mapping',`${r.kind} ${m.name}${r.kind==='VirtualService'?`; hosts ${(s.hosts||[]).join(', ')||'none'}`:''}.`,'Migrate with the target mesh; check hosts, gateways, subsets, TLS modes and timeouts/retries; validate routing with mesh-level tests before cutover.');if(r.kind==='VirtualService')for(const h of meshDestinations(r)){const t=meshHost(h,m.namespace||'default');if(t&&resources.some(x=>x.kind==='Service'&&x.metadata?.name===t.name&&(x.metadata?.namespace||'default')===t.namespace))link(r,`${t.namespace}/Service/${t.name}`,'Mesh route');}}
 if(r.kind==='ServiceAccount'&&Object.keys(a).some(k=>/eks.amazonaws.com|iam.gke.io|azure.workload/i.test(k)))add(r,'Blocker','Identity','Cloud workload identity needs replacement',`Provider identity annotation: ${Object.keys(a).filter(k=>/eks.amazonaws.com|iam.gke.io|azure.workload/i.test(k)).join(', ')}.`,'Identify permissions and token audiences; choose an approved target identity integration and test authorization.');
 if(r.kind==='NetworkAttachmentDefinition')add(r,'Blocker','Network','NAD is infrastructure-specific','NetworkAttachmentDefinition detected; configuration payload omitted from sanitized export.','Inspect CNI configuration locally; map physical connectivity, IPAM and supported VKS integration.');
 if(['NetworkPolicy','ClusterNetworkPolicy','GlobalNetworkPolicy','AntreaClusterNetworkPolicy','AntreaNetworkPolicy','CiliumNetworkPolicy','CiliumClusterwideNetworkPolicy','AuthorizationPolicy','PeerAuthentication','ConstraintTemplate','ClusterPolicy','Policy','ValidatingAdmissionPolicy'].includes(r.kind)||r.apiVersion?.startsWith('constraints.gatekeeper.sh/'))add(r,r.kind==='NetworkPolicy'?'Review':'Blocker','Security','Security behavior must be preserved',`${r.apiVersion} ${r.kind} discovered. Policy presence does not prove enforcement.`,'Provision compatible controller and translate intent where necessary. Record allow/deny, precedence, exclusions and audit tests.');
@@ -63,5 +65,33 @@ return {schemaVersion:1,generatedAt:new Date().toISOString(),sourceVersion:inv.s
 // app.kubernetes.io/instance is Argo CD's default tracking label (label tracking mode).
 const OWNERSHIP_LABELS=['app.kubernetes.io/instance','app.kubernetes.io/managed-by','argocd.argoproj.io/instance','helm.sh/chart'];
 function ownershipLabel(key){return OWNERSHIP_LABELS.includes(key)||/^(kustomize|helm|source)\.toolkit\.fluxcd\.io\//.test(key);}
-root.MigrationEngine={analyze,normalize,sanitize,id,pod,ownershipLabel};if(typeof module!=='undefined')module.exports=root.MigrationEngine;
+/** Istio membership of a workload from its namespace and pod template labels/annotations: null, or {mode, waypoint}. */
+function mesh(namespace,template){
+const n=namespace?.metadata?.labels||{},l=template?.labels||{},a=template?.annotations||{};
+// Sidecar injection as the Istio webhooks select it: never in a namespace labelled disabled; the pod
+// label (not the annotation) opts in, and a false label or annotation opts out. Sidecar pods stay
+// out of ambient, so sidecar is decided first; dataplane-mode=none opts out of ambient only.
+const nsInject=n['istio-injection'],podOff=l['sidecar.istio.io/inject']==='false'||a['sidecar.istio.io/inject']==='false';
+const sidecar=nsInject!=='disabled'&&!podOff&&(nsInject==='enabled'||!!n['istio.io/rev']||!!l['istio.io/rev']||l['sidecar.istio.io/inject']==='true');
+const ambient=!sidecar&&l['istio.io/dataplane-mode']!=='none'&&(n['istio.io/dataplane-mode']==='ambient'||l['istio.io/dataplane-mode']==='ambient');
+if(!sidecar&&!ambient)return null;
+return {mode:sidecar?'sidecar':'ambient',waypoint:l['istio.io/use-waypoint']||n['istio.io/use-waypoint']||null};
+}
+/** Service names in namespace ns that an Istio destination host refers to, from a VirtualService in vsNs. */
+function meshHost(host,vsNs){
+if(typeof host!=='string'||!host||host.includes('*'))return null;
+// Istio expands only names without a dot; otherwise a cluster Service is name.namespace.svc[.domain].
+const parts=host.replace(/\.$/,'').split('.');
+if(parts.length===1)return {namespace:vsNs,name:parts[0]};
+if(parts.length>=3&&parts[2]==='svc')return {namespace:parts[1],name:parts[0]};
+return null;
+}
+/** Every destination host of a VirtualService: routes, mirrors, TCP and TLS. */
+function meshDestinations(vs){
+const s=vs?.spec||{},out=[],dest=d=>{if(d&&typeof d==='object'&&typeof d.host==='string')out.push(d.host);};
+for(const h of Array.isArray(s.http)?s.http:[]){for(const r of Array.isArray(h?.route)?h.route:[])dest(r?.destination);dest(h?.mirror);for(const m of Array.isArray(h?.mirrors)?h.mirrors:[])dest(m?.destination);}
+for(const t of [...(Array.isArray(s.tcp)?s.tcp:[]),...(Array.isArray(s.tls)?s.tls:[])])for(const r of Array.isArray(t?.route)?t.route:[])dest(r?.destination);
+return out;
+}
+root.MigrationEngine={analyze,normalize,sanitize,id,pod,ownershipLabel,mesh,meshHost,meshDestinations};if(typeof module!=='undefined')module.exports=root.MigrationEngine;
 })(typeof window!=='undefined'?window:globalThis);

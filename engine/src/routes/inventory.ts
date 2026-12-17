@@ -36,6 +36,13 @@ export function inventoryRoutes(app: FastifyInstance, db: DB, core: Core, config
     const tgt = update.target_cluster_id === undefined ? p.target_cluster_id : update.target_cluster_id;
     if (src && tgt && src === tgt) return reply.code(400).send({ error: 'BadRequest', message: 'Source and target must be different clusters.' });
     await db.updateTable('projects').set(update).where('id', '=', p.id).execute();
+    // A collection paused for a cluster the project no longer uses would resume against the wrong side.
+    for (const [side, now] of [['source', src], ['target', tgt]] as const) {
+      const paused = await db.selectFrom('jobs').select(['id', 'payload']).where('project_id', '=', p.id).where('type', '=', 'collect').where('state', '=', 'Paused').where('payload', 'like', `%"side":"${side}"%`).execute();
+      for (const j of paused) if ((JSON.parse(j.payload) as { clusterId?: string }).clusterId !== now) {
+        await db.updateTable('jobs').set({ state: 'Failed', error: `The project's ${side} cluster changed while this collection was paused.`, updated_at: new Date().toISOString() }).where('id', '=', j.id).where('state', '=', 'Paused').execute();
+      }
+    }
     await record(db, 'project.clusters', `project/${p.id}`, { sourceClusterId: src, targetClusterId: tgt });
     return { id: p.id, sourceClusterId: src, targetClusterId: tgt };
   });
@@ -46,6 +53,14 @@ export function inventoryRoutes(app: FastifyInstance, db: DB, core: Core, config
     const p = await project(request.params.id); if (!p) return notFound(reply);
     const clusterId = request.body.side === 'source' ? p.source_cluster_id : p.target_cluster_id;
     if (!clusterId) return reply.code(400).send({ error: 'BadRequest', message: `Choose a ${request.body.side} cluster for this project first.` });
+    // A collection paused on an expired login is picked up again rather than started twice.
+    const paused = await db.selectFrom('jobs').select(['id', 'payload']).where('project_id', '=', p.id).where('type', '=', 'collect').where('state', '=', 'Paused').where('payload', 'like', `%"side":"${request.body.side}"%`).orderBy('created_at', 'desc').executeTakeFirst();
+    if (paused && (JSON.parse(paused.payload) as { clusterId?: string }).clusterId === clusterId && await jobs.resume(paused.id)) {
+      await record(db, 'inventory.collect', `project/${p.id}`, { side: request.body.side, job: paused.id, resumed: true });
+      return reply.code(202).send({ jobId: paused.id, resumed: true });
+    }
+    // Paused for a cluster the project no longer uses: close it so it stops asking for attention.
+    if (paused) await db.updateTable('jobs').set({ state: 'Failed', error: 'Replaced by a collection from the cluster the project now uses.', updated_at: new Date().toISOString() }).where('id', '=', paused.id).where('state', '=', 'Paused').execute();
     const running = await db.selectFrom('jobs').select('id').where('project_id', '=', p.id).where('type', '=', 'collect').where('state', 'in', ['Queued', 'Running']).where('payload', 'like', `%"side":"${request.body.side}"%`).executeTakeFirst();
     if (running) return reply.code(409).send({ error: 'Conflict', message: 'A collection for this side is already running.', jobId: running.id });
     const jobId = await jobs.enqueue('collect', { projectId: p.id, side: request.body.side, clusterId }, p.id);
@@ -133,6 +148,14 @@ export function inventoryRoutes(app: FastifyInstance, db: DB, core: Core, config
   app.get<{ Params: { id: string } }>('/api/jobs/:id', async (request, reply) => {
     const j = await db.selectFrom('jobs').selectAll().where('id', '=', request.params.id).executeTakeFirst();
     return j ? jobView(j) : notFound(reply, 'job');
+  });
+
+  /** Resume a job paused on something a person had to fix, such as an expired login. */
+  app.post<{ Params: { id: string } }>('/api/jobs/:id/resume', async (request, reply) => {
+    const j = await db.selectFrom('jobs').selectAll().where('id', '=', request.params.id).executeTakeFirst();
+    if (!j) return reply.code(404).send({ error: 'NotFound', message: 'No job with that id.' });
+    if (!(await jobs.resume(j.id))) return reply.code(409).send({ error: 'Conflict', message: `The job is ${j.state}, not paused.` });
+    return reply.code(202).send(jobView((await db.selectFrom('jobs').selectAll().where('id', '=', j.id).executeTakeFirstOrThrow())));
   });
 
   app.get<{ Params: { id: string } }>('/api/projects/:id/jobs', async request => ({

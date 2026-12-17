@@ -71,6 +71,23 @@ describe('project page', () => {
     expect(JSON.parse(String(calls.find(c => c.url === '/api/projects/p1/collect')!.init!.body))).toEqual({ side: 'source' });
   });
 
+  it('shows a collection paused on an expired login and resumes it', async () => {
+    window.history.replaceState(null, '', '/estate?project=p1');
+    let jobs: unknown[] = [{ id: 'j9', type: 'collect', state: 'Paused', progress: null, result: null, error: 'Paused: the login for context lab-source was rejected (expired or revoked).', updatedAt: '' }];
+    const calls = mockApi({
+      ...base,
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: null, findingsBySeverity: {}, estateFindings: 0, items: [] } }),
+      'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: jobs } }),
+      'POST /api/jobs/j9/resume': () => { jobs = [{ id: 'j9', type: 'collect', state: 'Running', progress: 'Collecting inventory', result: null, error: null }]; return { status: 202, body: {} }; },
+    });
+    render(<App />);
+    expect(await screen.findByText(/login for context lab-source was rejected/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();   // a pause is not an error
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(await screen.findByText('Collecting inventory')).toBeTruthy();
+    expect(calls.some(c => c.url === '/api/jobs/j9/resume' && c.init?.method === 'POST')).toBe(true);
+  });
+
   it('reports a collection that fails immediately', async () => {
     window.history.replaceState(null, '', '/estate?project=p1');
     let jobs: unknown[] = [];
@@ -130,5 +147,29 @@ describe('project page', () => {
     fireEvent.click(await screen.findByText('Treat as an application'));
     await waitFor(() => expect(JSON.parse(String(calls.find(c => c.url.endsWith('/w2/classification'))?.init?.body ?? '{}'))).toEqual({ as: 'app' }));
     expect(await screen.findByRole('tab', { name: 'Applications (2)' })).toBeTruthy();
+  });
+});
+
+describe('audit export', () => {
+  it('downloads the trail with the token, and reports a failure', async () => {
+    window.history.replaceState(null, '', '/audit');
+    let fail = false;
+    const calls = mockApi({
+      'GET /api/audit?limit=200': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/audit/export?format=csv': () => fail ? { status: 400, body: { message: 'since and until must be valid dates' } } : { status: 200, body: 'seq,at' },
+    });
+    const created = vi.fn(() => 'blob:export');
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: created, revokeObjectURL: vi.fn() }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+    const call = calls.find(c => c.url === '/api/audit/export?format=csv')!;
+    expect(new Headers(call.init?.headers).get('authorization')).toBe('Bearer tok');
+    expect(created).toHaveBeenCalledTimes(1);
+    fail = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('valid dates');
+    click.mockRestore();
   });
 });

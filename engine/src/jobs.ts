@@ -3,12 +3,18 @@ import os from 'node:os';
 import type { DB } from './db/index.js';
 import { record } from './audit.js';
 
-export type JobState = 'Queued' | 'Running' | 'Succeeded' | 'Failed';
+export type JobState = 'Queued' | 'Running' | 'Succeeded' | 'Failed' | 'Paused';
 export interface JobContext { id: string; payload: any; progress: (message: string) => Promise<void>; /** True once the engine is shutting down: long waits should end early. */ stopping: () => boolean }
 export interface JobHandler { run: (ctx: JobContext) => Promise<unknown>; /** Safe to run again after a crash (read-only work). */ retryable: boolean; maxAttempts?: number }
 
 /** A user-facing failure: the message is shown as is. Anything else becomes a generic message. */
 export class JobFailure extends Error {}
+
+/**
+ * The job cannot go on until a person acts (for example, a login expired). It is kept as Paused with
+ * this message, not failed, and runs again from the start when resumed.
+ */
+export class JobPaused extends Error {}
 
 const LEASE_MS = 60_000;
 
@@ -39,6 +45,15 @@ export class JobRunner {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     while (this.busy) await new Promise(r => setTimeout(r, 20));
+  }
+
+  /** Queues a paused job again. Returns false if it is not paused (already resumed, or never paused). */
+  async resume(id: string): Promise<boolean> {
+    const r = await this.db.updateTable('jobs').set({ state: 'Queued', attempts: 0, error: null, progress: null, updated_at: new Date().toISOString() }).where('id', '=', id).where('state', '=', 'Paused').executeTakeFirst();
+    if (r.numUpdatedRows !== 1n) return false;
+    await record(this.db, 'job.resumed', `job/${id}`);
+    this.kick();
+    return true;
   }
 
   /** Runs queued jobs until none are left. Tests call this directly. */
@@ -89,6 +104,11 @@ export class JobRunner {
       await this.finish(job.id, 'Succeeded', { result: JSON.stringify(result ?? null) });
       await record(this.db, `job.${job.type}.succeeded`, `job/${job.id}`);
     } catch (error) {
+      if (error instanceof JobPaused) {
+        await this.finish(job.id, 'Paused', { error: error.message });
+        await record(this.db, `job.${job.type}.paused`, `job/${job.id}`, { reason: error.message });
+        return true;
+      }
       const message = error instanceof JobFailure ? error.message : 'The job failed unexpectedly; see the engine log.';
       if (!(error instanceof JobFailure)) console.error(error);
       await this.finish(job.id, 'Failed', { error: message });

@@ -11,6 +11,7 @@ import { auditRoutes } from './routes/audit.js';
 import { clusterRoutes } from './routes/clusters.js';
 import { inventoryRoutes } from './routes/inventory.js';
 import { pilotRoutes } from './routes/pilots.js';
+import { metricsRoutes } from './routes/metrics.js';
 import type { JobRunner } from './jobs.js';
 
 declare module 'fastify' {
@@ -95,9 +96,10 @@ export async function buildApp({ config, db, core, token, jobs, logger = false }
   systemRoutes(app, core);
   projectRoutes(app, db);
   auditRoutes(app, db);
-  clusterRoutes(app, db, config);
+  clusterRoutes(app, db, config, jobs);
   inventoryRoutes(app, db, core, config, jobs);
   pilotRoutes(app, db, core, config, jobs);
+  metricsRoutes(app, db);
 
   const uiBuilt = fs.existsSync(config.uiDir) && fs.existsSync(`${config.uiDir}/index.html`);
   if (uiBuilt) await app.register(fastifyStatic, { root: config.uiDir, wildcard: false, index: ['index.html'] });
