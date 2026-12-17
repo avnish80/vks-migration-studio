@@ -80,6 +80,7 @@ CONSUMERS=['ingresses.networking.k8s.io','horizontalpodautoscalers.autoscaling']
 OPTIONAL_CONSUMERS=['httproutes.gateway.networking.k8s.io','grpcroutes.gateway.networking.k8s.io','tlsroutes.gateway.networking.k8s.io','tcproutes.gateway.networking.k8s.io','udproutes.gateway.networking.k8s.io','referencegrants.gateway.networking.k8s.io','httpproxies.projectcontour.io','scaledobjects.keda.sh','verticalpodautoscalers.autoscaling.k8s.io']
 CONSUMER_GROUPS=['gateway.networking.k8s.io','projectcontour.io','keda.sh','autoscaling.k8s.io','networking.istio.io']
 VIRTUAL_SERVICES='virtualservices.networking.istio.io'
+SERVICE_ENTRIES='serviceentries.networking.istio.io'
 ROUTE_KINDS=['HTTPRoute','GRPCRoute','TLSRoute','TCPRoute','UDPRoute']
 CONSUMER_KINDS=['Ingress','HorizontalPodAutoscaler','ReferenceGrant','HTTPProxy','ScaledObject','VerticalPodAutoscaler']+ROUTE_KINDS
 
@@ -114,9 +115,10 @@ def consumers(items,ns,deployment,services):
 def mesh_host(host,vs_ns):
     """(namespace, name) of the Service an Istio destination host names, resolved from the VirtualService's namespace."""
     if not isinstance(host,str) or not host or '*' in host:return None
-    parts=host.split('.')
+    # Istio expands only names without a dot; otherwise a cluster Service is name.namespace.svc[.domain].
+    parts=host.rstrip('.').split('.')
     if len(parts)==1:return (vs_ns,parts[0])
-    if len(parts)==2 or parts[2]=='svc':return (parts[1],parts[0])
+    if len(parts)>=3 and parts[2]=='svc':return (parts[1],parts[0])
     return None
 
 def mesh_destinations(vs):
@@ -138,6 +140,22 @@ def mesh_routes(items,ns,services):
         for h in mesh_destinations(vs):
             t=mesh_host(h,meta.get('namespace',''))
             if t and t[0]==ns and t[1] in svc:out.append('Existing target VirtualService %s/%s routes mesh traffic to pilot Service %s; remove or repoint it first'%(meta.get('namespace'),meta.get('name'),t[1]))
+    return sorted(set(out))
+
+def mesh_entries(items,ns,labels,services):
+    """Reasons why existing ServiceEntries would send mesh traffic to the pilot: a workload selector in
+    the pilot namespace that matches its Pods, or an endpoint address naming a pilot Service."""
+    out=[];svc=set(services)
+    for se in items if isinstance(items,list) else []:
+        if not isinstance(se,dict):continue
+        meta=se.get('metadata') if isinstance(se.get('metadata'),dict) else {};spec=se.get('spec') if isinstance(se.get('spec'),dict) else {}
+        name='%s/%s'%(meta.get('namespace'),meta.get('name'))
+        selector=spec.get('workloadSelector') if isinstance(spec.get('workloadSelector'),dict) else {}
+        wanted=selector.get('labels') if isinstance(selector.get('labels'),dict) else None
+        if meta.get('namespace')==ns and wanted and all(labels.get(k)==v for k,v in wanted.items()):out.append('Existing target ServiceEntry %s selects the pilot Pods; remove or narrow it first'%name)
+        for e in spec.get('endpoints') if isinstance(spec.get('endpoints'),list) else []:
+            t=mesh_host(e.get('address') if isinstance(e,dict) else None,meta.get('namespace',''))
+            if t and t[0]==ns and t[1] in svc:out.append('Existing target ServiceEntry %s sends traffic to pilot Service %s; remove or repoint it first'%(name,t[1]))
     return sorted(set(out))
 
 def served_resources(context):
@@ -162,6 +180,10 @@ def isolation(p,context,ns):
         try:vs=json.loads(command(context,['get',VIRTUAL_SERVICES,'--all-namespaces','-o','json'])).get('items',[])
         except KubectlError:raise ValueError('Could not list Istio VirtualServices in all namespaces; re-run scripts/pilot-kubeconfig to give the pilot login that read access, then retry')
         reasons+=mesh_routes(vs,ns,services)
+    if SERVICE_ENTRIES in served:
+        try:se=json.loads(command(context,['get',SERVICE_ENTRIES,'--all-namespaces','-o','json'])).get('items',[])
+        except KubectlError:raise ValueError('Could not list Istio ServiceEntries in all namespaces; re-run scripts/pilot-kubeconfig to give the pilot login that read access, then retry')
+        reasons+=mesh_entries(se,ns,labels,services)
     if reasons:raise ValueError('; '.join(reasons))
     for r in items:
         if r.get('metadata',{}).get('deletionTimestamp'):raise ValueError('Target namespace has terminating workload/service objects; resolve before isolated pilot')

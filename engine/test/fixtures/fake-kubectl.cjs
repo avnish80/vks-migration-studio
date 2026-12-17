@@ -23,10 +23,13 @@ if (args.includes('auth') && args.includes('can-i')) { const yes = fs.existsSync
 const uidFile = path.join(dir, (ctx === 'alias-of-source' ? 'lab-source' : ctx === 'lab-target-pilot' ? 'lab-target' : ctx) + '.uid');
 const uid = fs.existsSync(uidFile) ? fs.readFileSync(uidFile, 'utf8').trim() : '00000000-0000-0000-0000-000000000000';
 if (args.includes('version')) out({ serverVersion: { gitVersion: 'v1.33.4' } });
-if (args.includes('api-resources')) { process.stdout.write('deployments.apps\n'); process.exit(0); }
+// "<context>.optional-401": one optional custom resource answers 401 while the login itself works.
+const optional401 = ctx && fs.existsSync(path.join(dir, ctx + '.optional-401'));
+if (args.includes('api-resources')) { process.stdout.write(optional401 ? 'deployments.apps\ncsidrivers.storage.k8s.io\n' : 'deployments.apps\n'); process.exit(0); }
 if (args.includes('api-versions')) { process.stdout.write('v1\napps/v1\n'); process.exit(0); }
 const g = args.indexOf('get');
 const kind = g >= 0 ? args[g + 1] : '';
+if (kind === 'csidrivers.storage.k8s.io' && optional401) fail('error: You must be logged in to the server (Unauthorized)');
 if (kind === 'services' && ctx && fs.existsSync(path.join(dir, ctx + '.expires-mid'))) fail('error: You must be logged in to the server (Unauthorized)');
 if (kind === 'namespace' && args[g + 2] === 'kube-system') out({ apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'kube-system', uid } });
 if (kind === 'namespaces' && fs.existsSync(path.join(dir, 'hide-namespaces'))) fail('Error from server (Forbidden): namespaces is forbidden');

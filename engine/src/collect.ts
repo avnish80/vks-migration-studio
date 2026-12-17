@@ -43,7 +43,9 @@ export function collectHandler(db: DB, core: Core, config: Config): JobHandler {
       await progress('Collecting inventory (read-only; large clusters take a few minutes)');
       const raw = await runCollector(config, cluster.context_name);
       // A login that expires part-way leaves an incomplete inventory: keep nothing and wait for a new login.
-      if (collectionErrors(raw).some(e => e.reason === 'Unauthorized')) {
+      // Core lists (no API group in the name) or the version call: an optional custom resource that
+      // answers 401 on its own is a coverage gap, not a login problem.
+      if (collectionErrors(raw).some(e => e.reason === 'Unauthorized' && typeof e.resource === 'string' && (e.resource === 'version' || !e.resource.includes('.')))) {
         await setError(db, clusterId, 'The cluster stopped accepting the credentials during collection.');
         throw new JobPaused(loginPaused(cluster.context_name));
       }

@@ -84,6 +84,8 @@ export function clusterRoutes(app: FastifyInstance, db: DB, config: Config, jobs
     const now = new Date().toISOString();
     const hasSnapshots = !!(await db.selectFrom('snapshots').select('id').where('cluster_id', '=', c.id).executeTakeFirst());
     await db.transaction().execute(async trx => {
+      // Collections paused on this cluster's login can never resume now.
+      await trx.updateTable('jobs').set({ state: 'Failed', error: 'The cluster was removed while this collection was paused.', updated_at: now }).where('type', '=', 'collect').where('state', '=', 'Paused').where('payload', 'like', `%"clusterId":"${c.id}"%`).execute();
       await trx.updateTable('projects').set({ source_cluster_id: null, updated_at: now }).where('source_cluster_id', '=', c.id).execute();
       await trx.updateTable('projects').set({ target_cluster_id: null, updated_at: now }).where('target_cluster_id', '=', c.id).execute();
       if (hasSnapshots) await trx.updateTable('clusters').set({ retired_at: now, context_name: `${c.context_name}#retired-${c.id.slice(0, 8)}` }).where('id', '=', c.id).execute();

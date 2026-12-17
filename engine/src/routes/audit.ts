@@ -3,12 +3,13 @@ import type { FastifyInstance } from 'fastify';
 import type { DB } from '../db/index.js';
 import { record } from '../audit.js';
 
-const ISO = '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?)?$';
+// A date, or a date-time with an explicit offset (no silent local-time reading).
+const ISO = '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2}))?$';
 
 /** One CSV field: quoted, with formula-looking values neutralised for spreadsheet apps. */
 export function csvField(value: unknown): string {
   let s = value === null || value === undefined ? '' : String(value);
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  if (/^[\s=+\-@]/.test(s)) s = `'${s}`;
   return `"${s.replace(/"/g, '""')}"`;
 }
 
@@ -33,7 +34,16 @@ export function auditRoutes(app: FastifyInstance, db: DB): void {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { format: { type: 'string', enum: ['jsonl', 'csv'] }, since: { type: 'string', pattern: ISO }, until: { type: 'string', pattern: ISO } } } },
   }, async (request, reply) => {
     const format = request.query.format ?? 'jsonl';
-    const bound = (v: string | undefined) => { if (!v) return undefined; const d = new Date(v); return Number.isNaN(d.getTime()) ? null : d.toISOString(); };
+    const bound = (v: string | undefined) => {
+      if (!v) return undefined;
+      const d = new Date(v);
+      if (Number.isNaN(d.getTime())) return null;
+      // new Date('2026-02-30') rolls over to March: refuse dates that do not exist.
+      const day = v.slice(0, 10), [y, m, dd] = day.split('-').map(Number), check = new Date(Date.UTC(y!, m! - 1, dd!));
+      if (check.toISOString().slice(0, 10) !== day) return null;
+      return d.toISOString();
+    };
+    const parse = (detail: string) => { try { return JSON.parse(detail); } catch { return detail; } };
     const since = bound(request.query.since), until = bound(request.query.until);
     if (since === null || until === null) return reply.code(400).send({ error: 'BadRequest', message: 'since and until must be valid dates (ISO 8601).' });
     // Record the export first, so the export itself is part of the trail it hands out.
@@ -50,7 +60,7 @@ export function auditRoutes(app: FastifyInstance, db: DB): void {
         for (const r of rows) {
           chunk += format === 'csv'
             ? [r.seq, r.at, r.actor, r.action, r.subject, r.detail].map(csvField).join(',') + '\n'
-            : JSON.stringify({ seq: r.seq, at: r.at, actor: r.actor, action: r.action, subject: r.subject, detail: JSON.parse(r.detail) }) + '\n';
+            : JSON.stringify({ seq: r.seq, at: r.at, actor: r.actor, action: r.action, subject: r.subject, detail: parse(r.detail) }) + '\n';
         }
         yield chunk;
         after = rows[rows.length - 1]!.seq;

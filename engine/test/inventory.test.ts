@@ -152,6 +152,34 @@ describe('inventory', () => {
     expect((await call('POST', '/api/jobs/no-such-job/resume')).statusCode).toBe(404);
   });
 
+  it('treats a 401 from one optional custom resource as a coverage gap, not an expired login', async () => {
+    await setup();
+    const pid = await project();
+    const src = (await register('lab-source', 'source')).json().id;
+    await call('PATCH', `/api/projects/${pid}/clusters`, { sourceClusterId: src });
+    fs.writeFileSync(path.join(kubeDir, 'lab-source.optional-401'), '');
+    const job = await waitForJob((await call('POST', `/api/projects/${pid}/collect`, { side: 'source' })).json().jobId);
+    expect(job.state, job.error).toBe('Succeeded');
+  });
+
+  it('closes a paused collection when its cluster is removed or the project moves to another cluster', async () => {
+    await setup();
+    const pid = await project();
+    const src = (await register('lab-source', 'source')).json().id;
+    const tgt = (await register('lab-target', 'target')).json().id;
+    await call('PATCH', `/api/projects/${pid}/clusters`, { sourceClusterId: src, targetClusterId: tgt });
+    fs.writeFileSync(path.join(kubeDir, 'lab-source.expired'), '');
+    fs.writeFileSync(path.join(kubeDir, 'lab-target.expired'), '');
+    const a = await waitForJob((await call('POST', `/api/projects/${pid}/collect`, { side: 'source' })).json().jobId);
+    const b = await waitForJob((await call('POST', `/api/projects/${pid}/collect`, { side: 'target' })).json().jobId);
+    expect([a.state, b.state]).toEqual(['Paused', 'Paused']);
+    await call('PATCH', `/api/projects/${pid}/clusters`, { targetClusterId: null });
+    expect((await call('GET', `/api/jobs/${b.id}`)).json()).toMatchObject({ state: 'Failed', error: expect.stringContaining('target cluster changed') });
+    expect((await call('GET', `/api/jobs/${a.id}`)).json().state).toBe('Paused');
+    expect((await call('DELETE', `/api/clusters/${src}`)).statusCode).toBe(204);
+    expect((await call('GET', `/api/jobs/${a.id}`)).json()).toMatchObject({ state: 'Failed', error: expect.stringContaining('removed') });
+  });
+
   it('refuses to collect when the context now reaches a different cluster', async () => {
     await setup();
     const pid = await project();

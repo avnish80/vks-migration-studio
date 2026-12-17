@@ -30,7 +30,7 @@ describe('audit export', () => {
     expect(all.filter(l => l.includes('test.event'))).toHaveLength(2500);
     const window = (await app.inject({ url: '/api/audit/export?since=2026-01-01T00:10:00Z&until=2026-01-01T00:20:00Z', headers: auth })).body.trim().split('\n').filter(Boolean);
     expect(window).toHaveLength(600);
-    for (const q of ['since=yesterday', 'format=xml', 'until=2026-13-45', 'other=1']) expect((await app.inject({ url: `/api/audit/export?${q}`, headers: auth })).statusCode, q).toBe(400);
+    for (const q of ['since=yesterday', 'format=xml', 'until=2026-13-45', 'since=2026-02-30', 'since=2026-01-01T00:10:00', 'other=1']) expect((await app.inject({ url: `/api/audit/export?${q}`, headers: auth })).statusCode, q).toBe(400);
   });
 
   it('exports CSV that spreadsheet apps cannot run as formulas', async () => {
@@ -43,8 +43,18 @@ describe('audit export', () => {
     expect(lines[1]).toContain('"project.create","project/x"');
     expect(csvField('=1+2')).toBe(`"'=1+2"`);
     expect(csvField('-cmd')).toBe(`"'-cmd"`);
+    expect(csvField(' =1')).toBe(`"' =1"`);
+    expect(csvField('\n=1')).toBe(`"'\n=1"`);
     expect(csvField('say "hi"')).toBe('"say ""hi"""');
     expect(csvField(null)).toBe('""');
+  });
+
+  it('exports a row whose detail is not JSON instead of cutting the download short', async () => {
+    ({ app, db } = await makeApp());
+    await db.insertInto('audit').values({ at: new Date().toISOString(), actor: 'local-user', action: 'legacy.event', subject: 'x', detail: 'not json' }).execute();
+    const rows = (await app.inject({ url: '/api/audit/export', headers: auth })).body.trim().split('\n').map(l => JSON.parse(l));
+    expect(rows.find(r => r.action === 'legacy.event').detail).toBe('not json');
+    expect(rows.at(-1).action).toBe('audit.export');
   });
 
   it('needs the token', async () => {

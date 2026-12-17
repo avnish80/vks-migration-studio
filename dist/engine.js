@@ -39,7 +39,7 @@ for(const v of p.volumes||[]){if(v.persistentVolumeClaim)link(r,`${m.namespace||
 if(p.serviceAccountName){link(r,`${m.namespace||'default'}/ServiceAccount/${p.serviceAccountName}`,'Workload identity');}
 if(p.nodeSelector||p.affinity||p.tolerations?.length)add(r,'Review','Compute','Scheduling constraints need mapping','Node selectors, affinity or tolerations exist in the pod specification.','Map target labels, taints and zones; validate placement and replica availability.');
 if(p.hostNetwork)add(r,'Review','Network','Host networking dependency','hostNetwork=true.','Verify target routing, admission policy, port conflicts and isolation.');
-if(r.kind!=='Pod'){const ms=mesh(resources.find(x=>x.kind==='Namespace'&&x.metadata?.name===(m.namespace||'default')),r.spec?.template?.metadata);if(ms)add(r,'Review','Traffic','Service mesh membership',`Istio ${ms.mode} data plane${ms.waypoint?`; waypoint ${ms.waypoint}`:''}. Mesh mTLS, authorization and routing apply to this workload.`,'Install Istio on the target (the VKS Istio package or an equivalent) with the same data-plane mode, label the target namespace, and migrate the VirtualServices, DestinationRules, AuthorizationPolicies and PeerAuthentications it relies on. Without a mesh, mTLS, authorization and routing behave differently.');}
+if(r.kind!=='Pod'){const ms=mesh(resources.find(x=>x.kind==='Namespace'&&x.metadata?.name===(m.namespace||'default')),r.kind==='CronJob'?r.spec?.jobTemplate?.spec?.template?.metadata:r.spec?.template?.metadata);if(ms)add(r,'Review','Traffic','Service mesh membership',`Istio ${ms.mode} data plane${ms.waypoint?`; waypoint ${ms.waypoint}`:''}. Mesh mTLS, authorization and routing apply to this workload.`,'Install Istio on the target (the VKS Istio package or an equivalent) with the same data-plane mode, label the target namespace, and migrate the VirtualServices, DestinationRules, AuthorizationPolicies and PeerAuthentications it relies on. Without a mesh, mTLS, authorization and routing behave differently.');}
 const net=(r.spec?.template?.metadata?.annotations||m.annotations||{})['k8s.v1.cni.cncf.io/networks'];if(net)add(r,'Blocker','Network','Secondary network attachment requires mapping',String(net),'Map NAD, worker interfaces, VLAN, IPAM and supported destination topology; test interfaces and allowed/denied traffic.');
 if(r.kind==='StatefulSet'||p.volumes?.some(v=>v.persistentVolumeClaim))add(r,'Review','Storage','Stateful migration needs a consistency plan','StatefulSet or persistent volume attachment detected.','Choose replication or application-consistent backup, set RPO/RTO, quiesce writes and define reverse synchronization before cutover.');
 }
@@ -68,20 +68,22 @@ function ownershipLabel(key){return OWNERSHIP_LABELS.includes(key)||/^(kustomize
 /** Istio membership of a workload from its namespace and pod template labels/annotations: null, or {mode, waypoint}. */
 function mesh(namespace,template){
 const n=namespace?.metadata?.labels||{},l=template?.labels||{},a=template?.annotations||{};
-if(l['istio.io/dataplane-mode']==='none')return null;
-const off=l['sidecar.istio.io/inject']==='false'||a['sidecar.istio.io/inject']==='false';
-let mode=null;
-if(n['istio.io/dataplane-mode']==='ambient'||l['istio.io/dataplane-mode']==='ambient')mode='ambient';
-else if(!off&&(n['istio-injection']==='enabled'||n['istio.io/rev']||l['istio.io/rev']||l['sidecar.istio.io/inject']==='true'||a['sidecar.istio.io/inject']==='true'))mode='sidecar';
-if(!mode)return null;
-return {mode,waypoint:l['istio.io/use-waypoint']||n['istio.io/use-waypoint']||null};
+// Sidecar injection as the Istio webhooks select it: never in a namespace labelled disabled; the pod
+// label (not the annotation) opts in, and a false label or annotation opts out. Sidecar pods stay
+// out of ambient, so sidecar is decided first; dataplane-mode=none opts out of ambient only.
+const nsInject=n['istio-injection'],podOff=l['sidecar.istio.io/inject']==='false'||a['sidecar.istio.io/inject']==='false';
+const sidecar=nsInject!=='disabled'&&!podOff&&(nsInject==='enabled'||!!n['istio.io/rev']||!!l['istio.io/rev']||l['sidecar.istio.io/inject']==='true');
+const ambient=!sidecar&&l['istio.io/dataplane-mode']!=='none'&&(n['istio.io/dataplane-mode']==='ambient'||l['istio.io/dataplane-mode']==='ambient');
+if(!sidecar&&!ambient)return null;
+return {mode:sidecar?'sidecar':'ambient',waypoint:l['istio.io/use-waypoint']||n['istio.io/use-waypoint']||null};
 }
 /** Service names in namespace ns that an Istio destination host refers to, from a VirtualService in vsNs. */
 function meshHost(host,vsNs){
 if(typeof host!=='string'||!host||host.includes('*'))return null;
-const parts=host.split('.');
+// Istio expands only names without a dot; otherwise a cluster Service is name.namespace.svc[.domain].
+const parts=host.replace(/\.$/,'').split('.');
 if(parts.length===1)return {namespace:vsNs,name:parts[0]};
-if(parts.length===2||parts[2]==='svc')return {namespace:parts[1],name:parts[0]};
+if(parts.length>=3&&parts[2]==='svc')return {namespace:parts[1],name:parts[0]};
 return null;
 }
 /** Every destination host of a VirtualService: routes, mirrors, TCP and TLS. */

@@ -50,7 +50,7 @@ function generate(raw,options={}){
  const sourceMesh=E.mesh(items.find(r=>r.kind==='Namespace'&&r.metadata.name===ns),work.spec?.template?.metadata);
  if(sourceMesh){
   const targetNs=target?.items.find(r=>r.kind==='Namespace'&&r.metadata.name===ns),targetMesh=targetNs?E.mesh(targetNs,work.spec?.template?.metadata):null;
-  need(`${ns}/Namespace`,!target||!targetNs?`Mesh: the source runs in Istio (${sourceMesh.mode}). Check whether the target namespace is in a mesh; without one the pilot runs without mTLS, mesh authorization or mesh routing.`
+  need('Namespace/'+ns,!target||!targetNs?`Mesh: the source runs in Istio (${sourceMesh.mode}). Check whether the target namespace is in a mesh; without one the pilot runs without mTLS, mesh authorization or mesh routing.`
    :targetMesh?`Mesh: source and target namespace are both in Istio (source ${sourceMesh.mode}, target ${targetMesh.mode}). The pilot joins the target mesh: provide the AuthorizationPolicies, PeerAuthentications and DestinationRules it needs there.`
    :`Mesh: the source runs in Istio (${sourceMesh.mode}) but the target namespace is not in a mesh. The pilot runs without mTLS, mesh authorization or mesh routing, so its result does not cover mesh behaviour.`);
  }

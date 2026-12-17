@@ -36,6 +36,13 @@ export function inventoryRoutes(app: FastifyInstance, db: DB, core: Core, config
     const tgt = update.target_cluster_id === undefined ? p.target_cluster_id : update.target_cluster_id;
     if (src && tgt && src === tgt) return reply.code(400).send({ error: 'BadRequest', message: 'Source and target must be different clusters.' });
     await db.updateTable('projects').set(update).where('id', '=', p.id).execute();
+    // A collection paused for a cluster the project no longer uses would resume against the wrong side.
+    for (const [side, now] of [['source', src], ['target', tgt]] as const) {
+      const paused = await db.selectFrom('jobs').select(['id', 'payload']).where('project_id', '=', p.id).where('type', '=', 'collect').where('state', '=', 'Paused').where('payload', 'like', `%"side":"${side}"%`).execute();
+      for (const j of paused) if ((JSON.parse(j.payload) as { clusterId?: string }).clusterId !== now) {
+        await db.updateTable('jobs').set({ state: 'Failed', error: `The project's ${side} cluster changed while this collection was paused.`, updated_at: new Date().toISOString() }).where('id', '=', j.id).where('state', '=', 'Paused').execute();
+      }
+    }
     await record(db, 'project.clusters', `project/${p.id}`, { sourceClusterId: src, targetClusterId: tgt });
     return { id: p.id, sourceClusterId: src, targetClusterId: tgt };
   });
