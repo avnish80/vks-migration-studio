@@ -18,7 +18,7 @@ function vcenterOf(settings: string): VCenter | null {
 
 function modules(core: Core) {
   return {
-    storage: core.modules.storage as { plan: (raw: unknown, target: unknown, settings: Record<string, Decision>) => StoragePlan; validateSettings: (raw: unknown, settings: unknown) => Record<string, Decision>; STRATEGIES: string[]; FIELDS: string[] },
+    storage: core.modules.storage as { plan: (raw: unknown, target: unknown, settings: Record<string, Decision>, options?: { vcenter: string | null }) => StoragePlan; validateSettings: (raw: unknown, settings: unknown) => Record<string, Decision>; STRATEGIES: string[]; FIELDS: string[] },
     mover: core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => Recommendations; METHODS: Record<string, { label: string; strategy: string; downtime: string }> },
   };
 }
@@ -56,7 +56,7 @@ export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
     const all = await decisions(db, p.id);
     const known = new Set(mover.recommend(source.inventory, null, {}).rows.map(r => r.id));
     const applicable = Object.fromEntries(Object.entries(all).filter(([id]) => known.has(id)));
-    const plan = storage.plan(source.inventory, target?.inventory ?? null, applicable);
+    const plan = storage.plan(source.inventory, target?.inventory ?? null, applicable, { vcenter });
     const recs = mover.recommend(source.inventory, target?.inventory ?? null, { copyMiBps, vcenter });
     const byId = new Map(plan.rows.map(r => [r.id, r]));
     const targetClasses = ((target?.inventory as { items?: { kind?: string; metadata?: { name?: string; annotations?: Record<string, string> }; provisioner?: string }[] })?.items ?? [])

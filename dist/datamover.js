@@ -25,7 +25,7 @@ const METHODS={
  'fcd-adoption':{label:'Zero-copy adoption (keep the vSphere disk)',strategy:'vSphere volume adoption (FCD)',copies:false,downtime:'Minutes: stop the application, register the disk on the target, start it there',reference:PLAYBOOK+'/vSphere-CSI-K8s-to-VKS'},
  'vmotion-adoption':{label:'vMotion to the target vCenter, then adoption',strategy:'Cross-vCenter vMotion and adoption',copies:true,downtime:'The application is down while vMotion moves the disk, then for registration',reference:PLAYBOOK+'/VKS-to-VKS'},
  'rsync-copy':{label:'Direct copy (pv-migrate)',strategy:'Rsync volume copy',copies:true,downtime:'Short: final incremental sync with writers stopped',reference:PLAYBOOK+'/Any-K8s-to-VKS'},
- 'velero-kopia':{label:'Velero with S3 (data mover)',strategy:'Velero/Kopia backup and restore',copies:true,downtime:'Writers stopped from the final backup until restore completes',reference:'https://www.vmware.com/docs/migrating-k8s-workloads-vks-velero-s3-storage'},
+ 'velero-kopia':{label:'Velero with S3 (data mover)',strategy:'Velero/Kopia backup and restore',copies:true,downtime:'Writers stopped from the final backup until restore completes',reference:null},
 };
 const VSPHERE='csi.vsphere.vmware.com';
 // Images whose application replicates or backs up its own data better than a volume copy, matched on
@@ -51,8 +51,8 @@ const OPERATORS={'clickhouse.altinity.com/ClickHouseInstallation':'ClickHouse (A
  'databases.spotahome.com/RedisFailover':'Redis (Spotahome operator)','rabbitmq.com/RabbitmqCluster':'RabbitMQ operator'};
 /** An image reference's last path segment, without registry port, tag or digest. */
 function imageName(ref){return typeof ref==='string'?ref.replace(/@.*$/,'').replace(/:[^/]*$/,'').split('/').pop():'';}
-// First Class Disk IDs are single UUIDs. A VKS guest cluster's paravirtual CSI handle is not: its
-// disk is a Supervisor volume, which this plan does not adopt automatically.
+// First Class Disk IDs are single UUIDs. A VKS guest cluster's paravirtual CSI handle is not: it
+// names the Supervisor claim whose PersistentVolume holds the disk ID.
 const FCD_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const list=v=>Array.isArray(v)?v:[];
 
@@ -122,7 +122,7 @@ function recommend(sourceRaw,targetRaw,options={}){
   if(app){method='app-replication';reasons.push(`${app.name} (${app.evidence}): use ${app.how}. A volume copy of a running database is not consistent.`);}
   else if(fcdFits&&vcenter==='different'){method='vmotion-adoption';reasons.push('vSphere disk on a different vCenter: attach it to a helper VM, move the VM to the target vCenter with vMotion, then detach the disk and register it with the target Supervisor. No file-level copy, but vMotion transfers the disk\'s blocks.');}
   else if(fcdFits){method='fcd-adoption';reasons.push(guestVolume?'VKS volume backed by a vSphere disk: the disk stays in place, and its Supervisor claim is rebuilt for the target cluster. Nothing is copied.':'vSphere CSI volume backed by a First Class Disk: the disk stays in place and is registered with the target Supervisor (CnsRegisterVolume). Nothing is copied.');}
-  else if(block){method='velero-kopia';reasons.push('Raw block volume: a file copy cannot move it; use a CSI snapshot data mover (Velero 1.12 or later).');}
+  else if(block){method='velero-kopia';reasons.push('Raw block volume: a file copy cannot move it; use the Velero CSI snapshot data mover (check that your Velero version moves block-mode volumes).');}
   else if(bytes!==null&&bytes>BigInt(Math.floor(rsyncMax))*GI){method='velero-kopia';reasons.push(`Larger than ${rsyncMax} GiB: a backup taken ahead of time and restored on the target keeps the final window predictable.`);}
   else {method='rsync-copy';reasons.push(bytes===null?'File volume of unknown size: a file copy with a final incremental sync.':'File volume: a file copy seeds the target, and a final incremental sync with writers stopped finishes it.');}
   for(const m of Object.keys(METHODS))if(m!==method&&!((m==='fcd-adoption'||m==='vmotion-adoption')&&(!fcdFits||(vcenter==='same'&&m==='vmotion-adoption')||(vcenter==='different'&&m==='fcd-adoption')))&&!(m==='rsync-copy'&&block)&&!(m==='app-replication'&&!app))alternatives.push(m);
@@ -137,7 +137,8 @@ function recommend(sourceRaw,targetRaw,options={}){
    }
    prerequisites.push(guestVolume?'Kubeconfigs for the source and target Supervisor namespaces: the volume\'s Supervisor claim is found there, and the target claim is created there and bound to a static PersistentVolume in the target cluster.'
     :'A CnsRegisterVolume in the target vSphere Namespace registers the disk as a Supervisor volume, which a static PersistentVolume in the target cluster then uses.');
-   if(guestVolume)prerequisites.push('Protect the disk before the source claim is removed: reclaim policy Retain on the Supervisor PersistentVolume, or a Supervisor snapshot as in the playbook.');
+   if(guestVolume)prerequisites.push(method==='vmotion-adoption'?'Protect the disk with a Supervisor snapshot before the source claim is removed, as in the validated procedure. Do not change the Supervisor PersistentVolume\'s reclaim policy.'
+    :'Protect the disk before the source claim is removed, as the validated procedure for your case requires: a Supervisor snapshot when the target cluster uses the same Supervisor namespace; a powered-off helper VM holding the disk, then govc volume.rm -keep, when it uses another namespace (needs vCenter privileges). Do not change the Supervisor PersistentVolume\'s reclaim policy.');
    else if(c.reclaimPolicy!=='Retain')prerequisites.push(`Set the source PersistentVolume's reclaim policy to Retain first (it is ${c.reclaimPolicy}): otherwise deleting the source claim or namespace later deletes the disk the target now uses.`);
    prerequisites.push('Scale the source application to zero and confirm the volume is detached before the target attaches it: both clusters must never mount the disk at once.');
    cautions.push('There is no second copy of the data: take an independent backup first.');
@@ -147,7 +148,7 @@ function recommend(sourceRaw,targetRaw,options={}){
    prerequisites.push('Stop or quiesce the writers for the final sync, and record the point after which only the target accepts writes.');
   }
   if(method==='velero-kopia')prerequisites.push('Velero with a data mover on both clusters, sharing an object store (for example vSAN S3 or MinIO).');
-  if(method==='rsync-copy')prerequisites.push('The source cluster can reach a temporary LoadBalancer on VKS over TCP 22 (pv-migrate pushes with rsync over SSH); nothing is opened on the source.');
+  if(method==='rsync-copy')prerequisites.push('The source cluster can reach a temporary LoadBalancer on VKS over SSH, TCP 22 by default (pv-migrate with --rsync-push: the source pushes, so nothing is opened on the source).');
   if(shared)cautions.push('Shared (ReadWriteMany) volume: every writer must stop for the final sync, and the target class must support ReadWriteMany (vSAN File Services or NFS).');
   if(driver===VSPHERE&&!handle&&!app)cautions.push('vSphere volume, but its PersistentVolume was not in the inventory: adoption needs the disk ID, so a copy is recommended until it is collected.');
   if(fileVolume)cautions.push('vSAN file share (file volume): adoption does not apply; copy the files.');

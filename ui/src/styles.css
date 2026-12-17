@@ -208,5 +208,6 @@ tr:last-child td { border-bottom: 0; }
 .row-inline { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
 .row-inline label { margin: 0; }
 .badge.method-app-replication { background: var(--info-bg); }
-.badge.method-fcd-adoption, .badge.method-vmotion-adoption { border-color: var(--success); color: var(--success); }
+.badge.method-vmotion-adoption { background: var(--warn-bg); color: var(--warn-fg); }
+.badge.method-fcd-adoption { border-color: var(--success); color: var(--success); }
 .badge.method-velero-kopia, .badge.method-rsync-copy { background: var(--warn-bg); color: var(--warn-fg); }

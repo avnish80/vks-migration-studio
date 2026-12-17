@@ -10,7 +10,7 @@ function catalog(raw){const inv=E.normalize(raw),items=inv.items,claims=[];const
  return claims;
 }
 function validateSettings(raw,settings={}){if(!settings||typeof settings!=='object'||Array.isArray(settings))throw Error('Invalid storage planning settings.');const allowed=new Set(catalog(raw).map(c=>c.id)),out=Object.create(null);for(const [id,value] of Object.entries(settings)){if(!allowed.has(id))throw Error('Storage plan references an unknown source claim or template.');if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Invalid storage decision.');const entry={};for(const k of FIELDS)if(value[k]!==undefined){if(typeof value[k]!=='string'||value[k].length>8000)throw Error('Invalid storage '+k+'.');entry[k]=value[k];}if(entry.strategy&&!STRATEGIES.includes(entry.strategy))throw Error('Unsupported storage transfer strategy.');out[id]=entry;}return out;}
-function plan(raw,target,settings={}){const source=E.normalize(raw),dst=target?E.normalize(target):null,decisions=validateSettings(source,settings),rows=[],gaps=[];
+function plan(raw,target,settings={},options={}){const vcenter=options?.vcenter==='same'||options?.vcenter==='different'?options.vcenter:null;const source=E.normalize(raw),dst=target?E.normalize(target):null,decisions=validateSettings(source,settings),rows=[],gaps=[];
  for(const c of catalog(source)){const d=decisions[c.id]||{},blockers=[],unknowns=[],missing=[],className=d.targetClass||'',sc=dst?.items.find(x=>x.kind==='StorageClass'&&x.metadata.name===className),targetName=d.targetPVC||(c.kind==='PersistentVolumeClaim'?c.name:''),targetPVC=c.kind==='PersistentVolumeClaim'?dst?.items.find(x=>x.kind==='PersistentVolumeClaim'&&(x.metadata.namespace||'default')===c.namespace&&x.metadata.name===targetName):null;
   const required=['targetClass','strategy','owner','group','rpoMinutes','rtoMinutes','quiesce','rollbackAfterWrites'];for(const field of required)if(!d[field]?.trim())missing.push(field);
   const number=(v,positive=false)=>typeof v==='string'&&v.trim()!==''&&Number.isFinite(Number(v))&&Number(v)>=0&&(!positive||Number(v)>0)?Number(v):null;
@@ -29,11 +29,15 @@ function plan(raw,target,settings={}){const source=E.normalize(raw),dst=target?E
    if(!sc||sc.provisioner!=='csi.vsphere.vmware.com')blockers.push('vSphere volume adoption needs a vSphere CSI StorageClass on the target.');
    if(pvObj?.spec?.csi?.driver!=='csi.vsphere.vmware.com'||typeof handle!=='string')blockers.push('vSphere volume adoption needs the bound vSphere CSI PersistentVolume and its disk ID in the source inventory.');
    else if(handle.startsWith('file:'))blockers.push('A vSAN file share cannot be adopted as a disk; copy the files.');
-   const vksSource=typeof handle==='string'&&!handle.startsWith('file:')&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(handle);
+   const vksSource=typeof handle==='string'&&handle!==''&&!handle.startsWith('file:')&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(handle);
    if((Array.isArray(c.accessModes)?c.accessModes:[]).some(m=>m!=='ReadWriteOnce'&&m!=='ReadWriteOncePod'))blockers.push('Only single-writer (ReadWriteOnce) disks can be adopted.');
    // For a VKS source the disk is protected at the Supervisor (Retain there, or a Supervisor snapshot), which this inventory cannot see.
-   if(vksSource)unknowns.push('VKS source volume: confirm the disk is protected at the Supervisor (Retain or a snapshot) before the source claim is removed.');
+   if(vksSource)unknowns.push('VKS source volume: confirm the disk is protected as the validated procedure requires (a Supervisor snapshot, or the helper-VM interlock when the Supervisor namespace changes) before the source claim is removed.');
    else if(c.reclaimPolicy!=='Retain')blockers.push(`Set the source PersistentVolume's reclaim policy to Retain before adoption (it is ${c.reclaimPolicy}).`);
+   const cross=d.strategy==='Cross-vCenter vMotion and adoption';
+   if(vcenter===null)unknowns.push('Whether source and target share a vCenter is not recorded for this project.');
+   else if(vcenter==='different'&&!cross)blockers.push('The project says source and target are on different vCenters: the disk must first be moved with vMotion (choose Cross-vCenter vMotion and adoption).');
+   else if(vcenter==='same'&&cross)blockers.push('The project says source and target share a vCenter: no vMotion is needed (choose vSphere volume adoption).');
   }
   const evidenceMissing=['backupEvidence','restoreEvidence','integrityEvidence','rollbackEvidence'].filter(k=>!d[k]?.trim());unknowns.push('Evidence references are owner-supplied planning records, not independently verified tests.');if(measuredRpo===null||restore===null)unknowns.push('Measured RPO and complete recovery duration have not both been reported.');
   rows.push({...c,decision:d,targetClassObserved:!!sc,targetProvisioner:sc?.provisioner||null,targetPVC:targetName||null,targetPVCObserved:!!targetPVC,rpoMinutes:rpo,rtoMinutes:rto,measuredRpoMinutes:measuredRpo,measuredRestoreMinutes:restore,missing,blockers,unknowns,evidenceMissing,status:blockers.length?'Blocked':missing.length?'Plan incomplete':'Plan recorded — unverified',productionReady:false});

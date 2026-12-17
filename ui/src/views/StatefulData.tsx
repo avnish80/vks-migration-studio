@@ -47,6 +47,9 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
   }, [projectId, mibps]);
   useEffect(() => { void load(); }, [load, snapshotId]);
   const setVcenter = async (vcenter: string) => {
+    // The answer changes the recommended method, so an open decision form would show a stale default.
+    if (panelDirty.current && !window.confirm('Discard the changes to this decision?')) return;
+    panelDirty.current = false; setSelected(undefined);
     try { await api(`/api/projects/${projectId}/storage/options`, { method: 'PUT', body: JSON.stringify({ vcenter }) }); await load(); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not save the vCenter answer.'); }
   };
@@ -78,7 +81,7 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
           <option value="different">Different vCenters</option>
         </select>
       </div>
-      {error && <p className="hint">Could not refresh the data plan: {error}</p>}
+      {error && <p className="hint">Data plan: {error}</p>}
       {!plan.targetSnapshotId && <p className="hint">No target inventory yet: collect the target to suggest StorageClasses and check them.</p>}
       <table className="spaced">
         <thead><tr><th>Volume</th><th>Size</th><th>Used by</th><th>Recommended</th><th>Target class</th><th>Copy time</th><th>Decision</th></tr></thead>

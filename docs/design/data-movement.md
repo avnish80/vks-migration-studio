@@ -29,13 +29,17 @@ of a running database is not consistent.
   Supervisor claim, and a static PersistentVolume in the target cluster uses it.
 - **VKS source**: the handle is the name of a Supervisor claim, whose PersistentVolume holds the
   disk ID. The chain VKS PV -> Supervisor PVC -> Supervisor PV -> disk is rebuilt for the target
-  cluster: same Supervisor namespace (reuse the Supervisor claim), another namespace or Supervisor
-  on the same vCenter (re-register the disk there).
+  cluster. Same Supervisor namespace: the Supervisor claim is reused, with a Supervisor snapshot
+  protecting the disk while the source claim is removed. Another Supervisor namespace: a
+  powered-off helper VM holds the disk as a deletion interlock, `govc volume.rm -keep` removes the
+  old registration and keeps the disk, then `CnsRegisterVolume` registers it in the target
+  namespace. The Supervisor PersistentVolume's reclaim policy is not changed in either case.
 
 ### 2. vMotion to the target vCenter, then adoption
 
 1. Stop the application and confirm the volume is detached.
-2. Protect the disk (Retain, or a Supervisor snapshot), then remove the source claim.
+2. Protect the disk (Retain for a vSphere CSI source; a Supervisor snapshot for a VKS source), then
+   remove the source claim.
 3. Create a powered-off helper VM on the source vCenter and attach the disk to it.
 4. Move the helper VM, with the disk, to the target vCenter with cross-vCenter vMotion.
 5. Detach the disk from the helper VM without deleting it; delete the helper VM.
@@ -45,14 +49,15 @@ of a running database is not consistent.
 ### 3. Direct copy with pv-migrate
 
 The source cluster pushes with rsync over SSH (TCP 22) to a temporary SSH endpoint behind a
-LoadBalancer on VKS (`--strategies loadbalancer`). Nothing is opened on the source. A first copy
+LoadBalancer on VKS (`--strategies loadbalancer --rsync-push`). The source only needs outbound
+reachability; nothing is opened on it. A first copy
 runs while the application is live; a final sync runs after it is scaled to zero. Manifests move
 separately (the Studio's own plan, or Velero).
 
 ### 4. Velero with S3
 
 Velero with the CSI data mover on both clusters and S3-compatible storage both can reach (vSAN
-object storage, MinIO). Size the bucket at about 1.2 times the largest batch.
+object storage, MinIO).
 
 ## Which one is recommended
 
