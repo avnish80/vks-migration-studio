@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type PilotInfo, type Plan } from '../api';
 import { addUnsavedGuard, navigate } from '../router';
+import { formatTime } from '../time';
 
 const OPEN_STATES = ['Validating', 'Validated', 'Deploying', 'PilotPassed', 'NeedsRecovery', 'Observing', 'Inspecting', 'Inspected', 'Cleaning', 'CleanupPending', 'NeedsReview'];
 const pinned = (image: string) => /@sha256:[a-f0-9]{64}$/.test(image);
@@ -37,7 +38,7 @@ export function PilotSection({ projectId, workloadId }: { projectId: string; wor
         <>
           <h3>Runs</h3>
           <ul className="plain">{info.runs.map(r => (
-            <li key={r.id}><a href={`/runs?run=${r.id}`} onClick={e => { e.preventDefault(); navigate(`/runs?run=${r.id}`); }}>{new Date(r.createdAt).toLocaleString()}</a> · <span className={`badge run-${r.state}`}>{r.state}</span></li>
+            <li key={r.id}><a href={`/runs?run=${r.id}`} onClick={e => { e.preventDefault(); navigate(`/runs?run=${r.id}`); }}>{formatTime(r.createdAt)}</a> · <span className={`badge run-${r.state}`}>{r.state}</span></li>
           ))}</ul>
         </>
       )}
@@ -120,8 +121,9 @@ function PlanSummary({ plan, onEdit }: { plan: Plan; onEdit: () => void }) {
   return (
     <div className="card">
       <h3>Plan <span className="hint mono" title={plan.revision}>{plan.revision.slice(0, 12)}</span></h3>
-      <p className="hint">Created {new Date(plan.createdAt).toLocaleString()} · <button className="link" onClick={onEdit}>Change plan</button></p>
+      <p className="hint">Created {formatTime(plan.createdAt)} · <button className="link" onClick={onEdit}>Change plan</button></p>
       {error && <div className="alert error" role="alert">{error}</div>}
+      {plan.stale && <div className="alert warn" role="status"><div>{plan.stale} <button className="link" onClick={onEdit}>Change plan</button></div></div>}
       {plan.blockers.length > 0 ? (<>
         <div className="alert error"><strong>{plan.blockers.length} blocker{plan.blockers.length > 1 ? 's' : ''}</strong>: this plan cannot run until they are resolved.</div>
         <ul className="findings">{plan.blockers.map((b, i) => <li key={i}><span className="badge sev-Blocker">Blocker</span> {b.reason} <span className="hint mono">{b.resource}</span></li>)}</ul>

@@ -202,3 +202,5 @@ tr:last-child td { border-bottom: 0; }
 .segmented button + button { border-left: 1px solid var(--border); }
 .segmented button.on { background: var(--action); color: var(--action-fg); }
 .classification p { margin: 4px 0; }
+.header .zone { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
+.header .zone select { font: inherit; font-size: 12px; max-width: 220px; padding: 2px 4px; border-radius: 3px; }

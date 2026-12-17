@@ -63,7 +63,7 @@ export type Side = 'source' | 'target';
 export interface KubeContext { name: string; cluster: string; server: string; namespace: string; current: boolean; registered: boolean }
 export interface Cluster { id: string; contextName: string; name: string; role: Side; clusterUid: string | null; pilotContextName: string | null; lastSeenAt: string | null; lastError: string | null; createdAt: string }
 export interface Prerequisite { resource: string; action: string; status: string }
-export interface Plan { id: string; workloadId: string; workload: string; revision: string; createdAt: string; blockers: { resource: string; reason: string }[]; prerequisites: Prerequisite[]; settings: Record<string, unknown>; manifests: { items: unknown[] } }
+export interface Plan { id: string; workloadId: string; workload: string; revision: string; createdAt: string; stale?: string | null; blockers: { resource: string; reason: string }[]; prerequisites: Prerequisite[]; settings: Record<string, unknown>; manifests: { items: unknown[] } }
 export interface PilotInfo { workload: string; state: string; containers: { name: string; image: string; init: boolean }[]; plan: Plan | null; planInputs: { images?: Record<string, string>; serviceAccount?: string; settings?: Record<string, unknown> } | null; runs: { id: string; state: string; createdAt: string }[]; target: { name: string; pilotContext: string | null } | null }
 export type RunAction = 'validate' | 'deploy' | 'observe' | 'inspect' | 'cleanup' | 'discard';
 export interface RunStep { id: string; step: string; status: string; observedAt: string; summary: Record<string, unknown> }

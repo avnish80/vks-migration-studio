@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type Run, type RunAction, type RunListItem, type RunStep } from '../api';
 import { navigate } from '../router';
+import { formatTime } from '../time';
 
 const BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
 const LABEL: Record<RunAction, string> = { validate: 'Validate again', deploy: 'Deploy pilot', observe: 'Observe', inspect: 'Inspect', cleanup: 'Clean up', discard: 'Discard' };
@@ -36,7 +37,7 @@ function RunList() {
           <thead><tr><th>Started</th><th>Project</th><th>Workload</th><th>State</th></tr></thead>
           <tbody>{items.map(r => (
             <tr key={r.id} className="clickable" tabIndex={0} onClick={() => navigate(`/runs?run=${r.id}`)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); navigate(`/runs?run=${r.id}`); } }}>
-              <td>{new Date(r.createdAt).toLocaleString()}</td><td>{r.projectName}</td><td className="mono">{r.workload}</td><td><span className={`badge run-${r.state}`}>{r.state}</span></td>
+              <td>{formatTime(r.createdAt)}</td><td>{r.projectName}</td><td className="mono">{r.workload}</td><td><span className={`badge run-${r.state}`}>{r.state}</span></td>
             </tr>
           ))}</tbody>
         </table>
@@ -152,7 +153,7 @@ function StepItem({ step }: { step: RunStep }) {
   const wait = step.step === 'cleanup' && step.status === 'Pending';   // deletion requested, still finishing
   return (
     <li className={ok ? 'ok' : wait ? 'wait' : 'bad'}>
-      <div><strong>{step.step}</strong> <span className={`badge ${ok ? 'state-Assessed' : wait ? 'step-wait' : 'state-Blocked'}`}>{wait ? 'Deleting' : step.status}</span> <span className="hint">{new Date(step.observedAt).toLocaleString()}</span></div>
+      <div><strong>{step.step}</strong> <span className={`badge ${ok ? 'state-Assessed' : wait ? 'step-wait' : 'state-Blocked'}`}>{wait ? 'Deleting' : step.status}</span> <span className="hint">{formatTime(step.observedAt)}</span></div>
       {s.error && <p className="text-danger">{s.error}</p>}
       {s.rollout && s.rollout.status !== 'NotRun' && <p className="hint">Rollout: {s.rollout.status} — {s.rollout.detail}</p>}
       {s.smoke && s.smoke.status !== 'NotRun' && <p className="hint">Smoke test: {s.smoke.status} — {s.smoke.detail}</p>}

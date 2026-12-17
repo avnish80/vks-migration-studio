@@ -91,6 +91,20 @@ export async function createPlan(db: DB, core: Core, projectId: string, workload
   return planView({ id, workload_id: workload.id, input_hash: inputHash, created_at: now, blockers: plan.blockers.length }, plan);
 }
 
+/**
+ * Why a plan no longer reflects what the engine knows (null if it does): a newer inventory of either
+ * side, or a target cluster or pilot login that changed. Runs re-check the target; this is a hint.
+ */
+export async function planStaleness(db: DB, plan: { project_id: string | null; settings: string | null; source_snapshot_id: string | null; target_snapshot_id: string | null }): Promise<string | null> {
+  if (!plan.project_id) return null;
+  const latest = async (side: 'source' | 'target') => (await db.selectFrom('snapshots').select('id').where('project_id', '=', plan.project_id!).where('side', '=', side).orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst())?.id ?? null;
+  const reasons: string[] = [];
+  if (plan.source_snapshot_id && (await latest('source')) !== plan.source_snapshot_id) reasons.push('the source inventory');
+  if (plan.target_snapshot_id && (await latest('target')) !== plan.target_snapshot_id) reasons.push('the target inventory');
+  try { await assertPlanTarget(db, plan as { project_id: string | null; settings: string | null }); } catch { reasons.push("the project's target cluster or pilot login"); }
+  return reasons.length ? `This plan was made before the latest change to ${reasons.join(' and ')}. Change the plan to refresh it.` : null;
+}
+
 export function planView(row: { id: string; workload_id: string; input_hash: string; created_at: string; blockers: number }, plan: ReturnType<ReturnType<typeof exec>['plan']>) {
   return { id: row.id, workloadId: row.workload_id, workload: plan.workload, revision: row.input_hash, createdAt: row.created_at, blockers: plan.blockers, prerequisites: plan.prerequisites, settings: plan.settings, manifests: plan.preflight.manifests, checks: plan.preflight.checks };
 }
