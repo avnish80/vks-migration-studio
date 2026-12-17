@@ -35,19 +35,22 @@ async function decisions(db: DB, projectId: string): Promise<Record<string, Deci
 export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
   const { storage, mover } = modules(core);
 
-  app.get<{ Params: { id: string }; Querystring: { copyMiBps?: number } }>('/api/projects/:id/storage', {
-    schema: { querystring: { type: 'object', additionalProperties: false, properties: { copyMiBps: { type: 'number', minimum: 1, maximum: 100000 } } } },
+  // Query strings are not coerced (strict validation), so the throughput arrives as digits.
+  app.get<{ Params: { id: string }; Querystring: { copyMiBps?: string } }>('/api/projects/:id/storage', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { copyMiBps: { type: 'string', pattern: '^[0-9]{1,6}$' } } } },
   }, async (request, reply) => {
+    const copyMiBps = request.query.copyMiBps === undefined ? 100 : Number(request.query.copyMiBps);
+    if (copyMiBps < 1 || copyMiBps > 100000) return reply.code(400).send({ error: 'BadRequest', message: 'copyMiBps must be between 1 and 100000.' });
     const p = await db.selectFrom('projects').select('id').where('id', '=', request.params.id).executeTakeFirst();
     if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
     const source = await latest(db, p.id, 'source'), target = await latest(db, p.id, 'target');
-    if (!source) return { sourceSnapshotId: null, targetSnapshotId: target?.id ?? null, rows: [], gaps: [], groups: [], totals: {}, strategies: storage.STRATEGIES, targetClasses: [], copyMiBps: request.query.copyMiBps ?? 100 };
+    if (!source) return { sourceSnapshotId: null, targetSnapshotId: target?.id ?? null, rows: [], gaps: [], groups: [], totals: {}, strategies: storage.STRATEGIES, targetClasses: [], copyMiBps };
     // Decisions recorded against claims that are gone from the latest inventory are kept but not applied.
     const all = await decisions(db, p.id);
     const known = new Set(mover.recommend(source.inventory, null, {}).rows.map(r => r.id));
     const applicable = Object.fromEntries(Object.entries(all).filter(([id]) => known.has(id)));
     const plan = storage.plan(source.inventory, target?.inventory ?? null, applicable);
-    const recs = mover.recommend(source.inventory, target?.inventory ?? null, { copyMiBps: request.query.copyMiBps });
+    const recs = mover.recommend(source.inventory, target?.inventory ?? null, { copyMiBps });
     const byId = new Map(plan.rows.map(r => [r.id, r]));
     const targetClasses = ((target?.inventory as { items?: { kind?: string; metadata?: { name?: string; annotations?: Record<string, string> }; provisioner?: string }[] })?.items ?? [])
       .filter(r => r.kind === 'StorageClass' && r.metadata?.name)

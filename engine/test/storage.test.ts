@@ -39,7 +39,7 @@ describe('data movement plan', () => {
     expect(body.targetClasses).toEqual([{ name: 'vsan', provisioner: 'csi.vsphere.vmware.com', default: true }, { name: 'nfs', provisioner: 'nfs.csi.k8s.io', default: false }]);
     expect(body.strategies).toContain('Rsync volume copy');
     expect((await call('GET', `/api/projects/${pid}/storage?copyMiBps=400`)).json().copyMiBps).toBe(400);
-    expect((await call('GET', `/api/projects/${pid}/storage?copyMiBps=0`)).statusCode).toBe(400);
+    for (const q of ['0', '100001', '1.5', 'fast']) expect((await call('GET', `/api/projects/${pid}/storage?copyMiBps=${q}`)).statusCode, q).toBe(400);
   });
 
   it('records, checks and clears a decision, and audits it', async () => {
