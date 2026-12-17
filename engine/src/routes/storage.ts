@@ -76,6 +76,12 @@ export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
     if (!source) return reply.code(409).send({ error: 'Conflict', message: 'Collect or import a source inventory first.' });
     const { claimId } = request.body;
     const decision = Object.fromEntries(Object.entries(request.body.decision).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v));
+    // Clearing needs no validation, so a decision left behind by a volume that is gone can be removed.
+    if (Object.keys(decision).length === 0) {
+      const removed = await db.deleteFrom('storage_decisions').where('project_id', '=', p.id).where('claim_id', '=', claimId).executeTakeFirst();
+      if (removed.numDeletedRows > 0n) await record(db, 'storage.decision', `project/${p.id}`, { claim: claimId, fields: [] });
+      return { claimId, decision: {} };
+    }
     let valid: Record<string, Decision>;
     try { valid = storage.validateSettings(source.inventory, { [claimId]: decision }); }
     catch (e) { return reply.code(400).send({ error: 'BadRequest', message: e instanceof Error ? e.message : 'Invalid decision.' }); }

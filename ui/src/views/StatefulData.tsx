@@ -26,17 +26,31 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
   const [plan, setPlan] = useState<StoragePlan>();
   const [error, setError] = useState<string>();
   const [rate, setRate] = useState('100');
+  const [mibps, setMibps] = useState(100);
   const [selected, setSelected] = useState<string>();
+  const panelDirty = useRef(false);
+  const latest = useRef(0);
+  // Throughput for estimates: applied after typing pauses, and only when it is a usable number.
+  useEffect(() => {
+    const n = Number(rate);
+    if (!Number.isFinite(n) || n < 1 || n > 100000) return;
+    const t = setTimeout(() => setMibps(Math.round(n)), 400);
+    return () => clearTimeout(t);
+  }, [rate]);
   const load = useCallback(async () => {
-    const mibps = Number(rate) >= 1 ? `?copyMiBps=${Number(rate)}` : '';
-    try { setPlan(await api<StoragePlan>(`/api/projects/${projectId}/storage${mibps}`)); setError(undefined); }
-    catch (e) { setError(e instanceof Error ? e.message : 'Could not load the data plan.'); }
-  }, [projectId, rate]);
+    const request = ++latest.current;
+    try {
+      const p = await api<StoragePlan>(`/api/projects/${projectId}/storage?copyMiBps=${mibps}`);
+      if (request === latest.current) { setPlan(p); setError(undefined); }   // a slower, older answer never wins
+    } catch (e) { if (request === latest.current) setError(e instanceof Error ? e.message : 'Could not load the data plan.'); }
+  }, [projectId, mibps]);
   useEffect(() => { void load(); }, [load, snapshotId]);
+  const open = (id: string) => { if (id === selected || !panelDirty.current || window.confirm('Discard the changes to this decision?')) { panelDirty.current = false; setSelected(id); } };
 
   // A secondary section: a load failure is noted quietly rather than as a page-level alert.
-  if (error) return <p className="hint">Stateful data plan unavailable: {error}</p>;
-  if (!plan || plan.rows.length === 0) return null;
+  if (!plan) return error ? <p className="hint">Stateful data plan unavailable: {error}</p> : null;
+  if (plan.rows.length === 0) return null;
+  const rateValid = Number.isFinite(Number(rate)) && Number(rate) >= 1 && Number(rate) <= 100000;
   const row = plan.rows.find(r => r.id === selected);
   const decided = plan.rows.filter(r => r.status !== 'No decision').length;
 
@@ -50,13 +64,15 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
       </div>
       <div className="row-inline">
         <label htmlFor="copy-rate">Copy throughput for estimates (MiB/s)</label>
-        <input id="copy-rate" inputMode="numeric" value={rate} onChange={e => setRate(e.target.value)} style={{ width: 90 }} />
+        <input id="copy-rate" inputMode="numeric" aria-invalid={!rateValid} value={rate} onChange={e => setRate(e.target.value)} style={{ width: 90 }} />
+        {!rateValid && <span className="text-danger">1 to 100000</span>}
       </div>
+      {error && <p className="hint">Could not refresh the data plan: {error}</p>}
       {!plan.targetSnapshotId && <p className="hint">No target inventory yet: collect the target to suggest StorageClasses and check them.</p>}
       <table className="spaced">
         <thead><tr><th>Volume</th><th>Size</th><th>Used by</th><th>Recommended</th><th>Target class</th><th>Copy time</th><th>Decision</th></tr></thead>
         <tbody>{plan.rows.map(r => (
-          <tr key={r.id} className="clickable" tabIndex={0} aria-label={`Open ${r.namespace}/${r.name}`} onClick={() => setSelected(r.id)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelected(r.id); } }}>
+          <tr key={r.id} className="clickable" tabIndex={0} aria-label={`Open ${r.namespace}/${r.name}`} onClick={() => open(r.id)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(r.id); } }}>
             <td>{r.namespace}/{r.name}{r.kind === 'VolumeClaimTemplate' && <div className="hint">StatefulSet template</div>}</td>
             <td>{r.request}</td>
             <td className="hint">{r.consumers.map(c => c.split('/').slice(1).join('/')).join(', ') || '—'}</td>
@@ -72,16 +88,16 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
         <h3>Storage the plan cannot cover</h3>
         <ul className="findings">{plan.gaps.map((g, i) => <li key={i}><span className="mono">{g.resource}</span><p className="hint">{g.reason}</p></li>)}</ul>
       </>)}
-      {row && <VolumePanel key={row.id} projectId={projectId} row={row} plan={plan} onSaved={load} onClose={() => setSelected(undefined)} />}
+      {row && <VolumePanel key={row.id} projectId={projectId} row={row} plan={plan} dirtyRef={panelDirty} onSaved={load} onClose={() => setSelected(undefined)} />}
     </details>
   );
 }
 
-function VolumePanel({ projectId, row, plan, onSaved, onClose }: { projectId: string; row: VolumePlan; plan: StoragePlan; onSaved: () => Promise<void>; onClose: () => void }) {
+function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { projectId: string; row: VolumePlan; plan: StoragePlan; dirtyRef: { current: boolean }; onSaved: () => Promise<void>; onClose: () => void }) {
   const [form, setForm] = useState<Record<string, string>>(() => ({ targetClass: row.targetClass?.name ?? '', strategy: row.strategy, ...row.decision }));
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const dirty = useRef(false);
+  const dirty = dirtyRef;   // shared with the table, so picking another volume asks first
   const close = useRef<HTMLButtonElement>(null);
   useEffect(() => addUnsavedGuard(() => dirty.current), []);
   const leave = () => { if (!dirty.current || window.confirm('Discard the changes to this decision?')) { dirty.current = false; onClose(); } };

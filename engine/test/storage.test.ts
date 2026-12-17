@@ -79,5 +79,7 @@ describe('data movement plan', () => {
     const body = (await call('GET', `/api/projects/${pid}/storage`)).json();
     expect(body.rows.some((r: { id: string }) => r.id === UP)).toBe(false);
     expect(body.orphanedDecisions).toEqual([UP]);
+    expect((await call('PUT', `/api/projects/${pid}/storage`, { claimId: UP, decision: {} })).statusCode).toBe(200);
+    expect((await call('GET', `/api/projects/${pid}/storage`)).json().orphanedDecisions).toEqual([]);
   });
 });

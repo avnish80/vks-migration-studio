@@ -67,6 +67,8 @@ describe('plan freshness', () => {
     const info = async () => (await call('GET', `/api/projects/${pid}/workloads/${wid}/pilot`)).json().plan;
     expect((await info()).stale).toBeNull();
     await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: target });
+    expect((await info()).stale).toBeNull();   // the same resources again: not a change
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: { ...target, items: [...target.items, { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'extra' } }] } });
     expect((await info()).stale).toContain('the target inventory');
     await plan(pid, wid, {});
     expect((await info()).stale).toBeNull();

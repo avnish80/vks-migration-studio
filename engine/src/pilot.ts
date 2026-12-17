@@ -91,16 +91,37 @@ export async function createPlan(db: DB, core: Core, projectId: string, workload
   return planView({ id, workload_id: workload.id, input_hash: inputHash, created_at: now, blockers: plan.blockers.length }, plan);
 }
 
+const digests = new Map<string, string>();
+/** Hash of an inventory's resources (not its collection metadata). Blobs never change, so it is cached. */
+async function itemsDigest(db: DB, blobHash: string): Promise<string> {
+  const known = digests.get(blobHash);
+  if (known) return known;
+  const inv = await getBlob<{ items?: unknown[] }>(db, blobHash);
+  const digest = crypto.createHash('sha256').update(JSON.stringify(inv.items ?? [])).digest('hex');
+  if (digests.size > 200) digests.delete(digests.keys().next().value!);
+  digests.set(blobHash, digest);
+  return digest;
+}
+
 /**
  * Why a plan no longer reflects what the engine knows (null if it does): a newer inventory of either
  * side, or a target cluster or pilot login that changed. Runs re-check the target; this is a hint.
  */
 export async function planStaleness(db: DB, plan: { project_id: string | null; settings: string | null; source_snapshot_id: string | null; target_snapshot_id: string | null }): Promise<string | null> {
   if (!plan.project_id) return null;
-  const latest = async (side: 'source' | 'target') => (await db.selectFrom('snapshots').select('id').where('project_id', '=', plan.project_id!).where('side', '=', side).orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst())?.id ?? null;
+  const latest = async (side: 'source' | 'target') => (await db.selectFrom('snapshots').select(['id', 'blob_hash']).where('project_id', '=', plan.project_id!).where('side', '=', side).orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst()) ?? null;
+  const blobOf = async (id: string) => (await db.selectFrom('snapshots').select('blob_hash').where('id', '=', id).executeTakeFirst())?.blob_hash ?? null;
+  // A re-collection with the same resources is not a change: compare the inventories' items.
+  const changed = async (planned: string | null, side: 'source' | 'target') => {
+    if (!planned) return false;
+    const now = await latest(side);
+    if (!now || now.id === planned) return false;
+    const before = await blobOf(planned);
+    return !before || (await itemsDigest(db, before)) !== (await itemsDigest(db, now.blob_hash));
+  };
   const reasons: string[] = [];
-  if (plan.source_snapshot_id && (await latest('source')) !== plan.source_snapshot_id) reasons.push('the source inventory');
-  if (plan.target_snapshot_id && (await latest('target')) !== plan.target_snapshot_id) reasons.push('the target inventory');
+  if (await changed(plan.source_snapshot_id, 'source')) reasons.push('the source inventory');
+  if (await changed(plan.target_snapshot_id, 'target')) reasons.push('the target inventory');
   try { await assertPlanTarget(db, plan as { project_id: string | null; settings: string | null }); } catch { reasons.push("the project's target cluster or pilot login"); }
   return reasons.length ? `This plan was made before the latest change to ${reasons.join(' and ')}. Change the plan to refresh it.` : null;
 }
