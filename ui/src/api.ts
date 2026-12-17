@@ -78,3 +78,16 @@ export interface Snapshot { id: string; side: Side; origin: 'collected' | 'impor
 export interface Diff { snapshotId: string; previousId: string | null; counts: Record<string, number>; rows: { id: string; change: string }[]; truncated: boolean }
 export interface AuditEntry { seq: number; at: string; actor: string; action: string; subject: string; detail: Record<string, unknown> }
 export interface Version { version: string; coreModules: string[] }
+
+export interface VolumePlan {
+  id: string; kind: string; namespace: string; name: string; request: string; gib: number | null; accessModes: string[]; volumeMode: string;
+  sourceClass: string; driver: string | null; consumers: string[]; application: { name: string; how: string; evidence: string } | null;
+  method: string; label: string; strategy: string; downtime: string; reasons: string[]; cautions: string[]; prerequisites: string[]; alternatives: string[];
+  targetClass: { name: string; provisioner: string; why: string } | null; copyHours: number | null;
+  decision: Record<string, string>; status: string; missing: string[]; blockers: string[]; unknowns: string[];
+}
+export interface StoragePlan {
+  sourceSnapshotId: string | null; targetSnapshotId: string | null; copyMiBps: number; rsyncMaxGiB?: number; strategies: string[];
+  targetClasses: { name: string; provisioner: string; default: boolean }[]; totals: Record<string, { volumes: number; gib: number }>;
+  gaps: { resource: string; reason: string }[]; groups: unknown[]; orphanedDecisions?: string[]; rows: VolumePlan[];
+}

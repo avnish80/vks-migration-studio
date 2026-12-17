@@ -3,6 +3,7 @@ import { api, type Cluster, type Diff, type Finding, type Job, type Project, typ
 import { navigate } from '../router';
 import { PilotSection } from './PilotSection';
 import { formatTime } from '../time';
+import { StatefulData } from './StatefulData';
 
 const STATE_LABEL: Record<string, string> = { Assessed: 'Assessed', Blocked: 'Blocked', NotInLatestSnapshot: 'Not in latest inventory' };
 
@@ -152,6 +153,7 @@ export function ProjectView({ id }: { id: string }) {
         {view === 'platform' && <p className="hint">Services that come with the cluster or its platform: VKS system components, Carvel packages, mesh, certificates, identity and backup. They are usually installed on the target from its own packages rather than migrated. The counts above leave them out.</p>}
         <Workloads key={view} items={view === 'apps' ? apps : platform} platform={view === 'platform'} onOpen={setSelected} />
         <EstateFindings key={workloads.snapshotId ?? 'none'} projectId={id} />
+        <StatefulData projectId={id} snapshotId={workloads.snapshotId ?? null} />
       </>)}
 
       {snapshots.length > 0 && <Snapshots key={snapshots[0]?.id} projectId={id} items={snapshots} />}

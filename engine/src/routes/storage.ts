@@ -1,0 +1,90 @@
+import type { FastifyInstance } from 'fastify';
+import type { DB } from '../db/index.js';
+import type { Core } from '../core.js';
+import { getBlob } from '../blobs.js';
+import { record } from '../audit.js';
+
+type Decision = Record<string, string>;
+interface StorageRow { id: string; decision: Decision; status: string; missing: string[]; blockers: string[]; unknowns: string[]; evidenceMissing: string[]; targetClassObserved: boolean; targetProvisioner: string | null }
+interface StoragePlan { rows: StorageRow[]; groups: unknown[]; gaps: { resource: string; reason: string }[]; steps: unknown[] }
+interface Recommendation { id: string; [k: string]: unknown }
+interface Recommendations { rows: Recommendation[]; totals: Record<string, { volumes: number; gib: number }>; copyMiBps: number; rsyncMaxGiB: number }
+
+function modules(core: Core) {
+  return {
+    storage: core.modules.storage as { plan: (raw: unknown, target: unknown, settings: Record<string, Decision>) => StoragePlan; validateSettings: (raw: unknown, settings: unknown) => Record<string, Decision>; STRATEGIES: string[]; FIELDS: string[] },
+    mover: core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => Recommendations; METHODS: Record<string, { label: string; strategy: string; downtime: string }> },
+  };
+}
+
+async function latest(db: DB, projectId: string, side: 'source' | 'target') {
+  const s = await db.selectFrom('snapshots').select(['id', 'blob_hash']).where('project_id', '=', projectId).where('side', '=', side).orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+  return s ? { id: s.id, inventory: await getBlob(db, s.blob_hash) } : null;
+}
+
+async function decisions(db: DB, projectId: string): Promise<Record<string, Decision>> {
+  const rows = await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', projectId).execute();
+  return Object.fromEntries(rows.map(r => [r.claim_id, JSON.parse(r.decision) as Decision]));
+}
+
+/**
+ * Data movement planning, read-only: for every volume of the latest source inventory, the
+ * recommended method and why, the target class, and the operator's recorded decision checked by the
+ * storage planner. Nothing here moves data.
+ */
+export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
+  const { storage, mover } = modules(core);
+
+  app.get<{ Params: { id: string }; Querystring: { copyMiBps?: number } }>('/api/projects/:id/storage', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { copyMiBps: { type: 'number', minimum: 1, maximum: 100000 } } } },
+  }, async (request, reply) => {
+    const p = await db.selectFrom('projects').select('id').where('id', '=', request.params.id).executeTakeFirst();
+    if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    const source = await latest(db, p.id, 'source'), target = await latest(db, p.id, 'target');
+    if (!source) return { sourceSnapshotId: null, targetSnapshotId: target?.id ?? null, rows: [], gaps: [], groups: [], totals: {}, strategies: storage.STRATEGIES, targetClasses: [], copyMiBps: request.query.copyMiBps ?? 100 };
+    // Decisions recorded against claims that are gone from the latest inventory are kept but not applied.
+    const all = await decisions(db, p.id);
+    const known = new Set(mover.recommend(source.inventory, null, {}).rows.map(r => r.id));
+    const applicable = Object.fromEntries(Object.entries(all).filter(([id]) => known.has(id)));
+    const plan = storage.plan(source.inventory, target?.inventory ?? null, applicable);
+    const recs = mover.recommend(source.inventory, target?.inventory ?? null, { copyMiBps: request.query.copyMiBps });
+    const byId = new Map(plan.rows.map(r => [r.id, r]));
+    const targetClasses = ((target?.inventory as { items?: { kind?: string; metadata?: { name?: string; annotations?: Record<string, string> }; provisioner?: string }[] })?.items ?? [])
+      .filter(r => r.kind === 'StorageClass' && r.metadata?.name)
+      .map(r => ({ name: r.metadata!.name!, provisioner: r.provisioner ?? '', default: r.metadata?.annotations?.['storageclass.kubernetes.io/is-default-class'] === 'true' }));
+    return {
+      sourceSnapshotId: source.id, targetSnapshotId: target?.id ?? null, copyMiBps: recs.copyMiBps, rsyncMaxGiB: recs.rsyncMaxGiB,
+      strategies: storage.STRATEGIES, targetClasses, totals: recs.totals, gaps: plan.gaps, groups: plan.groups,
+      orphanedDecisions: Object.keys(all).filter(id => !known.has(id)),
+      rows: recs.rows.map(r => {
+        const s = byId.get(r.id);
+        return { ...r, decision: s?.decision ?? {}, status: s ? (Object.keys(s.decision ?? {}).length ? s.status : 'No decision') : 'No decision', missing: s?.missing ?? [], blockers: s?.blockers ?? [], unknowns: s?.unknowns ?? [] };
+      }),
+    };
+  });
+
+  /** Record (or clear, with an empty decision) the operator's decision for one volume. */
+  app.put<{ Params: { id: string }; Body: { claimId: string; decision: Decision } }>('/api/projects/:id/storage', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['claimId', 'decision'], properties: {
+      claimId: { type: 'string', minLength: 1, maxLength: 600 },
+      decision: { type: 'object', maxProperties: 30, additionalProperties: { type: 'string', maxLength: 2000 } },
+    } } },
+  }, async (request, reply) => {
+    const p = await db.selectFrom('projects').select('id').where('id', '=', request.params.id).executeTakeFirst();
+    if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    const source = await latest(db, p.id, 'source');
+    if (!source) return reply.code(409).send({ error: 'Conflict', message: 'Collect or import a source inventory first.' });
+    const { claimId } = request.body;
+    const decision = Object.fromEntries(Object.entries(request.body.decision).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v));
+    let valid: Record<string, Decision>;
+    try { valid = storage.validateSettings(source.inventory, { [claimId]: decision }); }
+    catch (e) { return reply.code(400).send({ error: 'BadRequest', message: e instanceof Error ? e.message : 'Invalid decision.' }); }
+    const now = new Date().toISOString();
+    const stored = valid[claimId] ?? {};
+    if (Object.keys(stored).length === 0) await db.deleteFrom('storage_decisions').where('project_id', '=', p.id).where('claim_id', '=', claimId).execute();
+    else await db.insertInto('storage_decisions').values({ project_id: p.id, claim_id: claimId, decision: JSON.stringify(stored), updated_at: now })
+      .onConflict(oc => oc.columns(['project_id', 'claim_id']).doUpdateSet({ decision: JSON.stringify(stored), updated_at: now })).execute();
+    await record(db, 'storage.decision', `project/${p.id}`, { claim: claimId, fields: Object.keys(stored), ...(stored.strategy ? { strategy: stored.strategy } : {}) });
+    return { claimId, decision: stored };
+  });
+}

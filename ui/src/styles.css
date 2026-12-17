@@ -204,3 +204,9 @@ tr:last-child td { border-bottom: 0; }
 .classification p { margin: 4px 0; }
 .header .zone { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
 .header .zone select { font: inherit; font-size: 12px; max-width: 220px; padding: 2px 4px; border-radius: 3px; }
+
+.row-inline { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.row-inline label { margin: 0; }
+.badge.method-app-replication { background: var(--info-bg); }
+.badge.method-fcd-adoption { border-color: var(--success); color: var(--success); }
+.badge.method-velero-kopia, .badge.method-rsync-copy { background: var(--warn-bg); color: var(--warn-fg); }
