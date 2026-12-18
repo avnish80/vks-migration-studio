@@ -78,13 +78,18 @@ def validate_request(r):
         if not isinstance(f,str) or not os.path.isfile(f):raise Refused('Helm values file not found: '+str(f))
     return r
 
-def users(context,namespace,claim):
-    """Pods that still use the claim (finished Pods do not count)."""
-    pods=get(context,['pods','-n',namespace])
-    if pods is None or not isinstance(pods.get('items'),list):raise Refused('Could not list Pods in '+namespace+'.')
-    return sorted(p['metadata']['name'] for p in pods['items']
-        if p.get('status',{}).get('phase') not in ('Succeeded','Failed')
-        and any((v.get('persistentVolumeClaim') or {}).get('claimName')==claim for v in p.get('spec',{}).get('volumes',[]) or []))
+def users(context,namespace,claim,wait=0):
+    """Pods that still use the claim (finished Pods do not count). pv-migrate's own Pods from an
+    earlier copy take a moment to end after it returns: those are waited for, up to `wait` seconds."""
+    deadline=time.time()+wait
+    while True:
+        pods=get(context,['pods','-n',namespace])
+        if pods is None or not isinstance(pods.get('items'),list):raise Refused('Could not list Pods in '+namespace+'.')
+        using=[p for p in pods['items'] if p.get('status',{}).get('phase') not in ('Succeeded','Failed')
+            and any((v.get('persistentVolumeClaim') or {}).get('claimName')==claim for v in p.get('spec',{}).get('volumes',[]) or [])]
+        ending=[p for p in using if p['metadata'].get('deletionTimestamp') and p['metadata'].get('labels',{}).get('app.kubernetes.io/name')=='pv-migrate']
+        if not ending or time.time()>=deadline:return sorted(p['metadata']['name'] for p in using)
+        time.sleep(2)
 
 def leftovers(context,namespace,prefix):
     """Helm releases an earlier, interrupted attempt of this copy left behind."""
@@ -161,9 +166,10 @@ def preflight(r):
             capacity=tpvc.get('status',{}).get('capacity',{}).get('storage') or tpv['spec']['capacity']['storage']
         if quantity(capacity)<quantity(size):raise Refused('The target claim ('+str(capacity)+') is smaller than the source volume ('+size+').')
         if not ours:checks.append({'name':'target claim ownership','ok':True,'detail':'not created by this copy: files that exist only on the target are kept'})
-    busy_target=users(dst['context'],dst['namespace'],dst['claim']) if tpvc is not None else []
+    wait=int(r.get('settleSeconds',90))
+    busy_target=users(dst['context'],dst['namespace'],dst['claim'],wait) if tpvc is not None else []
     if busy_target:raise Refused('Pods on the target still use the claim: '+', '.join(busy_target[:5])+'. Stop them first.')
-    busy_source=users(src['context'],src['namespace'],src['claim'])
+    busy_source=users(src['context'],src['namespace'],src['claim'],wait)
     if final and busy_source:raise Refused('Pods on the source still use the claim: '+', '.join(busy_source[:5])+'. Scale the application to zero, wait for its Pods to end, then run the final copy.')
     if busy_source and 'ReadWriteOncePod' in modes:raise Refused('The source claim is ReadWriteOncePod and in use: it cannot be read while the application runs. Run the final copy with the application stopped.')
     checks.append({'name':'writers','ok':True,'detail':'source in use by '+', '.join(busy_source[:5]) if busy_source else 'no Pod uses the source or target claim'})

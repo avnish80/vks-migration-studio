@@ -127,6 +127,11 @@ refused(run('preflight',state=changed(dst__pvcs={'app/data':pending}))[0],'not B
 pending['metadata']['labels']={'migration-studio.openai/copy':REQUEST['copyId']}
 assert run('preflight',state=changed(dst__pvcs={'app/data':pending}))[0]['status']=='Passed','a claim this copy created may wait for its first consumer'
 
+# pv-migrate's own Pod from the previous copy, still ending, is waited for briefly and then counts like any other.
+ending=pod('pv-migrate-x-sshd','data');ending['metadata'].update({'deletionTimestamp':'2026-01-01T00:00:00Z','labels':{'app.kubernetes.io/name':'pv-migrate'}})
+r,_,_=run('preflight',req(settleSeconds=3),{**theirs,'dst':{**theirs['dst'],'pods':{'app':[ending]}}})
+refused(r,'Pods on the target');assert r['seconds']>=2.5,r
+
 # Pod Security: restricted needs the non-root mode, which adds the restricted values.
 strict=changed(dst__namespaces={'kube-system':ns('kube-system','T'),'app':ns('app','ns-t','restricted')})
 refused(run('copy',state=strict)[0],'Run without root')
