@@ -13,6 +13,7 @@ import { inventoryRoutes } from './routes/inventory.js';
 import { pilotRoutes } from './routes/pilots.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { storageRoutes } from './routes/storage.js';
+import { copyRoutes } from './routes/copies.js';
 import type { JobRunner } from './jobs.js';
 
 declare module 'fastify' {
@@ -45,14 +46,14 @@ export function isApiRequest(request: { routeOptions: { url?: string }; url: str
   return path.toLowerCase().replace(/\/+/g, '/').startsWith('/api/');
 }
 
-export interface AppOptions { config: Config; db: DB; core: Core; token: string; jobs: JobRunner; logger?: boolean }
+export interface AppOptions { config: Config; db: DB; core: Core; token: string; jobs: JobRunner; /** Runs volume copies, apart from the short jobs. */ copyJobs: JobRunner; logger?: boolean }
 
 /** Request URLs are logged without the sign-in token (it arrives once as ?token=). */
 export function redactUrl(url: string): string {
   return url.replace(/([?&]token=)[^&#]*/gi, '$1REDACTED');
 }
 
-export async function buildApp({ config, db, core, token, jobs, logger = false }: AppOptions): Promise<FastifyInstance> {
+export async function buildApp({ config, db, core, token, jobs, copyJobs, logger = false }: AppOptions): Promise<FastifyInstance> {
   // Strict validation: no silent type coercion and no silent stripping of unknown fields.
   const app = Fastify({ logger: logger ? { serializers: { req: (req: { method: string; url: string }) => ({ method: req.method, url: redactUrl(req.url) }) } } : false, bodyLimit: 1024 * 1024, trustProxy: false, ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: true } } });
   const allowed = new Set([...LOCAL_HOSTS, ...config.allowedHosts]);
@@ -102,6 +103,7 @@ export async function buildApp({ config, db, core, token, jobs, logger = false }
   pilotRoutes(app, db, core, config, jobs);
   metricsRoutes(app, db);
   storageRoutes(app, db, core);
+  copyRoutes(app, db, core, config, copyJobs);
 
   const uiBuilt = fs.existsSync(config.uiDir) && fs.existsSync(`${config.uiDir}/index.html`);
   if (uiBuilt) await app.register(fastifyStatic, { root: config.uiDir, wildcard: false, index: ['index.html'] });

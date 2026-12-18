@@ -1,0 +1,168 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import type { DB } from '../src/db/index.js';
+import type { JobRunner } from '../src/jobs.js';
+import { recoverCopies } from '../src/copy.js';
+import { auth, makeApp } from './helpers.js';
+
+const FAKE_KUBECTL = path.resolve('test/fixtures/fake-kubectl.cjs');
+const FAKE_PYTHON = path.resolve('test/fixtures/fake-python.cjs');
+let app: FastifyInstance; let db: DB; let copyJobs: JobRunner; let dir: string; let saved: NodeJS.ProcessEnv;
+
+beforeEach(() => {
+  saved = { ...process.env };
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-copy-'));
+  fs.writeFileSync(path.join(dir, 'lab-source.uid'), '11111111-1111-1111-1111-111111111111');
+  fs.writeFileSync(path.join(dir, 'lab-target.uid'), '22222222-2222-2222-2222-222222222222');
+  fs.writeFileSync(path.join(dir, 'config'), 'apiVersion: v1\n');
+  fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app']));
+  Object.assign(process.env, { STUDIO_KUBECTL: FAKE_KUBECTL, STUDIO_PYTHON: FAKE_PYTHON, KUBECONFIG: path.join(dir, 'config') });
+});
+afterEach(async () => { await app?.close(); process.env = saved; });
+
+const call = (method: 'GET' | 'POST' | 'PUT' | 'PATCH', url: string, payload?: unknown) => app.inject({ method, url, headers: auth, ...(payload === undefined ? {} : { payload: payload as object }) });
+const scenario = (s: Record<string, string | string[]>) => fs.writeFileSync(path.join(dir, 'scenario.json'), JSON.stringify(s));
+const lastRequest = () => JSON.parse(fs.readFileSync(path.join(dir, 'copy-request.json'), 'utf8'));
+const CLAIM = 'app/PersistentVolumeClaim/uploads';
+
+const source = { kind: 'List', items: [
+  { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'app' } },
+  { apiVersion: 'storage.k8s.io/v1', kind: 'StorageClass', metadata: { name: 'nfs' }, provisioner: 'nfs.csi.k8s.io' },
+  { apiVersion: 'v1', kind: 'PersistentVolumeClaim', metadata: { name: 'uploads', namespace: 'app' }, spec: { storageClassName: 'nfs', accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '20Gi' } } } },
+  { apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: 'db', namespace: 'app' }, spec: { serviceName: 'db', selector: { matchLabels: { a: 'b' } }, template: { metadata: { labels: { a: 'b' } }, spec: { containers: [{ name: 'c', image: 'r/thing:1' }] } },
+    volumeClaimTemplates: [{ metadata: { name: 'data' }, spec: { storageClassName: 'nfs', accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '5Gi' } } } }] } },
+] };
+const target = { kind: 'List', items: [{ apiVersion: 'storage.k8s.io/v1', kind: 'StorageClass', metadata: { name: 'vsan' }, provisioner: 'csi.vsphere.vmware.com' }] };
+
+async function project(options: { decide?: boolean; clusters?: boolean } = {}) {
+  ({ app, db, copyJobs } = await makeApp());
+  const pid = (await call('POST', '/api/projects', { name: 'data' })).json().id;
+  if (options.clusters !== false) {
+    const src = (await call('POST', '/api/clusters', { contextName: 'lab-source', role: 'source' })).json().id;
+    const tgt = (await call('POST', '/api/clusters', { contextName: 'lab-target', role: 'target' })).json().id;
+    expect((await call('PATCH', `/api/projects/${pid}/clusters`, { sourceClusterId: src, targetClusterId: tgt })).statusCode).toBe(200);
+  }
+  await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: source });
+  await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: target });
+  if (options.decide !== false) expect((await call('PUT', `/api/projects/${pid}/storage`, { claimId: CLAIM, decision: { targetClass: 'vsan', strategy: 'Rsync volume copy' } })).statusCode).toBe(200);
+  return pid;
+}
+
+async function settled(copyId: string) {
+  for (let i = 0; i < 200; i++) {
+    const c = (await call('GET', `/api/copies/${copyId}`)).json();
+    if (!['Seeding', 'Finalizing'].includes(c.state)) return c;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  throw new Error('copy did not settle');
+}
+
+describe('volume copies', () => {
+  it('needs clusters, an inventory claim and a recorded direct-copy decision', async () => {
+    let pid = await project({ decide: false });
+    let res = await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('Rsync volume copy');
+    await call('PUT', `/api/projects/${pid}/storage`, { claimId: CLAIM, decision: { strategy: 'Rsync volume copy' } });
+    expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM })).json().message).toContain('target StorageClass');
+    expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: 'app/PersistentVolumeClaim/nope' })).statusCode).toBe(404);
+    expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: 'app/StatefulSet/db/volumeClaimTemplates/data' })).json().message).toContain('copy each of its claims');
+    expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM, strategy: 'local' })).statusCode).toBe(400);
+    await app.close();
+    pid = await project({ clusters: false });
+    res = await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('source and target clusters');
+  });
+
+  it('seeds, then runs a confirmed final copy, passing the claim identities on', async () => {
+    const pid = await project();
+    const created = await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM, nonRoot: true, strategy: 'nodeport' });
+    expect(created.statusCode, created.body).toBe(201);
+    const copy = created.json();
+    expect(copy).toMatchObject({ state: 'Ready', namespace: 'app', claim: 'uploads', targetClass: 'vsan', options: { nonRoot: true, strategy: 'nodeport' }, actions: ['seed', 'final', 'discard'] });
+    expect(copy.logins).toEqual([
+      { side: 'source', context: 'lab-source-data-app', present: true, command: 'scripts/data-kubeconfig.sh lab-source app source' },
+      { side: 'target', context: 'lab-target-data-app', present: true, command: 'scripts/data-kubeconfig.sh lab-target app target' }]);
+    expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM })).statusCode).toBe(409);   // one open copy per claim
+
+    expect((await call('POST', `/api/copies/${copy.id}/seed`, {})).statusCode).toBe(202);
+    let c = await settled(copy.id);
+    expect(c).toMatchObject({ state: 'Seeded', detail: null, attempts: 1 });
+    expect(c.history[0]).toMatchObject({ n: 1, phase: 'seed', status: 'Passed', live: true, targetCreated: true, seconds: 1.5 });
+    expect(c.log.at(-1)).toBe('copied');
+    let request = lastRequest();
+    expect(request).toMatchObject({ kind: 'VolumeCopyRequest', phase: 'seed', copyId: copy.id, createClass: 'vsan', strategy: 'nodeport', nonRoot: true, expect: {},
+      source: { context: 'lab-source-data-app', namespace: 'app', claim: 'uploads', clusterUid: '11111111-1111-1111-1111-111111111111' },
+      target: { context: 'lab-target-data-app', namespace: 'app', claim: 'uploads', clusterUid: '22222222-2222-2222-2222-222222222222' } });
+    expect(request.operationId).toMatch(/^c[a-f0-9]{12}-1$/);
+
+    // The final copy needs the claim typed and the stop confirmed.
+    expect((await call('POST', `/api/copies/${copy.id}/final`, { confirmTarget: 'app/other', writersStopped: true })).statusCode).toBe(400);
+    expect((await call('POST', `/api/copies/${copy.id}/final`, { confirmTarget: 'app/uploads' })).statusCode).toBe(400);
+    expect((await call('GET', `/api/copies/${copy.id}`)).json().state).toBe('Seeded');
+    expect((await call('POST', `/api/copies/${copy.id}/final`, { confirmTarget: 'app/uploads', writersStopped: true })).statusCode).toBe(202);
+    c = await settled(copy.id);
+    expect(c).toMatchObject({ state: 'Copied', attempts: 2, actions: [] });
+    request = lastRequest();
+    expect(request).toMatchObject({ phase: 'final', expect: { sourceClaimUid: 'src-claim', targetClaimUid: 'tgt-claim' } });
+    expect(request.operationId).toMatch(/-2$/);
+    expect((await call('POST', `/api/copies/${copy.id}/seed`, {})).statusCode).toBe(409);
+    expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toHaveLength(1);
+    const audit = (await call('GET', '/api/audit?limit=50')).json().items.map((a: { action: string }) => a.action).filter((a: string) => a.startsWith('copy.'));
+    expect(audit.sort()).toEqual(['copy.created', 'copy.final.passed', 'copy.final.requested', 'copy.seed.passed', 'copy.seed.requested']);
+    // A finished copy frees the claim for a new one.
+    expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM })).statusCode).toBe(201);
+  });
+
+  it('returns to rest after a refusal, records failures, and can be discarded', async () => {
+    const pid = await project();
+    const id = (await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM })).json().id;
+    scenario({ copy: ['Passed', 'Refused', 'Failed', 'Crash'] });
+    await call('POST', `/api/copies/${id}/seed`, {});
+    expect((await settled(id)).state).toBe('Seeded');
+    await call('POST', `/api/copies/${id}/final`, { confirmTarget: 'app/uploads', writersStopped: true });
+    let c = await settled(id);
+    expect(c).toMatchObject({ state: 'Seeded', detail: 'Pods on the source still use the claim: web-0.' });   // refused: nothing ran
+    expect(c.history[0]).toMatchObject({ phase: 'final', status: 'Refused' });
+    await call('POST', `/api/copies/${id}/final`, { confirmTarget: 'app/uploads', writersStopped: true });
+    c = await settled(id);
+    expect(c).toMatchObject({ state: 'FinalFailed', detail: 'pv-migrate reported a failure. See the log.', actions: ['seed', 'final', 'discard'] });
+    await call('POST', `/api/copies/${id}/seed`, {});
+    c = await settled(id);
+    expect(c.state).toBe('SeedFailed');
+    expect(c.detail).toContain('without a result');
+    expect((await call('POST', `/api/copies/${id}/discard`)).json().state).toBe('Discarded');
+    expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toHaveLength(0);
+    expect((await call('POST', `/api/copies/${id}/discard`)).statusCode).toBe(409);
+    expect((await call('GET', '/api/copies/nope')).statusCode).toBe(404);
+  });
+
+  it('refuses to start without both data logins and says how to create them', async () => {
+    const pid = await project();
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));
+    const copy = (await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM })).json();
+    expect(copy.logins[1]).toMatchObject({ side: 'target', present: false });
+    const res = await call('POST', `/api/copies/${copy.id}/seed`, {});
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('scripts/data-kubeconfig.sh lab-target app target');
+    expect((await call('GET', `/api/copies/${copy.id}`)).json()).toMatchObject({ state: 'Ready', attempts: 0 });
+  });
+
+  it('marks copies that were running at a restart as failed', async () => {
+    const pid = await project();
+    const id = (await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM })).json().id;
+    await copyJobs.stop();   // the job stays queued: nothing runs it
+    await call('POST', `/api/copies/${id}/seed`, {});
+    expect(await recoverCopies(db)).toBe(0);   // still queued: it will run
+    await db.updateTable('jobs').set({ state: 'Running' }).where('type', '=', 'copy').execute();
+    expect(await recoverCopies(db)).toBe(1);
+    const c = (await call('GET', `/api/copies/${id}`)).json();
+    expect(c.state).toBe('SeedFailed');
+    expect(c.detail).toContain('engine stopped');
+    expect(c.history[0].status).toBe('Failed');
+  });
+});

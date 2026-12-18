@@ -1,7 +1,7 @@
 # Data movement
 
-Status: methods and recommender shipped in 1.4.0-alpha.1 (planning only). Execution is delivered in
-the steps under "Build order".
+Status: methods and recommender, and execution of direct copies (step 2), shipped in 1.4.0-alpha.1.
+The remaining steps are under "Build order".
 
 The methods follow the VKS validated migration playbook
 ([vmware/vks-validated-solutions, VKS-Migrations](https://github.com/vmware/vks-validated-solutions/tree/main/VKS-Migrations),
@@ -83,8 +83,11 @@ is recommended with a prompt to confirm.
 
 1. **Recommender and methods** (this release): the ladder above, the vCenter answer, links to the
    validated procedure for each method.
-2. **Execute direct copies**: per-namespace data login on the source, pv-migrate pre-copy and final
-   sync as engine jobs, progress and verification.
+2. **Execute direct copies** (this release): a per-namespace data login on each cluster
+   (`scripts/data-kubeconfig.sh`), a first copy while the application runs and a confirmed final
+   copy as engine jobs (`dist/data-runner.py` runs pv-migrate 3.7.0), each attempt's checks and
+   log kept. Not yet: verification of the copied data, StatefulSet claims as one group, and
+   scaling the application (the operator does that).
 3. **Orchestrate Velero with S3**: check Velero and the data mover on both sides, run backup and
    restore, map classes with resource modifiers.
 4. **Zero-copy, assisted then executed**: generate the exact steps and verify each one (needs a

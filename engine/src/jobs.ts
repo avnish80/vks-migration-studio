@@ -26,10 +26,15 @@ const LEASE_MS = 60_000;
 export class JobRunner {
   private readonly owner = `${os.hostname()}:${process.pid}:${crypto.randomUUID().slice(0, 8)}`;
   private timer?: NodeJS.Timeout;
-  private busy = false;
+  private active = 0;
   private stopped = false;
 
-  constructor(private db: DB, private handlers: Record<string, JobHandler>, private pollMs = 500) {}
+  /**
+   * A runner only takes jobs of the types it has handlers for, so several runners can share the
+   * table: long copies get their own runner (with `parallel` workers) and never hold up collections
+   * or pilot steps.
+   */
+  constructor(private db: DB, private handlers: Record<string, JobHandler>, private pollMs = 500, private parallel = 1) {}
 
   async enqueue(type: string, payload: unknown, projectId: string | null = null): Promise<string> {
     if (!this.handlers[type]) throw new Error(`Unknown job type ${type}`);
@@ -44,7 +49,7 @@ export class JobRunner {
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
-    while (this.busy) await new Promise(r => setTimeout(r, 20));
+    while (this.active > 0) await new Promise(r => setTimeout(r, 20));
   }
 
   /** Queues a paused job again. Returns false if it is not paused (already resumed, or never paused). */
@@ -61,16 +66,19 @@ export class JobRunner {
 
 
   private kick(): void {
-    if (this.busy || this.stopped) return;
-    this.busy = true;
-    this.drain().catch(() => undefined).finally(() => { this.busy = false; });
+    while (!this.stopped && this.active < this.parallel) {
+      this.active++;
+      this.drain().catch(() => undefined).finally(() => { this.active--; });
+    }
   }
 
   private async claim(): Promise<{ id: string; type: string; payload: string; attempts: number } | undefined> {
-    const now = new Date();
+    const now = new Date(), types = Object.keys(this.handlers);
     return this.db.transaction().execute(async trx => {
       // Expired leases belong to a crashed engine.
-      const stale = await trx.selectFrom('jobs').select(['id', 'type', 'attempts']).where('state', '=', 'Running').where('lease_until', '<', now.toISOString()).execute();
+      const stale = await trx.selectFrom('jobs').select(['id', 'type', 'attempts']).where('type', 'in', types).where('state', '=', 'Running').where('lease_until', '<', now.toISOString())
+        // Never this runner's own jobs: with several workers, a late heartbeat must not fail a copy that is still running here.
+        .where(eb => eb.or([eb('lease_owner', 'is', null), eb('lease_owner', '!=', this.owner)])).execute();
       for (const job of stale) {
         const handler = this.handlers[job.type];
         const retry = handler?.retryable && job.attempts < (handler.maxAttempts ?? 3);
@@ -78,7 +86,7 @@ export class JobRunner {
           ? { state: 'Queued', lease_owner: null, lease_until: null, updated_at: now.toISOString() }
           : { state: 'Failed', error: 'The engine stopped while this job was running. Review the target before running it again.', lease_owner: null, lease_until: null, updated_at: now.toISOString() }).where('id', '=', job.id).execute();
       }
-      const next = await trx.selectFrom('jobs').select(['id', 'type', 'payload', 'attempts']).where('state', '=', 'Queued').orderBy('created_at').limit(1).executeTakeFirst();
+      const next = await trx.selectFrom('jobs').select(['id', 'type', 'payload', 'attempts']).where('type', 'in', types).where('state', '=', 'Queued').orderBy('created_at').limit(1).executeTakeFirst();
       if (!next) return undefined;
       const claimed = await trx.updateTable('jobs').set({ state: 'Running', attempts: next.attempts + 1, lease_owner: this.owner, lease_until: new Date(now.getTime() + LEASE_MS).toISOString(), updated_at: now.toISOString() }).where('id', '=', next.id).where('state', '=', 'Queued').executeTakeFirst();
       return claimed.numUpdatedRows === 1n ? next : undefined;

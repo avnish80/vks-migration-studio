@@ -8,6 +8,7 @@ import { VERSION } from './version.js';
 import { JobRunner } from './jobs.js';
 import { collectHandler } from './collect.js';
 import { pilotHandler, recoverRuns } from './pilot.js';
+import { copyHandler, recoverCopies } from './copy.js';
 
 async function main(): Promise<void> {
   // Everything the engine writes (database, token) is private to its user.
@@ -18,11 +19,15 @@ async function main(): Promise<void> {
   const core = loadCore(config.coreDir);
   const { token, created } = loadOrCreateToken(config.dataDir, config.token);
   const jobs = new JobRunner(db, { collect: collectHandler(db, core, config), pilot: pilotHandler(db, config) });
+  const copyJobs = new JobRunner(db, { copy: copyHandler(db, config) }, 500, config.copyParallel);
+  const interrupted = await recoverCopies(db);
+  if (interrupted) process.stdout.write(`${interrupted} volume copy(ies) were interrupted by a restart and are marked failed.\n`);
   const recovered = await recoverRuns(db, config);
   if (recovered) process.stdout.write(`${recovered} pilot run(s) were interrupted by a restart and now need an inspection.\n`);
-  const app = await buildApp({ config, db, core, token, jobs, logger: true });
+  const app = await buildApp({ config, db, core, token, jobs, copyJobs, logger: true });
   await app.listen({ host: config.host, port: config.port });
   jobs.start();
+  copyJobs.start();
   const shown = config.host === '0.0.0.0' || config.host === '::' ? '127.0.0.1' : config.host;
   const base = config.publicUrl ?? `http://${shown}:${config.port}`;
   process.stdout.write(`\nVKS Migration Studio ${VERSION}\n` +
@@ -30,7 +35,7 @@ async function main(): Promise<void> {
     (created ? `\nOpen this link to sign in (shown once; the token is stored in ${path.join(config.dataDir, 'token')}):\n  ${base}/?token=${token}\n\n`
              : config.token ? `\nOpen ${base}/ and sign in with the token set in STUDIO_TOKEN.\n\n`
              : `\nOpen ${base}/ and sign in with the token stored in ${path.join(config.dataDir, 'token')}.\n\n`));
-  const stop = async () => { await jobs.stop(); await app.close(); await db.destroy(); process.exit(0); };
+  const stop = async () => { await Promise.all([jobs.stop(), copyJobs.stop()]); await app.close(); await db.destroy(); process.exit(0); };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
 }

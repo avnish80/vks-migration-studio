@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""data-runner.py against a fake kubectl and a fake pv-migrate (no cluster needed)."""
+import copy,json,os,stat,subprocess,sys,tempfile
+from pathlib import Path
+ROOT=Path(__file__).parent
+FAKE_KUBECTL='''#!/usr/bin/env python3
+import json,os,sys,uuid
+state_file=os.environ['FAKE_STATE'];state=json.load(open(state_file))
+args=sys.argv[1:];ctx=[a for a in args if a.startswith('--context=')][0].split('=',1)[1]
+args=[a for a in args if not a.startswith('--context=') and not a.startswith('--request-timeout')]
+c=state.get(ctx)
+if c is None:sys.stderr.write('error: context not found');sys.exit(1)
+if c.get('forbidden'):sys.stderr.write('Error from server (Forbidden): no');sys.exit(1)
+def ns():return args[args.index('-n')+1] if '-n' in args else None
+def out(o):
+    if o is None:sys.stderr.write('Error from server (NotFound): not found');sys.exit(1)
+    print(json.dumps(o));sys.exit(0)
+if args[0]=='get':
+    kind=args[1];rest=[a for i,a in enumerate(args[2:]) if a not in('-n','-o','json','-l') and args[2:][i-1] not in('-n','-o','-l')]
+    name=rest[0] if rest else None
+    if kind=='namespace':out(c['namespaces'].get(name))
+    if kind=='pvc':out(c['pvcs'].get(ns()+'/'+name))
+    if kind=='pv':out(c['pvs'].get(name))
+    if kind=='storageclass':out(c['storageclasses'].get(name))
+    if kind=='pods':out({'items':c['pods'].get(ns(),[])})
+    if kind=='secrets':out({'items':c['secrets'].get(ns(),[])})
+if args[0]=='create':
+    o=json.load(sys.stdin);o['metadata']['uid']='created-'+o['metadata']['name'];o['status']={'phase':'Pending'}
+    c['pvcs'][o['metadata']['namespace']+'/'+o['metadata']['name']]=o;json.dump(state,open(state_file,'w'));out(o)
+sys.stderr.write('unsupported '+' '.join(args));sys.exit(2)
+'''
+FAKE_MIGRATE='''#!/usr/bin/env python3
+import json,os,sys
+json.dump(sys.argv[1:],open(os.environ['FAKE_ARGS'],'w'))
+print('copying',flush=True);act=os.environ.get('FAKE_ACT','')
+if act=='hang':
+    import signal,time
+    signal.signal(signal.SIGTERM,lambda *_:(print('cleaned up',flush=True),sys.exit(130)))
+    time.sleep(60)
+if act.startswith('replace:'):
+    f=os.environ['FAKE_STATE'];s=json.load(open(f));ctx,key=act.split(':')[1:];s[ctx]['pvcs'][key]['metadata']['uid']='replaced';json.dump(s,open(f,'w'))
+sys.exit(int(os.environ.get('FAKE_EXIT','0')))
+'''
+def ns(name,uid,level=None):return {'metadata':{'name':name,'uid':uid,'labels':{'pod-security.kubernetes.io/enforce':level} if level else {}},'status':{'phase':'Active'}}
+def pvc(nsname,name,uid,volume,modes=('ReadWriteOnce',),labels=None,size='10Gi'):
+    return {'metadata':{'namespace':nsname,'name':name,'uid':uid,'labels':labels or {}},'spec':{'volumeName':volume,'accessModes':list(modes),'resources':{'requests':{'storage':size}}},'status':{'phase':'Bound','capacity':{'storage':size}}}
+def pv(name,claim_uid,size='10Gi',handle='h'):return {'metadata':{'name':name},'spec':{'capacity':{'storage':size},'claimRef':{'uid':claim_uid},'csi':{'driver':'d','volumeHandle':handle}},'status':{'phase':'Bound'}}
+def pod(name,claim,phase='Running'):return {'metadata':{'name':name},'status':{'phase':phase},'spec':{'volumes':[{'persistentVolumeClaim':{'claimName':claim}}]}}
+BASE={'src':{'namespaces':{'kube-system':ns('kube-system','S'),'app':ns('app','ns-s')},'pvcs':{'app/data':pvc('app','data','claim-s','pv-s')},'pvs':{'pv-s':pv('pv-s','claim-s')},'pods':{},'secrets':{},'storageclasses':{}},
+      'dst':{'namespaces':{'kube-system':ns('kube-system','T'),'app':ns('app','ns-t')},'pvcs':{},'pvs':{},'pods':{},'secrets':{},'storageclasses':{'vsan':{'metadata':{'name':'vsan'}}}}}
+REQUEST={'kind':'VolumeCopyRequest','phase':'seed','copyId':'0123abcd-0000-0000-0000-000000000000','operationId':'c0123abcd0000-1','strategy':'loadbalancer','createClass':'vsan',
+         'source':{'context':'src','namespace':'app','claim':'data','clusterUid':'S'},'target':{'context':'dst','namespace':'app','claim':'data','clusterUid':'T'}}
+work=Path(tempfile.mkdtemp());bin_dir=work/'bin';bin_dir.mkdir()
+for name,body in (('kubectl',FAKE_KUBECTL),('pv-migrate',FAKE_MIGRATE)):
+    f=bin_dir/name;f.write_text(body);f.chmod(f.stat().st_mode|stat.S_IEXEC)
+n=0
+def run(command,request=None,state=None,env=None):
+    """Returns (receipt, pv-migrate arguments or None, state after)."""
+    global n;n+=1;d=work/str(n);d.mkdir()
+    (d/'state.json').write_text(json.dumps(state if state is not None else BASE));(d/'request.json').write_text(json.dumps(request if request is not None else REQUEST))
+    e={**os.environ,'PATH':str(bin_dir)+os.pathsep+os.environ['PATH'],'FAKE_STATE':str(d/'state.json'),'FAKE_ARGS':str(d/'args.json'),**(env or {})}
+    p=subprocess.run([sys.executable,'-B',str(ROOT/'dist'/'data-runner.py'),command,'--request',str(d/'request.json'),'--out',str(d/'receipt.json'),'--log',str(d/'copy.log')],env=e,capture_output=True,text=True)
+    receipt=json.loads((d/'receipt.json').read_text())
+    assert (p.returncode==0)==(receipt['status']=='Passed'),(p.returncode,receipt,p.stderr)
+    args=json.loads((d/'args.json').read_text()) if (d/'args.json').exists() else None
+    return receipt,args,json.loads((d/'state.json').read_text())
+def changed(**paths):
+    s=copy.deepcopy(BASE)
+    for path,value in paths.items():
+        o=s;keys=path.split('__')
+        for k in keys[:-1]:o=o[k]
+        o[keys[-1]]=value
+    return s
+def req(**over):return {**copy.deepcopy(REQUEST),**over}
+def refused(receipt,text):assert receipt['status']=='Refused' and text in receipt['reason'],receipt
+
+# Preflight passes and starts nothing.
+r,args,after=run('preflight')
+assert r['status']=='Passed' and args is None and after['dst']['pvcs']=={},r
+assert any(c['name']=='target claim' and 'will be created' in c['detail'] for c in r['checks'])
+
+# A seed copy creates the target claim with the copy's label and the source volume's size, and pushes from the source.
+r,args,after=run('copy')
+assert r['status']=='Passed' and r['targetCreated'] and r['targetClaimUid']=='created-data',r
+made=after['dst']['pvcs']['app/data']
+assert made['metadata']['labels']=={'migration-studio.openai/copy':REQUEST['copyId']} and made['spec']['storageClassName']=='vsan' and made['spec']['resources']['requests']['storage']=='10Gi'
+assert args[:12]==['--source','data','--source-context','src','--source-namespace','app','--dest','data','--dest-context','dst','--dest-namespace','app']
+assert '--rsync-push' in args and args[args.index('--strategies')+1]=='loadbalancer' and args[args.index('--id')+1]=='c0123abcd0000-1'
+assert '--dest-delete-extraneous-files' not in args and '--ignore-mounted' not in args and '--non-root' not in args and '--source-mount-read-write' not in args
+assert r['logTail'][-1]=='copying'
+
+# A live source: a seed copy reads it in place; a final copy refuses.
+live=changed(src__pods={'app':[pod('web-0','data'),pod('old','data','Succeeded'),pod('other','x')]})
+r,args,_=run('copy',state=live)
+assert r['status']=='Passed' and r['live'] and r['sourceUsers']==['old','web-0'] and '--ignore-mounted' in args
+r,args,after=run('copy',req(phase='final'),live)
+refused(r,'Scale the application to zero');assert args is None and after['dst']['pvcs']=={},'a refused final copy creates nothing'
+refused(run('copy',state=changed(src__pods={'app':[pod('web-0','data')]},src__pvcs={'app/data':pvc('app','data','claim-s','pv-s',('ReadWriteOncePod',))}))[0],'ReadWriteOncePod')
+
+# A final copy into the claim this copy created removes files that are gone from the source; into any other claim it does not.
+mine=changed(dst__pvcs={'app/data':pvc('app','data','claim-t','pv-t',labels={'migration-studio.openai/copy':REQUEST['copyId']})},dst__pvs={'pv-t':pv('pv-t','claim-t',handle='other')})
+r,args,_=run('copy',req(phase='final',expect={'sourceClaimUid':'claim-s','targetClaimUid':'claim-t'}),mine)
+assert r['status']=='Passed' and r['deletedExtraneous'] and '--dest-delete-extraneous-files' in args and not r['targetCreated'],r
+theirs=changed(dst__pvcs={'app/data':pvc('app','data','claim-t','pv-t')},dst__pvs={'pv-t':pv('pv-t','claim-t',handle='other')})
+r,args,_=run('copy',req(phase='final'),theirs)
+assert r['status']=='Passed' and not r['deletedExtraneous'] and '--dest-delete-extraneous-files' not in args
+assert any(c['name']=='target claim ownership' for c in r['checks'])
+
+# Identity: wrong cluster, replaced claims, same cluster.
+refused(run('preflight',state=changed(dst__namespaces={'kube-system':ns('kube-system','X'),'app':ns('app','ns-t')}))[0],'different cluster')
+refused(run('preflight',req(expect={'sourceClaimUid':'older'}))[0],'source claim was replaced')
+refused(run('preflight',req(expect={'targetClaimUid':'older'}),mine)[0],'target claim was replaced')
+refused(run('preflight',req(expect={'targetClaimUid':'claim-t'}))[0],'is gone')
+refused(run('preflight',req(target={**REQUEST['target'],'clusterUid':'S'}))[0],'same cluster')
+
+# Storage: missing or unbound source, block volume, smaller or shared target, busy target, unknown class.
+refused(run('preflight',state=changed(src__pvcs={}))[0],'does not exist')
+block=pvc('app','data','claim-s','pv-s');block['spec']['volumeMode']='Block'
+refused(run('preflight',state=changed(src__pvcs={'app/data':block}))[0],'raw block')
+refused(run('preflight',state=changed(dst__pvcs={'app/data':pvc('app','data','claim-t','pv-t',size='5Gi')},dst__pvs={'pv-t':pv('pv-t','claim-t','5Gi','other')}))[0],'smaller')
+refused(run('preflight',state=changed(dst__pvcs={'app/data':pvc('app','data','claim-t','pv-t')},dst__pvs={'pv-t':pv('pv-t','claim-t')}))[0],'same underlying volume')
+refused(run('preflight',state={**theirs,'dst':{**theirs['dst'],'pods':{'app':[pod('web-0','data')]}}})[0],'Pods on the target')
+refused(run('preflight',req(createClass='nope'))[0],'does not exist on the target')
+refused(run('preflight',req(createClass=None))[0],'no target StorageClass')
+pending=pvc('app','data','claim-t',None);pending['status']={'phase':'Pending'}
+refused(run('preflight',state=changed(dst__pvcs={'app/data':pending}))[0],'not Bound')
+pending['metadata']['labels']={'migration-studio.openai/copy':REQUEST['copyId']}
+assert run('preflight',state=changed(dst__pvcs={'app/data':pending}))[0]['status']=='Passed','a claim this copy created may wait for its first consumer'
+
+# pv-migrate's own Pod from the previous copy, still ending, is waited for briefly and then counts like any other.
+ending=pod('pv-migrate-x-sshd','data');ending['metadata'].update({'labels':{'app.kubernetes.io/name':'pv-migrate'}})
+r,_,_=run('preflight',req(settleSeconds=3),{**theirs,'dst':{**theirs['dst'],'pods':{'app':[ending]}}})
+refused(r,'Pods on the target');assert r['seconds']>=2.5,r
+
+# Pod Security: restricted needs the non-root mode, which adds the restricted values.
+strict=changed(dst__namespaces={'kube-system':ns('kube-system','T'),'app':ns('app','ns-t','restricted')})
+refused(run('copy',state=strict)[0],'Run without root')
+r,args,_=run('copy',req(nonRoot=True),strict)
+assert r['status']=='Passed' and '--non-root' in args and args[args.index('--non-root')+2].endswith('pv-migrate-restricted-values.yaml') and os.path.isfile(args[args.index('--non-root')+2])
+
+# Leftovers of an interrupted attempt of this copy stop the next one; other copies' releases do not.
+helm=lambda name:{'metadata':{'name':'sh.helm.release.v1.'+name+'.v1','labels':{'owner':'helm','name':name}}}
+refused(run('copy',state=changed(src__secrets={'app':[helm('pv-migrate-c0123abcd0000-0-lbsvc-src')]}))[0],'left Helm releases behind')
+assert run('copy',state=changed(src__secrets={'app':[helm('pv-migrate-cffffffff0000-0-lbsvc-src'),helm('my-app')]}))[0]['status']=='Passed'
+
+# Failures: pv-migrate fails; a claim is replaced during the copy; the login is not allowed; bad requests.
+r,args,_=run('copy',env={'FAKE_EXIT':'3'})
+assert r['status']=='Failed' and r['exitCode']==3 and 'pv-migrate reported a failure' in r['reason'],r
+r,_,_=run('copy',state=mine,env={'FAKE_ACT':'replace:dst:app/data'})
+assert r['status']=='Failed' and 'replaced while the copy ran' in r['reason'],r
+refused(run('preflight',state={**BASE,'src':{'forbidden':True}})[0],'not allowed')
+# A finished Pod that still references the claim blocks the final copy (pv-migrate would refuse it).
+refused(run('copy',req(phase='final'),changed(src__pods={'app':[pod('job-1','data','Succeeded')]}))[0],'delete finished Pods')
+for bad in (req(phase='sync'),req(strategy='local'),req(operationId='Bad_ID'),req(source={**REQUEST['source'],'context':'-x'}),req(source={**REQUEST['source'],'claim':'a b'}),req(valuesFiles=['/nonexistent.yaml']),{}):
+    r,args,_=run('copy',bad);assert r['status']=='Refused' and args is None,r
+r,args,_=run('copy',req(strategy='nodeport',valuesFiles=[str(ROOT/'dist'/'pv-migrate-restricted-values.yaml')]))
+assert args[args.index('--strategies')+1]=='nodeport' and args.count('--helm-values')==1
+# The time limit stops pv-migrate with SIGTERM, so it can remove its temporary objects.
+r,_,_=run('copy',req(timeoutSeconds=1),env={'FAKE_ACT':'hang'})
+assert r['status']=='Failed' and 'time allowed' in r['reason'] and r['exitCode']==130 and r['logTail'][-1]=='cleaned up',r
+print('data runner ok')

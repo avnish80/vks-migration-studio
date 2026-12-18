@@ -19,11 +19,17 @@ export interface Config {
   kubectl: string;
   python: string;
   kubeconfig: string;
+  /** pv-migrate executable for volume copies, an optional Helm values file for it (images from a private registry, tolerations), and how many copies run at once. */
+  pvMigrate: string;
+  pvMigrateValues?: string;
+  copyParallel: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const port = Number(env.STUDIO_PORT ?? 8080);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('STUDIO_PORT must be a port number');
+  const copyParallel = Number(env.STUDIO_COPY_PARALLEL ?? 2);
+  if (!Number.isInteger(copyParallel) || copyParallel < 1 || copyParallel > 16) throw new Error('STUDIO_COPY_PARALLEL must be a whole number from 1 to 16');
   const root = path.resolve(import.meta.dirname, '..', '..');
   return {
     host: env.STUDIO_HOST ?? '127.0.0.1',
@@ -38,5 +44,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     kubectl: env.STUDIO_KUBECTL || 'kubectl',
     python: env.STUDIO_PYTHON || 'python3',
     kubeconfig: env.KUBECONFIG || path.join(os.homedir(), '.kube', 'config'),
+    pvMigrate: env.STUDIO_PV_MIGRATE || 'pv-migrate',
+    pvMigrateValues: env.STUDIO_PV_MIGRATE_VALUES || undefined,
+    copyParallel,
   };
 }

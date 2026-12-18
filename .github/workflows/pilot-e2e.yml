@@ -35,3 +35,39 @@ jobs:
             exit 1
           fi
           cat /tmp/pilot-e2e.log
+
+  # A real volume copy (pv-migrate) between two kind clusters, through the engine API.
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+      - name: Build the engine
+        working-directory: engine
+        run: npm ci && npm run build
+      - name: Install pv-migrate (the version and checksum the image pins)
+        run: |
+          version=$(sed -n 's/^ARG PV_MIGRATE_VERSION=//p' deploy/Dockerfile)
+          sum=$(sed -n 's/^ARG PV_MIGRATE_SHA256_AMD64=//p' deploy/Dockerfile)
+          curl -fsSLo /tmp/pv-migrate.tgz "https://github.com/utkuozdemir/pv-migrate/releases/download/${version}/pv-migrate_${version}_linux_x86_64.tar.gz"
+          echo "${sum}  /tmp/pv-migrate.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/pv-migrate.tgz -C /usr/local/bin pv-migrate
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: source
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: target
+      - name: Volume copy end to end
+        run: |
+          set -o pipefail
+          if ! scripts/ci-copy-e2e.sh > /tmp/copy-e2e.log 2>&1; then
+            cat /tmp/copy-e2e.log
+            grep -v '^::' /tmp/copy-e2e.log | tail -40 | cut -c1-400 | while IFS= read -r l; do echo "::error title=copy::${l//%/%25}"; done
+            exit 1
+          fi
+          cat /tmp/copy-e2e.log

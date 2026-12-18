@@ -6,6 +6,21 @@ const dir = path.dirname(process.env.KUBECONFIG);
 const args = process.argv.slice(2).filter(a => a !== '-I' && a !== '-B');
 fs.appendFileSync(path.join(dir, 'calls.log'), JSON.stringify(args) + '\n');
 const [script, mode, ...rest] = args;
+if (script.endsWith('data-runner.py')) {
+  // Test double for the volume copy runner: the receipt follows scenario.json's "copy" (a list plays one entry per call).
+  const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };
+  const sc = fs.existsSync(path.join(dir, 'scenario.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'), 'utf8')) : {};
+  const f = path.join(dir, 'copy.count'), i = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  fs.writeFileSync(f, String(i + 1));
+  const want = Array.isArray(sc.copy) ? sc.copy[Math.min(i, sc.copy.length - 1)] : sc.copy ?? 'Passed';
+  const request = JSON.parse(fs.readFileSync(o('--request'), 'utf8'));
+  fs.writeFileSync(path.join(dir, 'copy-request.json'), JSON.stringify(request));
+  if (want === 'Crash') process.exit(1);
+  fs.writeFileSync(o('--log'), '$ pv-migrate --source ' + request.source.claim + '\ncopied\n');
+  fs.writeFileSync(o('--out'), JSON.stringify({ kind: 'VolumeCopyResult', phase: request.phase, status: want, ...(want === 'Passed' ? {} : { reason: want === 'Refused' ? 'Pods on the source still use the claim: web-0.' : 'pv-migrate reported a failure. See the log.' }),
+    sourceClaimUid: 'src-claim', targetClaimUid: want === 'Refused' ? null : 'tgt-claim', targetCreated: want !== 'Refused' && !request.expect.targetClaimUid, live: request.phase === 'seed', deletedExtraneous: request.phase === 'final', seconds: 1.5, checks: [{ name: 'writers', ok: true, detail: '' }] }));
+  process.exit(want === 'Passed' ? 0 : 1);
+}
 if (!script.endsWith('pilot-runner.py')) { process.stderr.write('fake python only runs pilot-runner.py'); process.exit(2); }
 const opt = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };
 const scenario = fs.existsSync(path.join(dir, 'scenario.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'), 'utf8')) : {};

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type StoragePlan, type VolumePlan } from '../api';
 import { addUnsavedGuard } from '../router';
 
+import { VolumeCopy } from './VolumeCopy';
 const METHOD_LABEL: Record<string, string> = {
   'app-replication': 'Application replication',
   'fcd-adoption': 'Zero-copy adoption',
@@ -178,6 +179,7 @@ function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { pro
           {row.status !== 'No decision' && <button className="btn outline" type="button" disabled={busy} onClick={() => { if (window.confirm('Clear the recorded decision for this volume?')) void save({}); }}>Clear</button>}
         </div>
       </form>
+      {row.kind === 'PersistentVolumeClaim' && row.decision.strategy === 'Rsync volume copy' && <VolumeCopy projectId={projectId} row={row} />}
       {row.unknowns.length > 0 && <details><summary>What the plan cannot check</summary><ul className="plain">{row.unknowns.map((u, i) => <li key={i} className="hint">{u}</li>)}</ul></details>}
     </aside>
   );
