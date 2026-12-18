@@ -3,7 +3,7 @@ import type { Config } from '../config.js';
 import type { Core } from '../core.js';
 import type { DB } from '../db/index.js';
 import type { JobRunner } from '../jobs.js';
-import { CopyError, copySummary, copyView, createCopy, discardCopy, requestCopy, type Phase } from '../copy.js';
+import { abandonAttempt, CopyError, copySummary, copyView, createCopy, discardCopy, requestCopy, type Phase } from '../copy.js';
 
 const fail = (reply: FastifyReply, e: unknown) => {
   if (e instanceof CopyError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
@@ -39,7 +39,8 @@ export function copyRoutes(app: FastifyInstance, db: DB, core: Core, config: Con
     }, async (request, reply) => {
       try {
         const { attemptId, projectId } = await requestCopy(db, config, request.params.cid, phase as Phase, request.body ?? {});
-        await jobs.enqueue('copy', { copyId: request.params.cid, attemptId }, projectId);
+        try { await jobs.enqueue('copy', { copyId: request.params.cid, attemptId }, projectId); }
+        catch (e) { await abandonAttempt(db, request.params.cid, attemptId); throw e; }
         return reply.code(202).send(await copyView(db, config, request.params.cid));
       } catch (e) { return fail(reply, e); }
     });

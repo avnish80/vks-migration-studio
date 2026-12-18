@@ -37,6 +37,7 @@ if (-not $rbac) { throw 'data-rbac.yaml not found next to this script or in depl
 # Lines marked for the other side are left out: a source login cannot create claims, Deployments or Services.
 $other = if ($Side -eq 'target') { 'source' } else { 'target' }
 $lines = Get-Content -LiteralPath $rbac -ErrorAction Stop | Where-Object { $_ -notmatch "# $other-only\s*$" }
+if ($lines | Where-Object { $_ -notmatch '^#' -and $_ -match "# $other-only" }) { throw "Could not prepare the $Side rules from $rbac; nothing was applied." }
 $yaml = ($lines -join "`n").Replace('__NAMESPACE__', $Namespace).Replace('__NAME__', $name)
 $yaml | & kubectl --context $Context apply -f - | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'kubectl apply failed.' }

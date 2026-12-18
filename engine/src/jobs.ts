@@ -76,7 +76,9 @@ export class JobRunner {
     const now = new Date(), types = Object.keys(this.handlers);
     return this.db.transaction().execute(async trx => {
       // Expired leases belong to a crashed engine.
-      const stale = await trx.selectFrom('jobs').select(['id', 'type', 'attempts']).where('type', 'in', types).where('state', '=', 'Running').where('lease_until', '<', now.toISOString()).execute();
+      const stale = await trx.selectFrom('jobs').select(['id', 'type', 'attempts']).where('type', 'in', types).where('state', '=', 'Running').where('lease_until', '<', now.toISOString())
+        // Never this runner's own jobs: with several workers, a late heartbeat must not fail a copy that is still running here.
+        .where(eb => eb.or([eb('lease_owner', 'is', null), eb('lease_owner', '!=', this.owner)])).execute();
       for (const job of stale) {
         const handler = this.handlers[job.type];
         const retry = handler?.retryable && job.attempts < (handler.maxAttempts ?? 3);

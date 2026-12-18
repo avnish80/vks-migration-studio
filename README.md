@@ -85,7 +85,8 @@ engine never scales, changes or deletes anything on the source.
    ```
 
    Read `deploy/kubernetes/data-rbac.yaml` first: pv-migrate installs Helm releases, so this login
-   can read and write Secrets in that namespace. Remove it when the copies are done.
+   can read and write Secrets and run Jobs in that namespace, like a namespace administrator.
+   Keep its kubeconfig private and remove the login when the copies are done.
 2. **Stateful data → open the claim → Copy → Prepare copy.** Choose *Run without root* where the
    namespace enforces the restricted Pod Security Standard (the VKS default); file ownership and
    modes are then not preserved.
@@ -99,8 +100,9 @@ The target needs a LoadBalancer address the source cluster can reach on the SSH 
 falls back to a node port). Both clusters pull `docker.io/utkuozdemir/pv-migrate-sshd` and
 `pv-migrate-rsync`; for a private registry, mount a Helm values file and set
 `STUDIO_PV_MIGRATE_VALUES` to its path. `STUDIO_COPY_PARALLEL` (default 2) sets how many copies run
-at once. Stop the container with `docker stop -t 120` so a running copy can remove its temporary
-objects.
+at once. Stop the container with `docker stop -t 300` so a running copy can remove its temporary
+objects. pv-migrate generates a new SSH key pair for every copy and does not check the SSH host key,
+so run copies over a network you trust between the two clusters.
 
 ### Operations
 

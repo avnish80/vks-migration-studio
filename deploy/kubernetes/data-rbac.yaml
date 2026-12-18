@@ -7,10 +7,12 @@
 #   - pv-migrate installs a small Helm release per copy: on the source a Job that mounts the claim
 #     READ-ONLY and pushes with rsync over SSH; on the target an SSH endpoint that mounts the new claim.
 #   - Helm keeps its release records in Secrets, so this login can read and write Secrets in this
-#     namespace. Anyone who can create Jobs here can already mount them; treat this login like a
-#     namespace administrator's and remove it when the copies are done.
-#   - It cannot change or delete workloads' Pods, StatefulSets, PersistentVolumeClaims or data on
-#     the source. On the target it can create the destination claim; it cannot delete claims.
+#     namespace, and it can create, change and delete Jobs, ServiceAccounts and NetworkPolicies
+#     there. A Job can mount any claim of the namespace, so RBAC alone does not protect the data:
+#     the engine only ever runs pv-migrate with the source mounted read-only. Treat this login like
+#     a namespace administrator's, keep its kubeconfig private, and remove it when the copies are done.
+#   - It cannot change or delete Deployments, StatefulSets, Pods or PersistentVolumeClaims on the
+#     source. On the target it can create the destination claim; it cannot delete claims.
 #
 # The token does not expire. Revoke it (and everything here) with:
 #   kubectl -n __NAMESPACE__ delete rolebinding,role __NAME__
@@ -33,15 +35,16 @@ metadata:
   annotations: { kubernetes.io/service-account.name: __NAME__ }
 type: kubernetes.io/service-account-token
 ---
-# Cluster-wide, read-only: cluster and namespace identity, the volume behind a claim, its class, and
-# node addresses (pv-migrate falls back to a node port when a load balancer gets no address).
+# Cluster-wide, read-only: cluster and namespace identity, the volume behind a claim and its class;
+# on the target also node addresses (pv-migrate falls back to a node port when a load balancer gets
+# no address).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: vks-migration-studio-data }
 rules:
   - { apiGroups: [""], resources: [namespaces, persistentvolumes], verbs: [get] }
   - { apiGroups: [storage.k8s.io], resources: [storageclasses], verbs: [get] }
-  - { apiGroups: [""], resources: [nodes], verbs: [get, list] }
+  - { apiGroups: [""], resources: [nodes], verbs: [get, list] }   # target-only
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

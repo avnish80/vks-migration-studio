@@ -92,7 +92,7 @@ assert r['logTail'][-1]=='copying'
 # A live source: a seed copy reads it in place; a final copy refuses.
 live=changed(src__pods={'app':[pod('web-0','data'),pod('old','data','Succeeded'),pod('other','x')]})
 r,args,_=run('copy',state=live)
-assert r['status']=='Passed' and r['live'] and r['sourceUsers']==['web-0'] and '--ignore-mounted' in args
+assert r['status']=='Passed' and r['live'] and r['sourceUsers']==['old','web-0'] and '--ignore-mounted' in args
 r,args,after=run('copy',req(phase='final'),live)
 refused(r,'Scale the application to zero');assert args is None and after['dst']['pvcs']=={},'a refused final copy creates nothing'
 refused(run('copy',state=changed(src__pods={'app':[pod('web-0','data')]},src__pvcs={'app/data':pvc('app','data','claim-s','pv-s',('ReadWriteOncePod',))}))[0],'ReadWriteOncePod')
@@ -128,7 +128,7 @@ pending['metadata']['labels']={'migration-studio.openai/copy':REQUEST['copyId']}
 assert run('preflight',state=changed(dst__pvcs={'app/data':pending}))[0]['status']=='Passed','a claim this copy created may wait for its first consumer'
 
 # pv-migrate's own Pod from the previous copy, still ending, is waited for briefly and then counts like any other.
-ending=pod('pv-migrate-x-sshd','data');ending['metadata'].update({'deletionTimestamp':'2026-01-01T00:00:00Z','labels':{'app.kubernetes.io/name':'pv-migrate'}})
+ending=pod('pv-migrate-x-sshd','data');ending['metadata'].update({'labels':{'app.kubernetes.io/name':'pv-migrate'}})
 r,_,_=run('preflight',req(settleSeconds=3),{**theirs,'dst':{**theirs['dst'],'pods':{'app':[ending]}}})
 refused(r,'Pods on the target');assert r['seconds']>=2.5,r
 
@@ -149,6 +149,8 @@ assert r['status']=='Failed' and r['exitCode']==3 and 'pv-migrate reported a fai
 r,_,_=run('copy',state=mine,env={'FAKE_ACT':'replace:dst:app/data'})
 assert r['status']=='Failed' and 'replaced while the copy ran' in r['reason'],r
 refused(run('preflight',state={**BASE,'src':{'forbidden':True}})[0],'not allowed')
+# A finished Pod that still references the claim blocks the final copy (pv-migrate would refuse it).
+refused(run('copy',req(phase='final'),changed(src__pods={'app':[pod('job-1','data','Succeeded')]}))[0],'delete finished Pods')
 for bad in (req(phase='sync'),req(strategy='local'),req(operationId='Bad_ID'),req(source={**REQUEST['source'],'context':'-x'}),req(source={**REQUEST['source'],'claim':'a b'}),req(valuesFiles=['/nonexistent.yaml']),{}):
     r,args,_=run('copy',bad);assert r['status']=='Refused' and args is None,r
 r,args,_=run('copy',req(strategy='nodeport',valuesFiles=[str(ROOT/'dist'/'pv-migrate-restricted-values.yaml')]))

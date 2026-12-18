@@ -30,7 +30,9 @@ rbac="$here/../deploy/kubernetes/data-rbac.yaml"
 [ -f "$rbac" ] || { echo "data-rbac.yaml not found next to this script or in deploy/kubernetes/." >&2; exit 1; }
 # Lines marked for the other side are left out: a source login cannot create claims, Deployments or Services.
 other=target; [ "$side" = target ] && other=source
-sed -e "/# $other-only\$/d" -e "s/__NAMESPACE__/$namespace/g" -e "s/__NAME__/$name/g" "$rbac" | k apply -f -
+manifest=$(sed -e "/# $other-only[[:space:]]*\$/d" -e "s/__NAMESPACE__/$namespace/g" -e "s/__NAME__/$name/g" "$rbac")
+if printf '%s\n' "$manifest" | grep -v '^#' | grep -q "# $other-only"; then echo "Could not prepare the $side rules from $rbac; nothing was applied." >&2; exit 1; fi
+printf '%s\n' "$manifest" | k apply -f -
 
 echo "Waiting for the token…"
 token=""

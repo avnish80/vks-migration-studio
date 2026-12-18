@@ -63,8 +63,11 @@ scripts/collector-kubeconfig.sh kind-target "$work/target.kc"
 scripts/data-kubeconfig.sh kind-source app source "$work/source-data.kc"
 scripts/data-kubeconfig.sh kind-target app target "$work/target-data.kc"
 # The source data login must not be able to create claims or change workloads.
-for verb in "create persistentvolumeclaims" "delete persistentvolumeclaims" "patch deployments.apps" "delete pods"; do
+for verb in "create persistentvolumeclaims" "delete persistentvolumeclaims" "patch deployments.apps" "create deployments.apps" "create services" "delete pods" "create pods" "patch statefulsets.apps" "list nodes"; do
   if kubectl --kubeconfig "$work/source-data.kc" -n app auth can-i $verb -q; then echo "source data login can $verb"; exit 1; fi
+done
+for verb in "delete persistentvolumeclaims" "delete pods" "create pods"; do
+  if kubectl --kubeconfig "$work/target-data.kc" -n app auth can-i $verb -q; then echo "target data login can $verb"; exit 1; fi
 done
 (umask 077; KUBECONFIG="$work/source.kc:$work/target.kc:$work/source-data.kc:$work/target-data.kc" kubectl config view --flatten > "$work/studio.kc")
 

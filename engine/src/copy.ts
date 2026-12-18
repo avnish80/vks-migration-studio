@@ -94,6 +94,12 @@ export async function requestCopy(db: DB, config: Config, copyId: string, phase:
   return { attemptId, projectId: copy.project_id };
 }
 
+/** Puts a copy back at rest when its job could not be queued. */
+export async function abandonAttempt(db: DB, copyId: string, attemptId: string): Promise<void> {
+  const a = await db.selectFrom('copy_attempts').select(['phase', 'previous_state', 'status']).where('id', '=', attemptId).executeTakeFirst();
+  if (a?.status === 'Running') await settle(db, copyId, attemptId, a.phase as Phase, a.previous_state as CopyState, { status: 'Refused', reason: 'The copy could not be queued. Try again.' });
+}
+
 /** Closes a copy record that is not running. Nothing is deleted on either cluster. */
 export async function discardCopy(db: DB, copyId: string): Promise<void> {
   const copy = await db.selectFrom('copies').select(['id', 'project_id', 'claim_id', 'state']).where('id', '=', copyId).executeTakeFirst();
@@ -179,7 +185,9 @@ export function copyHandler(db: DB, config: Config, options: { timeoutSeconds?: 
           if (still?.status === 'Running') await settle(db, copyId, attemptId, phase, previous, { status: 'Refused', reason: e.message });
           throw e;
         }
-        await settle(db, copyId, attemptId, phase, previous, e instanceof CopyError ? { status: 'Refused', reason: e.message } : null);
+        // Only while the attempt is still open: a result already stored (for example a passed copy) is never overwritten.
+        const open = await db.selectFrom('copy_attempts').select('status').where('id', '=', attemptId).executeTakeFirst();
+        if (open?.status === 'Running') await settle(db, copyId, attemptId, phase, previous, e instanceof CopyError ? { status: 'Refused', reason: e.message } : null);
         throw e instanceof CopyError ? new JobFailure(e.message) : e;
       }
     },

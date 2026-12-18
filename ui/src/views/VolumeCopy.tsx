@@ -103,7 +103,8 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
             <details open={running}>
               <summary>Attempts ({copy.history.length})</summary>
               <ul className="plain">{copy.history.map(h => (
-                <li key={h.n} className="hint">#{h.n} {h.phase === 'seed' ? 'copy' : 'final copy'} · {h.status}{h.seconds !== null ? ` · ${h.seconds} s` : ''} · {formatTime(h.startedAt)}{h.targetCreated ? ' · created the target claim' : ''}{h.reason ? ` · ${h.reason}` : ''}</li>
+                <li key={h.n} className="hint">#{h.n} {h.phase === 'seed' ? 'copy' : 'final copy'} · {h.status}{h.seconds !== null ? ` · ${h.seconds} s` : ''} · {formatTime(h.startedAt)}{h.targetCreated ? ' · created the target claim' : ''}{h.phase === 'final' && h.status === 'Passed' ? (h.deletedExtraneous ? ' · removed target files that no longer exist on the source' : ' · files that exist only on the target were kept') : ''}{h.reason ? ` · ${h.reason}` : ''}
+                  {(h.checks ?? []).length > 0 && <ul className="plain">{(h.checks ?? []).map((c, i) => <li key={i}>{c.ok ? '✓' : '✗'} {c.name}{c.detail ? `: ${c.detail}` : ''}</li>)}</ul>}</li>
               ))}</ul>
               {copy.log.length > 0 && <pre className="code" aria-label="Copy log">{copy.log.join('\n')}</pre>}
             </details>
