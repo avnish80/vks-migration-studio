@@ -90,10 +90,14 @@ engine never scales, changes or deletes anything on the source.
 2. **Stateful data → open the claim → Copy → Prepare copy.** Choose how the copy Pods run:
    - *As root*: keeps file ownership and modes; the namespaces must already allow root Pods.
    - *As root, and relax Pod Security for the copy*: for namespaces that enforce the restricted
-     Pod Security Standard (the VKS default). The engine sets the source and target namespace to
-     `baseline` while each copy runs and then puts back what was there, also after a failure or a
-     restart. This is the one change the engine makes on the source; while it lasts, root Pods can
-     be started in those namespaces. Create both data logins with `--allow-pod-security`.
+     Pod Security Standard (the VKS default). The engine relaxes the source and target namespace
+     while each copy runs (`restricted` becomes `baseline`; a namespace with no level becomes
+     `privileged`, because `baseline` could be stricter than the cluster default) and then puts
+     back what was there. If that fails, the copy says so, and the engine tries again at its next
+     start and before the next copy in that namespace. Apart from pv-migrate's temporary objects,
+     this label is the only thing the engine changes on the source; while it lasts, root Pods can
+     be started in those namespaces. Create both data logins with `--allow-pod-security`, and
+     read `deploy/kubernetes/data-rbac-pod-security.yaml` first: it is a strong permission.
    - *Without root*: nothing is relaxed, but ownership and modes are not preserved and files only
      their owner can read are not copied.
 3. **Copy now** while the application runs. Repeat it to shorten the final copy.

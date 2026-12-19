@@ -67,7 +67,7 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
           <fieldset>
             <legend>How the copy Pods run</legend>
             <label className="check"><input type="radio" name="copy-mode" checked={mode === 'root'} onChange={() => setMode('root')} /> As root. Keeps ownership and modes; the namespaces must already allow it (Pod Security baseline or privileged)</label>
-            <label className="check"><input type="radio" name="copy-mode" checked={mode === 'relax'} onChange={() => setMode('relax')} /> As root, and relax Pod Security for the copy. The engine sets both namespaces (source and target) to baseline while each copy runs, then puts back what was there. During that time root Pods can be started in them. The data logins must be created with --allow-pod-security</label>
+            <label className="check"><input type="radio" name="copy-mode" checked={mode === 'relax'} onChange={() => setMode('relax')} /> As root, and relax Pod Security for the copy. The engine relaxes both namespaces (source and target) while each copy runs, restricted to baseline, or to privileged where no level is set, then puts back what was there. During that time root Pods can be started in them. The data logins must be created with --allow-pod-security</label>
             <label className="check"><input type="radio" name="copy-mode" checked={mode === 'nonRoot'} onChange={() => setMode('nonRoot')} /> Without root. Nothing is relaxed, but ownership and modes are not preserved, and files only their owner can read are not copied</label>
           </fieldset>
           <label htmlFor="copy-strategy">How the source reaches the target</label>

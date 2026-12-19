@@ -153,8 +153,8 @@ E='pod-security.kubernetes.io/enforce'
 mixed=changed(src__namespaces={'kube-system':ns('kube-system','S'),'app':ns('app','ns-s')},dst__namespaces={'kube-system':ns('kube-system','T'),'app':ns('app','ns-t','restricted')})
 r,args,after=run('copy',req(relaxPodSecurity=True),mixed)
 assert r['status']=='Passed' and '--non-root' not in args and 'warning' not in r,r
-assert r['podSecurity']==[{'side':'source','namespace':'app','from':None,'to':'baseline','restored':True},{'side':'target','namespace':'app','from':'restricted','to':'baseline','restored':True}],r
-assert after['src']['labelled']==[E+'=baseline',E+'-'] and after['dst']['labelled']==[E+'=baseline',E+'=restricted']
+assert r['podSecurity']==[{'side':'source','namespace':'app','from':None,'to':'privileged','restored':True,'pending':False},{'side':'target','namespace':'app','from':'restricted','to':'baseline','restored':True,'pending':False}],r
+assert after['src']['labelled']==[E+'=privileged',E+'-'] and after['dst']['labelled']==[E+'=baseline',E+'=restricted']
 assert after['dst']['namespaces']['app']['metadata']['labels'][E]=='restricted' and E not in after['src']['namespaces']['app']['metadata']['labels']
 assert not (last_dir/'podsecurity.json').exists(),'the journal is removed once everything is back'
 open_ns=changed(src__namespaces={'kube-system':ns('kube-system','S'),'app':ns('app','ns-s','privileged')},dst__namespaces={'kube-system':ns('kube-system','T'),'app':ns('app','ns-t','baseline')})
@@ -164,24 +164,32 @@ assert r['status']=='Passed' and 'podSecurity' not in r and 'labelled' not in af
 r,_,after=run('copy',req(relaxPodSecurity=True),mixed,env={'FAKE_EXIT':'3'})
 assert r['status']=='Failed' and all(x['restored'] for x in r['podSecurity']) and after['dst']['namespaces']['app']['metadata']['labels'][E]=='restricted',r
 r,_,after=run('preflight',req(relaxPodSecurity=True),mixed)
-assert r['status']=='Passed' and 'labelled' not in after['dst'] and any('relaxed to "baseline"' in c['detail'] for c in r['checks'])
+assert r['status']=='Passed' and 'labelled' not in after['dst'] and any('set to "baseline"' in c['detail'] for c in r['checks']) and any('set to "privileged"' in c['detail'] for c in r['checks'])
 # A login without the permission is refused before anything is copied; what was relaxed already is put back.
 denied=copy.deepcopy(mixed);denied['dst']['nolabel']=True
 r,args,after=run('copy',req(relaxPodSecurity=True),denied)
-refused(r,'--allow-pod-security');assert args is None and after['dst']['pvcs']=={} and after['src']['labelled']==[E+'=baseline',E+'-'],r
+refused(r,'--allow-pod-security');assert args is None and after['dst']['pvcs']=={} and after['src']['labelled']==[E+'=privileged',E+'-'],r
 assert r['podSecurity'][0]['restored'] and r['podSecurity'][1]['restored'],'the target was never changed, so it counts as back'
 # The journal alone is enough to put the level back after a crash; a level someone else changed is left alone.
 crashed=copy.deepcopy(mixed);crashed['dst']['namespaces']['app']['metadata']['labels'][E]='baseline'
 d=work/'journal';d.mkdir();(d/'state.json').write_text(json.dumps(crashed))
-(d/'j.json').write_text(json.dumps([{'side':'target','context':'dst','namespace':'app','original':'restricted'}]))
+(d/'j.json').write_text(json.dumps([{'side':'target','context':'dst','namespace':'app','original':'restricted','to':'baseline'}]))
 env={**os.environ,'PATH':str(bin_dir)+os.pathsep+os.environ['PATH'],'FAKE_STATE':str(d/'state.json')}
 p=subprocess.run([sys.executable,'-B',str(ROOT/'dist'/'data-runner.py'),'restore-pod-security','--journal',str(d/'j.json'),'--out',str(d/'out.json')],env=env)
 assert p.returncode==0 and json.loads((d/'state.json').read_text())['dst']['namespaces']['app']['metadata']['labels'][E]=='restricted' and not (d/'j.json').exists()
 crashed['dst']['namespaces']['app']['metadata']['labels'][E]='privileged';(d/'state.json').write_text(json.dumps(crashed))
-(d/'j.json').write_text(json.dumps([{'side':'target','context':'dst','namespace':'app','original':'restricted'}]))
+(d/'j.json').write_text(json.dumps([{'side':'target','context':'dst','namespace':'app','original':'restricted','to':'baseline'}]))
 p=subprocess.run([sys.executable,'-B',str(ROOT/'dist'/'data-runner.py'),'restore-pod-security','--journal',str(d/'j.json'),'--out',str(d/'out.json')],env=env)
 out=json.loads((d/'out.json').read_text())
-assert p.returncode==1 and 'someone else changed it' in out['results'][0]['note'] and (d/'j.json').exists()
+assert p.returncode==0 and 'someone else changed it' in out['results'][0]['note'] and not out['results'][0]['restored'] and not (d/'j.json').exists(),'left alone on purpose: settled, not pending'
+# A journal that cannot be read, or a cluster that does not answer, is never reported as put back.
+(d/'j.json').write_text('{broken')
+p=subprocess.run([sys.executable,'-B',str(ROOT/'dist'/'data-runner.py'),'restore-pod-security','--journal',str(d/'j.json'),'--out',str(d/'out.json')],env=env)
+assert p.returncode==1 and json.loads((d/'out.json').read_text())['results'][0]['pending']
+(d/'j.json').write_text(json.dumps([{'side':'target','context':'gone','namespace':'app','original':'restricted','to':'baseline'}]))
+p=subprocess.run([sys.executable,'-B',str(ROOT/'dist'/'data-runner.py'),'restore-pod-security','--journal',str(d/'j.json'),'--out',str(d/'out.json')],env={**env,'FAST':'1'})
+out=json.loads((d/'out.json').read_text())
+assert p.returncode==1 and out['results'][0]['pending'] and 'kubectl label namespace app' in out['results'][0]['note'] and (d/'j.json').exists()
 
 # Leftovers of an interrupted attempt of this copy stop the next one; other copies' releases do not.
 helm=lambda name:{'metadata':{'name':'sh.helm.release.v1.'+name+'.v1','labels':{'owner':'helm','name':name}}}
