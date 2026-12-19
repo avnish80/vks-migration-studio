@@ -5,7 +5,9 @@ import type { Core } from '../core.js';
 import type { DB } from '../db/index.js';
 import { getBlob } from '../blobs.js';
 import { record } from '../audit.js';
-import { dataContext } from '../copy.js';
+import { CopyError, dataContext } from '../copy.js';
+import { lastActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
+import type { JobRunner } from '../jobs.js';
 import { listContexts } from '../kube.js';
 import { effectivePlatform } from '../platform.js';
 
@@ -31,11 +33,12 @@ const bodySchema = { type: 'object', additionalProperties: false, required: ['na
 
 class GroupError extends Error { constructor(public status: number, message: string) { super(message); } }
 const fail = (reply: FastifyReply, e: unknown) => {
+  if (e instanceof CopyError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
   if (e instanceof GroupError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
   throw e;
 };
 
-export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config): void {
+export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config, copyJobs: JobRunner): void {
   const groups = core.modules.groups as GroupsCore;
   const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: MoverRow[] } };
 
@@ -85,6 +88,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
       contexts = new Set((await listContexts(config)).map(c => c.name));
     } catch { /* kubeconfig unreadable: logins are shown as unknown */ }
 
+    const actions = await lastActions(db, p.id);
     const grouped = new Set(memberRows.map(m => m.resource_id));
     const applications = workloads.filter(w => w.state !== 'NotInLatestSnapshot' && effectivePlatform(w.platform, w.platform_override) === null);
     return {
@@ -102,7 +106,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
         const copyNamespaces = [...new Set(mine.map(v => v.namespace))].sort();
         const count = (pick: (v: MoverRow) => string) => mine.reduce<Record<string, number>>((acc, v) => { const k = pick(v); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {});
         return {
-          id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at,
+          id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at, lastAction: actions.get(g.id) ?? null,
           members,
           summary: {
             workloads: members.length, missing: members.filter(m => !m.present).length,
@@ -174,11 +178,40 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     }
   });
 
+  const group = (gid: string) => db.selectFrom('groups').select(['id', 'project_id', 'name']).where('id', '=', gid).executeTakeFirst();
+  const noGroup = (reply: FastifyReply) => reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
+
+  /** Prepare a copy for every claim of the group that has a direct-copy decision and none yet. */
+  app.post<{ Params: { gid: string }; Body: { nonRoot?: boolean; relaxPodSecurity?: boolean; strategy?: 'loadbalancer' | 'nodeport' } }>('/api/groups/:gid/copies/prepare', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { nonRoot: { type: 'boolean' }, relaxPodSecurity: { type: 'boolean' }, strategy: { type: 'string', enum: ['loadbalancer', 'nodeport'] } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    const b = request.body ?? {};
+    if (b.nonRoot && b.relaxPodSecurity) return reply.code(400).send({ error: 'BadRequest', message: 'Choose either to run without root or to relax Pod Security, not both.' });
+    return prepareGroupCopies(db, core, g, { nonRoot: b.nonRoot ?? false, relaxPodSecurity: b.relaxPodSecurity ?? false, strategy: b.strategy ?? 'loadbalancer' });
+  });
+
+  /** First copy, applications running, for every prepared copy of the group. */
+  app.post<{ Params: { gid: string } }>('/api/groups/:gid/copies/seed', async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    return reply.code(202).send(await seedGroupCopies(db, core, config, copyJobs, g));
+  });
+
+  /** Final copy for the group: checked for every claim first, started only if all pass. */
+  app.post<{ Params: { gid: string }; Body: { confirmGroup?: string; writersStopped?: boolean } }>('/api/groups/:gid/copies/final', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, writersStopped: { type: 'boolean' } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    try { return reply.code(202).send({ id: await requestGroupFinal(db, copyJobs, g, request.body ?? {}) }); }
+    catch (e) { return fail(reply, e); }
+  });
+
   /** Removes the group only: its workloads, decisions and copies stay as they are. */
   app.delete<{ Params: { gid: string } }>('/api/groups/:gid', async (request, reply) => {
     const g = await db.selectFrom('groups').selectAll().where('id', '=', request.params.gid).executeTakeFirst();
     if (!g) return reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
     await db.transaction().execute(async trx => {
+      await trx.deleteFrom('group_actions').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('group_members').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('groups').where('id', '=', g.id).execute();
     });

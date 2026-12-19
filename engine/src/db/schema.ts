@@ -10,6 +10,7 @@ export interface Database {
   storage_decisions: { project_id: string; claim_id: string; decision: string; updated_at: string };
   groups: { id: string; project_id: string; name: string; scope: string; namespace: string | null; created_at: string; updated_at: string };
   group_members: { group_id: string; project_id: string; resource_id: string };
+  group_actions: { id: string; group_id: string; project_id: string; kind: string; state: string; result: string; created_at: string; finished_at: string | null };
   copies: { id: string; project_id: string; claim_id: string; namespace: string; claim: string; target_class: string; options: string; state: string; detail: string | null; source_claim_uid: string | null; target_claim_uid: string | null; attempts: Generated<number>; seeded_at: string | null; created_at: string; updated_at: string };
   copy_attempts: { id: string; copy_id: string; n: number; phase: string; status: string; previous_state: string; receipt: string | null; started_at: string; finished_at: string | null };
   plans: { id: string; workload_id: string; project_id: string | null; input_hash: string; blob_hash: string; settings: string | null; blockers: Generated<number>; source_snapshot_id: string | null; target_snapshot_id: string | null; created_at: string };

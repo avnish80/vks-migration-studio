@@ -154,4 +154,21 @@ for c in kind-source kind-target; do
   [ "$level" = restricted ] || { echo "Pod Security on $c is \"$level\" after the copy, not restricted"; exit 1; }
 done
 [ "$(kubectl --context kind-target get namespace app -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/warn}')" = restricted ] || { echo "another label of the namespace was changed"; exit 1; }
+
+echo "== The same claim through its application group: final copy for the group"
+gid=$(api POST "/projects/$pid/groups" -d '{"name":"writer","scope":"namespace","namespace":"app","members":["app/Deployment/writer"]}' | py 'print(d["id"])')
+api POST "/groups/$gid/copies/prepare" -d '{"relaxPodSecurity":true}' | py 'print("prepare:", [(i["claim"], i["outcome"]) for i in d["items"]]); sys.exit(0 if d["items"] and d["items"][0]["outcome"]=="skipped" else 1)'
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$A" -H "$J" "$U/groups/$gid/copies/final" -d '{"confirmGroup":"wrong","writersStopped":true}')
+[ "$code" = 400 ] || { echo "a wrong group confirmation was not refused ($code)"; exit 1; }
+api POST "/groups/$gid/copies/final" -d '{"confirmGroup":"writer","writersStopped":true}' >/dev/null
+for _ in $(seq 1 90); do
+  state=$(api GET "/projects/$pid/groups" | py 'print(d["items"][0]["lastAction"]["state"])')
+  [ "$state" = Running ] || break; sleep 2
+done
+api GET "/projects/$pid/groups" | py 'a=d["items"][0]["lastAction"]; print("group final:", a["state"], a["note"], [(i["claim"], i["outcome"], i["message"]) for i in a["items"]]); sys.exit(0 if a["state"]=="Done" and a["items"][0]["outcome"]=="started" else 1)'
+expect_copy "$copy" Copied
+for c in kind-source kind-target; do
+  level=$(kubectl --context $c get namespace app -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')
+  [ "$level" = restricted ] || { echo "Pod Security on $c is \"$level\" after the group copy, not restricted"; exit 1; }
+done
 echo "Volume copy end to end: OK"
