@@ -1,0 +1,88 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { auth, makeApp } from './helpers.js';
+
+let app: FastifyInstance;
+afterEach(async () => { await app?.close(); });
+const call = (method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, payload?: unknown) => app.inject({ method, url, headers: auth, ...(payload === undefined ? {} : { payload: payload as object }) });
+
+const deploy = (namespace: string, name: string, labels: Record<string, string> = {}, claim?: string) => ({
+  apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name, namespace, labels },
+  spec: { replicas: 1, selector: { matchLabels: { app: name } }, template: { metadata: { labels: { app: name } }, spec: { containers: [{ name: 'c', image: 'r/thing:1' }], ...(claim ? { volumes: [{ name: 'd', persistentVolumeClaim: { claimName: claim } }] } : {}) } } },
+});
+const source = { kind: 'List', items: [
+  { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'shop' } }, { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'shop-db' } }, { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'tools' } },
+  deploy('shop', 'web', { 'app.kubernetes.io/part-of': 'shop' }, 'uploads'),
+  deploy('shop-db', 'pg', { 'app.kubernetes.io/part-of': 'shop' }, 'pgdata'),
+  deploy('shop', 'cart'), deploy('tools', 'adhoc'),
+  { apiVersion: 'v1', kind: 'PersistentVolumeClaim', metadata: { name: 'uploads', namespace: 'shop' }, spec: { accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '20Gi' } } } },
+  { apiVersion: 'v1', kind: 'PersistentVolumeClaim', metadata: { name: 'pgdata', namespace: 'shop-db' }, spec: { accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '5Gi' } } } },
+] };
+const WEB = 'shop/Deployment/web', PG = 'shop-db/Deployment/pg', CART = 'shop/Deployment/cart', ADHOC = 'tools/Deployment/adhoc';
+
+async function project() {
+  ({ app } = await makeApp());
+  const pid = (await call('POST', '/api/projects', { name: 'groups' })).json().id;
+  expect((await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: source })).statusCode).toBe(201);
+  return pid;
+}
+
+describe('application groups', () => {
+  it('suggests groups, creates them, and summarises members and volumes', async () => {
+    const pid = await project();
+    let list = (await call('GET', `/api/projects/${pid}/groups`)).json();
+    expect(list).toMatchObject({ items: [], ungrouped: 4, applications: 4 });
+    const suggestions = (await call('GET', `/api/projects/${pid}/groups/suggestions`)).json().items;
+    expect(suggestions.map((s: { name: string; scope: string; members: string[] }) => [s.name, s.scope, s.members])).toEqual([
+      ['shop', 'multi', [PG, WEB]], ['shop-2', 'namespace', [CART]], ['tools', 'namespace', [ADHOC]]]);
+
+    const created = await call('POST', `/api/projects/${pid}/groups`, { name: ' shop ', scope: 'multi', members: [WEB, PG] });
+    expect(created.statusCode, created.body).toBe(201);
+    list = (await call('GET', `/api/projects/${pid}/groups`)).json();
+    expect(list.ungrouped).toBe(2);
+    const g = list.items[0];
+    expect(g).toMatchObject({ name: 'shop', scope: 'multi', namespace: null, namespaces: ['shop', 'shop-db'], summary: { workloads: 2, missing: 0 }, volumes: { count: 2, gib: 25, decided: 0 } });
+    expect(g.members.map((m: { resource: string; present: boolean }) => [m.resource, m.present])).toEqual([[PG, true], [WEB, true]]);
+    expect(g.volumes.items.map((v: { id: string }) => v.id).sort()).toEqual(['shop-db/PersistentVolumeClaim/pgdata', 'shop/PersistentVolumeClaim/uploads']);
+    expect(g.volumes.copies).toEqual({ 'No copy': 2 });
+    expect(g.logins).toHaveLength(4);   // source and target, for each namespace with a volume
+    // Grouped workloads are no longer suggested.
+    expect((await call('GET', `/api/projects/${pid}/groups/suggestions`)).json().items.map((s: { name: string }) => s.name)).toEqual(['shop-2', 'tools']);
+    const audit = (await call('GET', '/api/audit?limit=20')).json().items.map((a: { action: string }) => a.action);
+    expect(audit).toContain('group.created');
+  });
+
+  it('keeps a one-namespace group to its namespace and a workload to one group', async () => {
+    const pid = await project();
+    const bad = await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'shop', members: [WEB, PG] });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().message).toContain('Not in namespace shop: shop-db/Deployment/pg');
+    expect((await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', members: [WEB] })).statusCode).toBe(400);   // no namespace
+    expect((await call('POST', `/api/projects/${pid}/groups`, { name: 'x', scope: 'cluster' })).statusCode).toBe(400);
+    expect((await call('POST', `/api/projects/${pid}/groups`, { name: 'x', scope: 'multi', members: ['nope/Deployment/x'] })).json().message).toContain('Not workloads of this project');
+    const id = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'shop', members: [WEB] })).json().id;
+    expect((await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'multi' })).statusCode).toBe(409);   // name taken
+    const second = await call('POST', `/api/projects/${pid}/groups`, { name: 'other', scope: 'multi', members: [WEB, CART] });
+    expect(second.statusCode).toBe(409);
+    expect(second.json().message).toContain('shop/Deployment/web (shop)');
+
+    // Switching the group to several namespaces lets it take the database; switching back is refused while it spans two.
+    expect((await call('PUT', `/api/groups/${id}`, { name: 'shop', scope: 'multi', members: [WEB, PG] })).statusCode).toBe(200);
+    expect((await call('PUT', `/api/groups/${id}`, { name: 'shop', scope: 'namespace', namespace: 'shop', members: [WEB, PG] })).statusCode).toBe(400);
+    expect((await call('PUT', `/api/groups/${id}`, { name: 'shop' , scope: 'multi' })).statusCode).toBe(400);   // members are required on replace
+    let g = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    expect(g).toMatchObject({ scope: 'multi', namespaces: ['shop', 'shop-db'] });
+    expect((await call('PUT', `/api/groups/${id}`, { name: 'storefront', scope: 'namespace', namespace: 'shop', members: [WEB, CART] })).statusCode).toBe(200);
+    g = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    expect(g).toMatchObject({ name: 'storefront', scope: 'namespace', namespace: 'shop', summary: { workloads: 2 }, volumes: { count: 1 } });
+
+    // A workload that left the inventory stays listed as missing; deleting the group frees its workloads.
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: { kind: 'List', items: source.items.filter(i => !(i.kind === 'Deployment' && i.metadata.name === 'cart')) } });
+    g = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    expect(g.summary.missing).toBe(1);
+    expect((await call('DELETE', `/api/groups/${id}`)).statusCode).toBe(204);
+    expect((await call('DELETE', `/api/groups/${id}`)).statusCode).toBe(404);
+    expect((await call('GET', `/api/projects/${pid}/groups`)).json().items).toHaveLength(0);
+    expect((await call('GET', '/api/projects/nope/groups')).statusCode).toBe(404);
+  });
+});

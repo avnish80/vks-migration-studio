@@ -86,6 +86,15 @@ export interface VolumePlan {
   targetClass: { name: string; provisioner: string; why: string } | null; copyHours: number | null; reference?: string | null; vksSource?: boolean;
   decision: Record<string, string>; status: string; missing: string[]; blockers: string[]; unknowns: string[];
 }
+export interface AppGroup {
+  id: string; name: string; scope: 'namespace' | 'multi'; namespace: string | null; namespaces: string[];
+  members: { resource: string; namespace: string; kind: string; name: string; present: boolean; workloadId: string | null; state: string | null; blockers: number; reviews: number }[];
+  summary: { workloads: number; missing: number; blocked: number; review: number; states: Record<string, number> };
+  volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; decided: boolean; copy: string | null }[] };
+  logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
+}
+export interface GroupList { ungrouped: number; applications: number; items: AppGroup[] }
+export interface GroupSuggestion { name: string; scope: 'namespace' | 'multi'; namespace: string | null; namespaces: string[]; members: string[]; reason: string }
 export interface VolumeCopy {
   id: string; projectId: string; claimId: string; namespace: string; claim: string; targetClass: string; options: { nonRoot: boolean; relaxPodSecurity?: boolean; strategy: 'loadbalancer' | 'nodeport' };
   state: string; detail: string | null; attempts: number; seededAt: string | null; createdAt: string; updatedAt: string; actions: string[];

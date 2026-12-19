@@ -225,6 +225,32 @@ const copies: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies };
+const groups: Migration = {
+  async up(db: Kysely<any>) {
+    await db.transaction().execute(async trx => {
+      // Application groups: workloads planned and migrated together. Members are kept by resource id
+      // ("namespace/Kind/name"), which stays the same across collections; one group per workload.
+      await trx.schema.createTable('groups')
+        .addColumn('id', 'text', c => c.primaryKey())
+        .addColumn('project_id', 'text', c => c.notNull().references('projects.id'))
+        .addColumn('name', 'text', c => c.notNull())
+        .addColumn('scope', 'text', c => c.notNull())
+        .addColumn('namespace', 'text')
+        .addColumn('created_at', 'text', c => c.notNull())
+        .addColumn('updated_at', 'text', c => c.notNull())
+        .addUniqueConstraint('groups_project_name', ['project_id', 'name'])
+        .execute();
+      await trx.schema.createTable('group_members')
+        .addColumn('group_id', 'text', c => c.notNull().references('groups.id'))
+        .addColumn('project_id', 'text', c => c.notNull().references('projects.id'))
+        .addColumn('resource_id', 'text', c => c.notNull())
+        .addPrimaryKeyConstraint('group_members_one_group', ['project_id', 'resource_id'])
+        .execute();
+      await trx.schema.createIndex('group_members_group').on('group_members').column('group_id').execute();
+    });
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };
