@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { formatTime } from '../time';
 import { api, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
 
 const METHOD_LABEL: Record<string, string> = { 'app-replication': 'application replication', 'fcd-adoption': 'zero-copy', 'vmotion-adoption': 'vMotion + adoption', 'rsync-copy': 'direct copy', 'velero-kopia': 'Velero' };
 const scopeText = (g: { scope: string; namespace: string | null; namespaces: string[] }) =>
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
+
+const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy' };
+const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed' };
 
 interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; namespace: string; members: Set<string> }
 
@@ -28,6 +32,16 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
     } catch (e) { if (alive.current) setError(e instanceof Error ? e.message : 'Could not load the groups.'); }
   }, [projectId]);
   useEffect(() => { void load(); }, [load, snapshotId]);
+  // While a group action or one of its copies runs, follow it.
+  const active = !!list?.items.some(g => g.lastAction?.state === 'Running' || 'Seeding' in g.volumes.copies || 'Finalizing' in g.volumes.copies);
+  useEffect(() => {
+    if (!active) return;
+    const t = setInterval(() => { void load(); }, 4000);
+    return () => clearInterval(t);
+  }, [active, load]);
+  const [mode, setMode] = useState<'root' | 'relax' | 'nonRoot'>('relax');
+  const [confirm, setConfirm] = useState('');
+  const [stopped, setStopped] = useState(false);
 
   const run = async (work: () => Promise<unknown>, done?: () => void) => {
     setBusy(true); setError(undefined);
@@ -137,6 +151,36 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
                   <ul className="plain">{editing.logins.filter(l => l.present === false).map(l => <li key={`${l.namespace}/${l.side}`}><code>{l.command}</code></li>)}</ul></div>
               )}
             </>
+          )}
+          {editing && editing.volumes.items.length > 0 && (
+            <section aria-label="Copies for this group">
+              <h3>Copies for this group</h3>
+              <p className="hint">For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
+              {editing.lastAction && (
+                <div className={`alert ${editing.lastAction.state === 'Refused' ? 'warn' : 'info'}`} role="status">
+                  <p>{ACTION_LABEL[editing.lastAction.kind]} · {editing.lastAction.state === 'Running' ? 'checking…' : editing.lastAction.state === 'Done' ? 'done' : 'not started'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
+                  <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
+                </div>
+              )}
+              <label htmlFor="group-copy-mode">How the copy Pods run</label>
+              <select id="group-copy-mode" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
+                <option value="relax">As root, relax Pod Security for each copy and put it back</option>
+                <option value="root">As root (the namespaces already allow it)</option>
+                <option value="nonRoot">Without root (ownership not preserved; owner-only files not copied)</option>
+              </select>
+              <div className="actions">
+                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/copies/prepare`, { method: 'POST', body: JSON.stringify({ nonRoot: mode === 'nonRoot', relaxPodSecurity: mode === 'relax' }) }))}>Prepare copies</button>
+                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/copies/seed`, { method: 'POST', body: '{}' }))}>Copy now, applications running</button>
+              </div>
+              <h3>Final copy for the group</h3>
+              <p className="hint">Scale every application of the group to zero on the source first. Every claim is checked; if a Pod still uses any of them, nothing is started.</p>
+              <label htmlFor="group-confirm">Type {editing.name} to confirm</label>
+              <input id="group-confirm" value={confirm} onChange={e => setConfirm(e.target.value)} autoComplete="off" />
+              <label className="check"><input type="checkbox" checked={stopped} onChange={e => setStopped(e.target.checked)} /> Every application of this group is stopped on the source and will not be started there again</label>
+              <div className="actions">
+                <button className="btn outline" type="button" disabled={busy || confirm !== editing.name || !stopped || editing.lastAction?.state === 'Running'} onClick={() => void run(() => api(`/api/groups/${editing.id}/copies/final`, { method: 'POST', body: JSON.stringify({ confirmGroup: confirm, writersStopped: stopped }) }), () => { setConfirm(''); setStopped(false); })}>Run final copy for the group</button>
+              </div>
+            </section>
           )}
           <div className="actions">
             <button className="btn" type="submit" disabled={busy || !draft.name.trim() || outside.length > 0}>{draft.id ? 'Save group' : 'Create group'}</button>

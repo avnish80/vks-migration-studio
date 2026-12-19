@@ -90,16 +90,8 @@ export async function requestCopy(db: DB, config: Config, copyId: string, phase:
   for (const journal of pendingJournals(config, sameNamespace.map(c => c.id))) {
     if (!(await restoreJournal(config, journal))) throw new CopyError(409, `Pod Security on namespace ${copy.namespace} could not be put back after an earlier copy. Check the pod-security.kubernetes.io/enforce label on both clusters; the engine tries again on the next attempt.`);
   }
-  const mine = JSON.parse(copy.options) as CopyOptions;
   const attemptId = crypto.randomUUID(), now = new Date().toISOString();
   await db.transaction().execute(async trx => {
-    // Root copies in one namespace must not overlap with one that relaxes Pod Security: when that one puts the
-    // level back, the other's Pods would be rejected.
-    if (!mine.nonRoot) {
-      const others = await trx.selectFrom('copies').select(['id', 'options']).where('namespace', '=', copy.namespace).where('state', 'in', BUSY).where('id', '!=', copyId).execute();
-      const clash = others.map(o => JSON.parse(o.options) as CopyOptions).some(o => !o.nonRoot && (o.relaxPodSecurity || mine.relaxPodSecurity));
-      if (clash) throw new CopyError(409, `Another copy in namespace ${copy.namespace} is running with Pod Security relaxed. Start this one when it has finished.`);
-    }
     const claimed = await trx.updateTable('copies').set({ state: phase === 'seed' ? 'Seeding' : 'Finalizing', detail: null, attempts: copy.attempts + 1, updated_at: now })
       .where('id', '=', copyId).where('state', '=', copy.state).where('attempts', '=', copy.attempts).executeTakeFirst();
     if (claimed.numUpdatedRows !== 1n) throw new CopyError(409, 'This copy was just changed by another request. Reload and try again.');
@@ -184,6 +176,51 @@ async function settle(db: DB, copyId: string, attemptId: string, phase: Phase, p
   return { state, status, detail };
 }
 
+type CopyRecord = { id: string; project_id: string; namespace: string; claim: string; target_class: string; options: string; source_claim_uid: string | null; target_claim_uid: string | null };
+async function buildRequest(db: DB, config: Config, copy: CopyRecord, phase: Phase, attempt: number, timeoutSeconds: number) {
+  const clusters = await projectClusters(db, copy.project_id);
+  const opts = JSON.parse(copy.options) as CopyOptions;
+  const side = (s: 'source' | 'target') => ({ context: dataContext(clusters[s].context, copy.namespace), namespace: copy.namespace, claim: copy.claim, clusterUid: clusters[s].uid });
+  return {
+    kind: 'VolumeCopyRequest', phase, copyId: copy.id, operationId: `c${copy.id.replace(/-/g, '').slice(0, 12)}-${attempt}`,
+    source: side('source'), target: side('target'), createClass: copy.target_class, strategy: opts.strategy, nonRoot: opts.nonRoot, relaxPodSecurity: opts.relaxPodSecurity === true,
+    valuesFiles: config.pvMigrateValues ? [config.pvMigrateValues] : [], timeoutSeconds,
+    expect: { ...(copy.source_claim_uid ? { sourceClaimUid: copy.source_claim_uid } : {}), ...(copy.target_claim_uid ? { targetClaimUid: copy.target_claim_uid } : {}) },
+  };
+}
+
+/** The runner's checks for a copy, without starting or changing anything. Used before a group's final copy. */
+export async function preflightCopy(db: DB, config: Config, copyId: string, phase: Phase): Promise<{ ok: boolean; reason: string | null }> {
+  const copy = await db.selectFrom('copies').selectAll().where('id', '=', copyId).executeTakeFirst();
+  if (!copy) return { ok: false, reason: 'No copy with that id.' };
+  try {
+    const dir = path.join(config.dataDir, 'copies', copyId, 'preflight');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const requestFile = path.join(dir, 'request.json'), out = path.join(dir, 'receipt.json');
+    fs.rmSync(out, { force: true });
+    fs.writeFileSync(requestFile, JSON.stringify(await buildRequest(db, config, copy, phase, copy.attempts + 1, 60)), { mode: 0o600 });
+    await runRunner(config, ['preflight', '--request', requestFile, '--out', out], 300_000, () => false);
+    const receipt = JSON.parse(fs.readFileSync(out, 'utf8')) as Receipt;
+    return receipt.status === 'Passed' ? { ok: true, reason: null } : { ok: false, reason: receipt.reason ?? 'The checks did not pass.' };
+  } catch (e) {
+    return { ok: false, reason: e instanceof CopyError || e instanceof JobFailure ? e.message : 'The checks could not be run.' };
+  }
+}
+
+// Copies that run as root take turns within a namespace: one that relaxes Pod Security puts the level back when it
+// ends, which would reject the Pods of another root copy still starting there. Copies without root do not wait.
+const namespaceTurns = new Map<string, Promise<void>>();
+async function inTurn<T>(key: string | null, work: () => Promise<T>): Promise<T> {
+  if (!key) return work();
+  const before = namespaceTurns.get(key) ?? Promise.resolve();
+  let done!: () => void;
+  const mine = before.then(() => new Promise<void>(resolve => { done = resolve; }));
+  namespaceTurns.set(key, mine);
+  await before;
+  try { return await work(); }
+  finally { done(); if (namespaceTurns.get(key) === mine) namespaceTurns.delete(key); }
+}
+
 export function copyHandler(db: DB, config: Config, options: { timeoutSeconds?: number } = {}): JobHandler {
   return {
     retryable: false,
@@ -194,31 +231,27 @@ export function copyHandler(db: DB, config: Config, options: { timeoutSeconds?: 
       if (!copy || !attempt || attempt.status !== 'Running' || !BUSY.includes(copy.state as CopyState)) throw new JobFailure('This copy attempt is no longer waiting to run.');
       const phase = attempt.phase as Phase, previous = attempt.previous_state as CopyState;
       try {
-        const clusters = await projectClusters(db, copy.project_id);
         const opts = JSON.parse(copy.options) as CopyOptions;
         const dir = copyDir(config, copyId, attempt.n);
         const timeoutSeconds = options.timeoutSeconds ?? 24 * 3600;
-        const side = (s: 'source' | 'target') => ({ context: dataContext(clusters[s].context, copy.namespace), namespace: copy.namespace, claim: copy.claim, clusterUid: clusters[s].uid });
-        const request = {
-          kind: 'VolumeCopyRequest', phase, copyId, operationId: `c${copyId.replace(/-/g, '').slice(0, 12)}-${attempt.n}`,
-          source: side('source'), target: side('target'), createClass: copy.target_class, strategy: opts.strategy, nonRoot: opts.nonRoot, relaxPodSecurity: opts.relaxPodSecurity === true,
-          valuesFiles: config.pvMigrateValues ? [config.pvMigrateValues] : [], timeoutSeconds,
-          expect: { ...(copy.source_claim_uid ? { sourceClaimUid: copy.source_claim_uid } : {}), ...(copy.target_claim_uid ? { targetClaimUid: copy.target_claim_uid } : {}) },
-        };
+        const request = await buildRequest(db, config, copy, phase, attempt.n, timeoutSeconds);
         const requestFile = path.join(dir, 'request.json'), out = path.join(dir, 'receipt.json'), log = path.join(dir, 'copy.log');
         fs.writeFileSync(requestFile, JSON.stringify(request), { mode: 0o600 });
         await progress(phase === 'seed' ? 'Copying while the application runs' : 'Final copy');
         // The runner stops pv-migrate itself at the time limit; the engine waits a little longer.
-        await runRunner(config, ['copy', '--request', requestFile, '--out', out, '--log', log, '--journal', journalFile(config, copyId, attempt.n), '--pv-migrate', config.pvMigrate], (timeoutSeconds + 600) * 1000, stopping);
-        let receipt: Receipt | null = null;
-        try { receipt = JSON.parse(fs.readFileSync(out, 'utf8')) as Receipt; } catch { /* no receipt: settled as a failure */ }
-        // The runner removes its journal once Pod Security is back. One still there (the runner died, or the cluster did
-        // not answer) is tried again now; if that fails too, the copy says so and the next attempt is held until it is settled.
-        const journal = journalFile(config, copyId, attempt.n);
-        if (fs.existsSync(journal) && !(await restoreJournal(config, journal))) {
-          const warning = `Pod Security on namespace ${copy.namespace} could not be put back. Check the pod-security.kubernetes.io/enforce label on both clusters.`;
-          receipt = receipt ? { ...receipt, warning } : { status: 'Failed', reason: 'The copy stopped without a result.', warning };
-        }
+        const receipt = await inTurn(opts.nonRoot ? null : copy.namespace, async () => {
+          let receipt: Receipt | null = null;
+          await runRunner(config, ['copy', '--request', requestFile, '--out', out, '--log', log, '--journal', journalFile(config, copyId, attempt.n), '--pv-migrate', config.pvMigrate], (timeoutSeconds + 600) * 1000, stopping);
+          try { receipt = JSON.parse(fs.readFileSync(out, 'utf8')) as Receipt; } catch { /* no receipt: settled as a failure */ }
+          // The runner removes its journal once Pod Security is back. One still there (the runner died, or the cluster did
+          // not answer) is tried again now; if that fails too, the copy says so and the next attempt is held until it is settled.
+          const journal = journalFile(config, copyId, attempt.n);
+          if (fs.existsSync(journal) && !(await restoreJournal(config, journal))) {
+            const warning = `Pod Security on namespace ${copy.namespace} could not be put back. Check the pod-security.kubernetes.io/enforce label on both clusters.`;
+            receipt = receipt ? { ...(receipt as Receipt), warning } : { status: 'Failed', reason: 'The copy stopped without a result.', warning };
+          }
+          return receipt as Receipt | null;
+        });
         const result = await settle(db, copyId, attemptId, phase, previous, receipt);
         await record(db, `copy.${phase}.${result.status.toLowerCase()}`, `project/${copy.project_id}`, { copy: copyId, claim: copy.claim_id, attempt: attempt.n, ...(result.detail ? { reason: result.detail } : {}) });
         if (result.status !== 'Passed') throw new JobFailure(result.detail ?? 'The copy failed.');

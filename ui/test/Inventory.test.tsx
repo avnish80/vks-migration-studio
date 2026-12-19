@@ -214,7 +214,7 @@ describe('stateful data', () => {
     let groups: Record<string, unknown>[] = [];
     const sent: { method: string; body: Record<string, unknown> }[] = [];
     const view = (id: string, b: Record<string, unknown>) => { const members = (b.members as string[]).map(member); return { id, name: b.name, scope: b.scope, namespace: b.namespace ?? null, namespaces: [...new Set(members.map(m => m.namespace))].sort(), members,
-      summary: { workloads: members.length, missing: 0, blocked: 0, review: 0, states: {} }, volumes: { count: 0, gib: 0, decided: 0, byMethod: {}, copies: {}, items: [] }, logins: [] }; };
+      summary: { workloads: members.length, missing: 0, blocked: 0, review: 0, states: {} }, volumes: { count: 0, gib: 0, decided: 0, byMethod: {}, copies: {}, items: [] }, logins: [], lastAction: null }; };
     mockApi({
       'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
       'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),

@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.4` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.4`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.5` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.5`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.4
+  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.5
 docker exec vks-studio cat /data/token
 ```
 
@@ -81,7 +81,16 @@ releases) piloted, copied and cut over together. Under **Application groups** on
 - Each group shows its workloads, its volumes with their method and copy state, and the data
   logins still to create.
 
-Groups are planning only in this release: creating or changing one touches no cluster.
+Creating or changing a group touches no cluster. For the group's volumes whose decision is a
+direct copy, **Edit → Copies for this group** runs the copies together:
+
+- **Prepare copies** creates a copy for each such claim that has none yet.
+- **Copy now, applications running** starts the first copy for all of them.
+- **Run final copy for the group** (type the group name to confirm) first checks every claim; if a
+  Pod still uses any of them, nothing is started. Scale the group's applications to zero yourself.
+
+Each claim keeps its own copy, attempts and log under Stateful data. Copies that run as root take
+turns within a namespace.
 
 ### Copy a volume (direct copy with pv-migrate)
 

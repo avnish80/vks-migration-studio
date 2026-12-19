@@ -251,6 +251,23 @@ const groups: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups };
+const groupActions: Migration = {
+  async up(db: Kysely<any>) {
+    // What a group-wide copy action did, claim by claim.
+    await db.schema.createTable('group_actions')
+      .addColumn('id', 'text', c => c.primaryKey())
+      .addColumn('group_id', 'text', c => c.notNull())
+      .addColumn('project_id', 'text', c => c.notNull().references('projects.id'))
+      .addColumn('kind', 'text', c => c.notNull())
+      .addColumn('state', 'text', c => c.notNull())
+      .addColumn('result', 'text', c => c.notNull())
+      .addColumn('created_at', 'text', c => c.notNull())
+      .addColumn('finished_at', 'text')
+      .execute();
+    await db.schema.createIndex('group_actions_group').on('group_actions').columns(['group_id', 'created_at']).execute();
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };
