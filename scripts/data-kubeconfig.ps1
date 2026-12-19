@@ -8,11 +8,15 @@
   that name. The namespace must already exist.
 .EXAMPLE
   .\data-kubeconfig.ps1 -Context my-vks-context -Namespace payments -Side target
+.EXAMPLE
+  .\data-kubeconfig.ps1 -Context my-vks-context -Namespace payments -Side target -AllowPodSecurity
+  Also lets the login change this namespace's labels, which a copy needs to relax Pod Security while it runs.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Context,
   [Parameter(Mandatory = $true)][string]$Namespace,
   [Parameter(Mandatory = $true)][ValidateSet('source', 'target')][string]$Side,
+  [switch]$AllowPodSecurity,
   [string]$Output
 )
 # 'Continue': under 'Stop', Windows PowerShell 5.1 turns kubectl's stderr into a terminating error before
@@ -41,6 +45,12 @@ if ($lines | Where-Object { $_ -notmatch '^#' -and $_ -match "# $other-only" }) 
 $yaml = ($lines -join "`n").Replace('__NAMESPACE__', $Namespace).Replace('__NAME__', $name)
 $yaml | & kubectl --context $Context apply -f - | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'kubectl apply failed.' }
+if ($AllowPodSecurity) {
+  $psa = Join-Path (Split-Path -Parent $rbac) 'data-rbac-pod-security.yaml'
+  if (-not (Test-Path -LiteralPath $psa)) { throw 'data-rbac-pod-security.yaml not found next to data-rbac.yaml.' }
+  (Get-Content -Raw -LiteralPath $psa).Replace('__NAMESPACE__', $Namespace).Replace('__NAME__', $name) | & kubectl --context $Context apply -f - | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw 'kubectl apply failed.' }
+}
 
 Write-Host 'Waiting for the token...'
 $tokenB64 = ''

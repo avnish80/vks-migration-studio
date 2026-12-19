@@ -17,13 +17,14 @@ export function copyRoutes(app: FastifyInstance, db: DB, core: Core, config: Con
     return { items: rows.map(copySummary) };
   });
 
-  app.post<{ Params: { id: string }; Body: { claimId: string; nonRoot?: boolean; strategy?: 'loadbalancer' | 'nodeport' } }>('/api/projects/:id/copies', {
+  app.post<{ Params: { id: string }; Body: { claimId: string; nonRoot?: boolean; relaxPodSecurity?: boolean; strategy?: 'loadbalancer' | 'nodeport' } }>('/api/projects/:id/copies', {
     schema: { body: { type: 'object', additionalProperties: false, required: ['claimId'], properties: {
-      claimId: { type: 'string', minLength: 1, maxLength: 600 }, nonRoot: { type: 'boolean' }, strategy: { type: 'string', enum: ['loadbalancer', 'nodeport'] },
+      claimId: { type: 'string', minLength: 1, maxLength: 600 }, nonRoot: { type: 'boolean' }, relaxPodSecurity: { type: 'boolean' }, strategy: { type: 'string', enum: ['loadbalancer', 'nodeport'] },
     } } },
   }, async (request, reply) => {
+    if (request.body.nonRoot && request.body.relaxPodSecurity) return reply.code(400).send({ error: 'BadRequest', message: 'Choose either to run without root or to relax Pod Security, not both.' });
     try {
-      const id = await createCopy(db, core, request.params.id, request.body.claimId, { nonRoot: request.body.nonRoot ?? false, strategy: request.body.strategy ?? 'loadbalancer' });
+      const id = await createCopy(db, core, request.params.id, request.body.claimId, { nonRoot: request.body.nonRoot ?? false, relaxPodSecurity: request.body.relaxPodSecurity ?? false, strategy: request.body.strategy ?? 'loadbalancer' });
       return reply.code(201).send(await copyView(db, config, id));
     } catch (e) { return fail(reply, e); }
   });

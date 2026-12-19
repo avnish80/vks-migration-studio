@@ -20,7 +20,7 @@ async function main(): Promise<void> {
   const { token, created } = loadOrCreateToken(config.dataDir, config.token);
   const jobs = new JobRunner(db, { collect: collectHandler(db, core, config), pilot: pilotHandler(db, config) });
   const copyJobs = new JobRunner(db, { copy: copyHandler(db, config) }, 500, config.copyParallel);
-  const interrupted = await recoverCopies(db);
+  const interrupted = await recoverCopies(db, config);
   if (interrupted) process.stdout.write(`${interrupted} volume copy(ies) were interrupted by a restart and are marked failed.\n`);
   const recovered = await recoverRuns(db, config);
   if (recovered) process.stdout.write(`${recovered} pilot run(s) were interrupted by a restart and now need an inspection.\n`);

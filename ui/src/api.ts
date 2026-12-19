@@ -87,10 +87,10 @@ export interface VolumePlan {
   decision: Record<string, string>; status: string; missing: string[]; blockers: string[]; unknowns: string[];
 }
 export interface VolumeCopy {
-  id: string; projectId: string; claimId: string; namespace: string; claim: string; targetClass: string; options: { nonRoot: boolean; strategy: 'loadbalancer' | 'nodeport' };
+  id: string; projectId: string; claimId: string; namespace: string; claim: string; targetClass: string; options: { nonRoot: boolean; relaxPodSecurity?: boolean; strategy: 'loadbalancer' | 'nodeport' };
   state: string; detail: string | null; attempts: number; seededAt: string | null; createdAt: string; updatedAt: string; actions: string[];
   logins: { side: string; context: string; present: boolean; command: string }[]; log: string[];
-  history: { n: number; phase: string; status: string; startedAt: string; finishedAt: string | null; reason: string | null; seconds: number | null; targetCreated: boolean | null; deletedExtraneous?: boolean | null; checks?: { name: string; ok: boolean; detail: string }[] }[];
+  history: { n: number; phase: string; status: string; startedAt: string; finishedAt: string | null; reason: string | null; seconds: number | null; targetCreated: boolean | null; deletedExtraneous?: boolean | null; podSecurity?: { side: string; namespace: string; from: string | null; to: string; restored: boolean; note?: string }[]; checks?: { name: string; ok: boolean; detail: string }[] }[];
 }
 export interface StoragePlan {
   sourceSnapshotId: string | null; targetSnapshotId: string | null; copyMiBps: number; rsyncMaxGiB?: number; vcenter?: 'same' | 'different' | null; strategies: string[];

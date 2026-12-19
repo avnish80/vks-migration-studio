@@ -92,6 +92,8 @@ h1 { font-size: 24px; font-weight: 400; margin: 0; }
 h3 { font-size: 15px; font-weight: 600; margin: 0 0 8px; }
 
 /* Components */
+fieldset { border: 1px solid var(--border-soft); border-radius: var(--radius); margin: 12px 0; padding: 4px 12px; }
+fieldset legend { font-size: 13px; font-weight: 500; padding: 0 4px; }
 fieldset.row { border: 1px solid var(--border-soft); border-radius: var(--radius); margin: 16px 0 0; padding: 4px 12px 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0 12px; }
 fieldset.row legend { font-size: 13px; font-weight: 500; padding: 0 4px; }
 label.check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; margin: 12px 0; }
