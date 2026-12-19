@@ -1,0 +1,19 @@
+# Optional addition to the data login (scripts/data-kubeconfig.sh ... --allow-pod-security):
+# lets the engine change labels on the ONE namespace __NAMESPACE__, so that a copy can relax its
+# Pod Security level to "baseline" while it runs and put it back afterwards. Kubernetes cannot limit
+# this to one label: the login can change any label or annotation of this namespace (not delete it,
+# and no other namespace). Grant it only where copies must run as root in a restricted namespace.
+#
+# Revoke with:  kubectl delete clusterrolebinding,clusterrole __NAME__-pod-security
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: __NAME__-pod-security }
+rules:
+  - { apiGroups: [""], resources: [namespaces], resourceNames: [__NAMESPACE__], verbs: [patch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: __NAME__-pod-security }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: __NAME__-pod-security }
+subjects:
+  - { kind: ServiceAccount, name: __NAME__, namespace: vks-migration-studio-data }

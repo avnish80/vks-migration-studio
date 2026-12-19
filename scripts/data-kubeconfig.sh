@@ -4,11 +4,17 @@
 # for exactly what it can do). Writes a kubeconfig whose context is "<context>-data-<namespace>",
 # which the engine finds by that name.
 #
-# Usage:  scripts/data-kubeconfig.sh <context> <namespace> <source|target> [output-file]
+# Usage:  scripts/data-kubeconfig.sh <context> <namespace> <source|target> [output-file] [--allow-pod-security]
+# --allow-pod-security also lets the login change this namespace's labels, which a copy needs to relax
+# Pod Security while it runs (see deploy/kubernetes/data-rbac-pod-security.yaml). Running the script again
+# for an existing login only updates its permissions; the kubeconfig written before stays valid.
 # The namespace must already exist (the copy keeps the source namespace name on the target).
 set -euo pipefail
 
-usage="Usage: $0 <context> <namespace> <source|target> [output-file]"
+usage="Usage: $0 <context> <namespace> <source|target> [output-file] [--allow-pod-security]"
+allow_psa=no; args=()
+for a in "$@"; do if [ "$a" = --allow-pod-security ]; then allow_psa=yes; else args+=("$a"); fi; done
+set -- "${args[@]}"
 ctx="${1:?$usage}"
 namespace="${2:?$usage}"
 side="${3:?$usage}"
@@ -33,6 +39,11 @@ other=target; [ "$side" = target ] && other=source
 manifest=$(sed -e "/# $other-only[[:space:]]*\$/d" -e "s/__NAMESPACE__/$namespace/g" -e "s/__NAME__/$name/g" "$rbac")
 if printf '%s\n' "$manifest" | grep -v '^#' | grep -q "# $other-only"; then echo "Could not prepare the $side rules from $rbac; nothing was applied." >&2; exit 1; fi
 printf '%s\n' "$manifest" | k apply -f -
+if [ "$allow_psa" = yes ]; then
+  psa="$(dirname "$rbac")/data-rbac-pod-security.yaml"
+  [ -f "$psa" ] || { echo "data-rbac-pod-security.yaml not found next to data-rbac.yaml." >&2; exit 1; }
+  sed -e "s/__NAMESPACE__/$namespace/g" -e "s/__NAME__/$name/g" "$psa" | k apply -f -
+fi
 
 echo "Waiting for the token…"
 token=""

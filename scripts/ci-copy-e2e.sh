@@ -60,8 +60,11 @@ kubectl --context kind-source -n app rollout status deploy/writer --timeout=180s
 echo "== Logins"
 scripts/collector-kubeconfig.sh kind-source "$work/source.kc"
 scripts/collector-kubeconfig.sh kind-target "$work/target.kc"
-scripts/data-kubeconfig.sh kind-source app source "$work/source-data.kc"
-scripts/data-kubeconfig.sh kind-target app target "$work/target-data.kc"
+scripts/data-kubeconfig.sh kind-source app source "$work/source-data.kc" --allow-pod-security
+scripts/data-kubeconfig.sh kind-target app target "$work/target-data.kc" --allow-pod-security
+# The label permission covers this namespace only.
+if kubectl --kubeconfig "$work/source-data.kc" auth can-i patch namespace default -q; then echo "data login can patch another namespace"; exit 1; fi
+kubectl --kubeconfig "$work/source-data.kc" auth can-i patch namespace app -q || { echo "data login cannot patch its namespace"; exit 1; }
 # The source data login must not be able to create claims or change workloads.
 for verb in "create persistentvolumeclaims" "delete persistentvolumeclaims" "patch deployments.apps" "create deployments.apps" "create services" "delete pods" "create pods" "patch statefulsets.apps" "list nodes"; do
   if kubectl --kubeconfig "$work/source-data.kc" -n app auth can-i $verb -q; then echo "source data login can $verb"; exit 1; fi
@@ -132,4 +135,23 @@ echo "== A second copy without root: the root-only lost+found on the source must
 copy=$(api POST "/projects/$pid/copies" -d "{\"claimId\":\"$claim\",\"strategy\":\"nodeport\",\"nonRoot\":true}" | py 'print(d["id"])')
 api POST "/copies/$copy/seed" -d '{}' >/dev/null
 expect_copy "$copy" Seeded
+
+echo "== A root copy in restricted namespaces: refused as is, then run with Pod Security relaxed and put back"
+kubectl --context kind-source label namespace app pod-security.kubernetes.io/enforce=restricted
+kubectl --context kind-target label namespace app pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
+api POST "/copies/$copy/discard" -d '{}' >/dev/null
+copy=$(api POST "/projects/$pid/copies" -d "{\"claimId\":\"$claim\",\"strategy\":\"nodeport\"}" | py 'print(d["id"])')
+api POST "/copies/$copy/seed" -d '{}' >/dev/null
+expect_copy "$copy" Ready
+api GET "/copies/$copy" | py 'sys.exit(0 if "restricted Pod Security Standard" in (d["detail"] or "") else 1)'
+api POST "/copies/$copy/discard" -d '{}' >/dev/null
+copy=$(api POST "/projects/$pid/copies" -d "{\"claimId\":\"$claim\",\"strategy\":\"nodeport\",\"relaxPodSecurity\":true}" | py 'print(d["id"])')
+api POST "/copies/$copy/seed" -d '{}' >/dev/null
+expect_copy "$copy" Seeded
+api GET "/copies/$copy" | py 'p=d["history"][0]["podSecurity"]; print(p); sys.exit(0 if len(p)==2 and all(x["restored"] and x["from"]=="restricted" for x in p) else 1)'
+for c in kind-source kind-target; do
+  level=$(kubectl --context $c get namespace app -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')
+  [ "$level" = restricted ] || { echo "Pod Security on $c is \"$level\" after the copy, not restricted"; exit 1; }
+done
+[ "$(kubectl --context kind-target get namespace app -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/warn}')" = restricted ] || { echo "another label of the namespace was changed"; exit 1; }
 echo "Volume copy end to end: OK"

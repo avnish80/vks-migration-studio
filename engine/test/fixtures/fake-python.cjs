@@ -12,12 +12,14 @@ if (script.endsWith('data-runner.py')) {
   const sc = fs.existsSync(path.join(dir, 'scenario.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'), 'utf8')) : {};
   const f = path.join(dir, 'copy.count'), i = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
   fs.writeFileSync(f, String(i + 1));
-  const want = Array.isArray(sc.copy) ? sc.copy[Math.min(i, sc.copy.length - 1)] : sc.copy ?? 'Passed';
+  let want = Array.isArray(sc.copy) ? sc.copy[Math.min(i, sc.copy.length - 1)] : sc.copy ?? 'Passed';
   const request = JSON.parse(fs.readFileSync(o('--request'), 'utf8'));
   fs.writeFileSync(path.join(dir, 'copy-request.json'), JSON.stringify(request));
   if (want === 'Crash') process.exit(1);
+  const warn = want === 'Warn'; if (warn) want = 'Passed';
   fs.writeFileSync(o('--log'), '$ pv-migrate --source ' + request.source.claim + '\ncopied\n');
   fs.writeFileSync(o('--out'), JSON.stringify({ kind: 'VolumeCopyResult', phase: request.phase, status: want, ...(want === 'Passed' ? {} : { reason: want === 'Refused' ? 'Pods on the source still use the claim: web-0.' : 'pv-migrate reported a failure. See the log.' }),
+    ...(request.relaxPodSecurity ? { podSecurity: [{ side: 'target', namespace: request.target.namespace, from: 'restricted', to: 'baseline', restored: !warn }] } : {}), ...(warn ? { warning: 'Pod Security was not put back on app (target).' } : {}),
     sourceClaimUid: 'src-claim', targetClaimUid: want === 'Refused' ? null : 'tgt-claim', targetCreated: want !== 'Refused' && !request.expect.targetClaimUid, live: request.phase === 'seed', deletedExtraneous: request.phase === 'final', seconds: 1.5, checks: [{ name: 'writers', ok: true, detail: '' }] }));
   process.exit(want === 'Passed' ? 0 : 1);
 }

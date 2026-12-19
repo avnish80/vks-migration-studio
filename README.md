@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.2` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.2`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.3` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.3`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.2
+  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.3
 docker exec vks-studio cat /data/token
 ```
 
@@ -87,9 +87,15 @@ engine never scales, changes or deletes anything on the source.
    Read `deploy/kubernetes/data-rbac.yaml` first: pv-migrate installs Helm releases, so this login
    can read and write Secrets and run Jobs in that namespace, like a namespace administrator.
    Keep its kubeconfig private and remove the login when the copies are done.
-2. **Stateful data → open the claim → Copy → Prepare copy.** Choose *Run without root* where the
-   namespace enforces the restricted Pod Security Standard (the VKS default); file ownership and
-   modes are then not preserved.
+2. **Stateful data → open the claim → Copy → Prepare copy.** Choose how the copy Pods run:
+   - *As root*: keeps file ownership and modes; the namespaces must already allow root Pods.
+   - *As root, and relax Pod Security for the copy*: for namespaces that enforce the restricted
+     Pod Security Standard (the VKS default). The engine sets the source and target namespace to
+     `baseline` while each copy runs and then puts back what was there, also after a failure or a
+     restart. This is the one change the engine makes on the source; while it lasts, root Pods can
+     be started in those namespaces. Create both data logins with `--allow-pod-security`.
+   - *Without root*: nothing is relaxed, but ownership and modes are not preserved and files only
+     their owner can read are not copied.
 3. **Copy now** while the application runs. Repeat it to shorten the final copy.
 4. **Scale the application to zero on the source yourself**, then run the **final copy** (type the
    claim to confirm). It refuses to run while any Pod uses the claim. Into a claim the copy created,

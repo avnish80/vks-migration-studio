@@ -73,6 +73,9 @@ is recommended with a prompt to confirm.
 
 ## Safety rules (all methods)
 
+- The engine changes nothing on the source, with one exception the operator must choose per copy:
+  relaxing the namespace's Pod Security level to `baseline` while a copy runs, recorded in a journal
+  first and put back afterwards.
 - The source claim and its data are never modified by a copy; for adoption the disk is protected
   (Retain or snapshot) before any source object is removed.
 - Source and target never mount the same disk at once.

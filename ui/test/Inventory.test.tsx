@@ -230,10 +230,10 @@ describe('stateful data', () => {
     });
     render(<App />);
     fireEvent.click(await screen.findByLabelText('Open app/uploads'));
-    fireEvent.click(await screen.findByLabelText(/Run without root/));
+    fireEvent.click(await screen.findByLabelText(/^As root, and relax Pod Security/));
     fireEvent.click(screen.getByRole('button', { name: 'Prepare copy' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy now' }));
-    expect(sent.create).toEqual({ claimId: row.id, nonRoot: true, strategy: 'loadbalancer' });
+    expect(sent.create).toEqual({ claimId: row.id, nonRoot: false, relaxPodSecurity: true, strategy: 'loadbalancer' });
     expect(await screen.findByText('First copy done')).toBeTruthy();
     expect(screen.getByText(/created the target claim/)).toBeTruthy();
     const final = screen.getByRole('button', { name: 'Run final copy' }) as HTMLButtonElement;

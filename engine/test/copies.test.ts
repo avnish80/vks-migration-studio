@@ -141,6 +141,28 @@ describe('volume copies', () => {
     expect((await call('GET', '/api/copies/nope')).statusCode).toBe(404);
   });
 
+  it('passes the Pod Security choice on, keeps one relaxed copy per namespace, and shows a failed restore', async () => {
+    const pid = await project();
+    expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM, nonRoot: true, relaxPodSecurity: true })).statusCode).toBe(400);
+    const id = (await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM, relaxPodSecurity: true })).json().id;
+    scenario({ copy: ['Passed', 'Warn'] });
+    await call('POST', `/api/copies/${id}/seed`, {});
+    let c = await settled(id);
+    expect(c).toMatchObject({ state: 'Seeded', detail: null, options: { nonRoot: false, relaxPodSecurity: true } });
+    expect(c.history[0].podSecurity).toEqual([{ side: 'target', namespace: 'app', from: 'restricted', to: 'baseline', restored: true }]);
+    expect(lastRequest()).toMatchObject({ relaxPodSecurity: true, nonRoot: false });
+    // Another relaxed copy in the same namespace must wait while one is running.
+    await db.insertInto('copies').values({ id: 'other', project_id: pid, claim_id: 'app/PersistentVolumeClaim/x', namespace: 'app', claim: 'x', target_class: 'vsan', options: JSON.stringify({ nonRoot: false, relaxPodSecurity: true, strategy: 'loadbalancer' }), state: 'Seeding', detail: null, source_claim_uid: null, target_claim_uid: null, seeded_at: null, created_at: '', updated_at: '' }).execute();
+    const busy = await call('POST', `/api/copies/${id}/seed`, {});
+    expect(busy.statusCode).toBe(409);
+    expect(busy.json().message).toContain('Pod Security relaxed');
+    await db.updateTable('copies').set({ state: 'Discarded' }).where('id', '=', 'other').execute();
+    // A copy that passed but could not put Pod Security back says so.
+    await call('POST', `/api/copies/${id}/final`, { confirmTarget: 'app/uploads', writersStopped: true });
+    c = await settled(id);
+    expect(c).toMatchObject({ state: 'Copied', detail: 'Pod Security was not put back on app (target).' });
+  });
+
   it('refuses to start without both data logins and says how to create them', async () => {
     const pid = await project();
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));

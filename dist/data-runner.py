@@ -4,7 +4,8 @@ from the source). Follows the checks of the VKS validated procedure (vmware/vks-
 VKS-Migrations/Any-K8s-to-VKS, Apache-2.0).
 
   data-runner.py preflight --request request.json --out receipt.json
-  data-runner.py copy      --request request.json --out receipt.json --log copy.log
+  data-runner.py copy      --request request.json --out receipt.json --log copy.log [--journal file]
+  data-runner.py restore-pod-security --journal file --out result.json
 
 Rules this runner keeps:
   - The source claim is mounted read-only by pv-migrate and is never changed, scaled or deleted here.
@@ -13,11 +14,16 @@ Rules this runner keeps:
   - Files on the target that no longer exist on the source are removed only on a final copy into a
     claim this runner created for this copy.
   - Nothing is forced. A check that cannot be answered counts as failed.
+  - Only when the operator asked for it, the namespaces' Pod Security level is relaxed to "baseline"
+    for the length of one copy and then put back. What was there before is written to a journal
+    first, so it can be put back even if this process dies.
 """
 import argparse,datetime,decimal,json,os,re,signal,subprocess,sys,time
 from pathlib import Path
 
 LABEL='migration-studio.openai/copy'
+PSA='pod-security.kubernetes.io/enforce'
+RELAXED='baseline'
 RELEASE_PREFIX='pv-migrate-'
 RESTRICTED_VALUES=Path(__file__).with_name('pv-migrate-restricted-values.yaml')
 NAME=re.compile(r'^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
@@ -102,7 +108,8 @@ def leftovers(context,namespace,prefix):
         if n.startswith(prefix):names.add(n)
     return sorted(names)
 
-def namespace_checks(side,s,non_root,checks):
+def namespace_checks(side,s,r,checks):
+    non_root=bool(r.get('nonRoot'));relax=bool(r.get('relaxPodSecurity'))
     system=get(s['context'],['namespace','kube-system'])
     uid=(system or {}).get('metadata',{}).get('uid')
     ok=uid==s['clusterUid']
@@ -111,11 +118,18 @@ def namespace_checks(side,s,non_root,checks):
     ns=get(s['context'],['namespace',s['namespace']])
     if not ns or ns.get('metadata',{}).get('deletionTimestamp') or ns.get('status',{}).get('phase')!='Active':
         raise Refused('Namespace '+s['namespace']+' does not exist or is being deleted on the '+side+'.')
-    level=ns['metadata'].get('labels',{}).get('pod-security.kubernetes.io/enforce','')
-    ok=non_root or level!='restricted'
-    checks.append({'name':side+' Pod Security','ok':ok,'detail':('enforces "'+level+'"' if level else 'no level on the namespace; the cluster default cannot be read (VKS defaults to restricted). If the copy Pods are rejected, choose "Run without root"')+('' if ok else ': the copy Pods run as root by default. Choose "Run without root", or relax the namespace for the copy.')})
-    if not ok:raise Refused('Namespace '+s['namespace']+' on the '+side+' enforces the restricted Pod Security Standard. Choose "Run without root" (file ownership is then not preserved), or relax the namespace for the copy.')
-    return ns['metadata']['uid']
+    level=ns['metadata'].get('labels',{}).get(PSA,'')
+    allows_root=level in ('baseline','privileged')
+    ok=non_root or relax or level!='restricted'
+    said='enforces "'+level+'"' if level else 'no level on the namespace (the cluster default cannot be read; VKS defaults to restricted)'
+    if non_root:detail=said+'; the copy runs without root'
+    elif relax and not allows_root:detail=said+'; relaxed to "'+RELAXED+'" for this copy, then put back'
+    elif not ok:detail=said+': the copy Pods run as root'
+    elif not level:detail=said+'. If the copy Pods are rejected, relax Pod Security for the copy or run without root'
+    else:detail=said
+    checks.append({'name':side+' Pod Security','ok':ok,'detail':detail})
+    if not ok:raise Refused('Namespace '+s['namespace']+' on the '+side+' enforces the restricted Pod Security Standard. Choose "Relax Pod Security for the copy", or "Run without root" (file ownership is then not preserved).')
+    return None if (non_root or not relax or allows_root) else {'side':side,'context':s['context'],'namespace':s['namespace'],'original':level or None}
 
 def bound_claim(side,s,checks):
     """The claim and its volume, checked as a Bound filesystem pair."""
@@ -140,7 +154,7 @@ def same_backing(a,b):
 def preflight(r):
     """Every check, in order. Returns what the copy needs; raises Refused with the first failure."""
     checks=[];src=r['source'];dst=r['target'];final=r['phase']=='final';non_root=bool(r.get('nonRoot'))
-    namespace_checks('source',src,non_root,checks);namespace_checks('target',dst,non_root,checks)
+    relax=[e for e in (namespace_checks('source',src,r,checks),namespace_checks('target',dst,r,checks)) if e]
     spvc,spv=bound_claim('source',src,checks)
     if spvc is None:raise Refused('The source claim '+src['namespace']+'/'+src['claim']+' does not exist.')
     if spv is None:raise Refused('The source claim is not Bound.')
@@ -178,8 +192,48 @@ def preflight(r):
     left={side:leftovers(s['context'],s['namespace'],prefix) for side,s in (('source',src),('target',dst))}
     if left['source'] or left['target']:
         raise Refused('An earlier attempt of this copy left Helm releases behind ('+', '.join(left['source']+left['target'])+'). Remove them with "helm uninstall" in the namespace, then try again.')
-    return {'checks':checks,'size':size,'modes':modes,'sourceClaimUid':spvc['metadata']['uid'],'targetClaimUid':tpvc['metadata']['uid'] if tpvc else None,
+    return {'checks':checks,'relax':relax,'size':size,'modes':modes,'sourceClaimUid':spvc['metadata']['uid'],'targetClaimUid':tpvc['metadata']['uid'] if tpvc else None,
             'targetExists':tpvc is not None,'ours':ours,'live':bool(busy_source),'sourceUsers':busy_source}
+
+def set_level(entry,value):
+    """Sets (or with None removes) the namespace's enforced Pod Security level."""
+    kubectl(entry['context'],['label','namespace',entry['namespace'],PSA+('='+value if value else '-'),'--overwrite'])
+
+def current_level(entry):
+    ns=get(entry['context'],['namespace',entry['namespace']])
+    if ns is None:raise Refused('Namespace '+entry['namespace']+' is gone.')
+    return ns['metadata'].get('labels',{}).get(PSA) or None
+
+def relax_pod_security(entries,journal):
+    """Writes what is there now to the journal, then relaxes each namespace."""
+    tmp=journal+'.tmp'
+    with open(tmp,'w') as f:json.dump(entries,f)
+    os.replace(tmp,journal)
+    for e in entries:
+        try:set_level(e,RELAXED)
+        except Kubectl as x:
+            raise Refused('Pod Security on namespace '+e['namespace']+' ('+e['side']+') could not be relaxed'+(': the data login is not allowed to. Create it again with scripts/data-kubeconfig.sh and --allow-pod-security.' if 'orbidden' in x.stderr else '.'))
+
+def restore_pod_security(journal):
+    """Puts back what the journal recorded. A level someone else set meanwhile is left alone and reported."""
+    try:entries=json.loads(Path(journal).read_text())
+    except (OSError,ValueError):return []
+    results=[]
+    for e in entries:
+        result={'side':e.get('side'),'namespace':e.get('namespace'),'from':e.get('original'),'to':RELAXED,'restored':False}
+        try:
+            now_level=current_level(e)
+            if now_level==RELAXED:
+                set_level(e,e.get('original'));now_level=current_level(e)
+            if now_level==e.get('original'):result['restored']=True
+            else:result['note']='The level is now "'+str(now_level)+'": someone else changed it, so it was left alone.'
+        except (Refused,Kubectl):
+            result['note']='Put it back with: kubectl label namespace '+str(e.get('namespace'))+' '+PSA+('='+e['original'] if e.get('original') else '-')+' --overwrite'
+        results.append(result)
+    if all(x['restored'] for x in results):
+        try:os.remove(journal)
+        except OSError:pass
+    return results
 
 def create_claim(r,facts):
     dst=r['target']
@@ -233,7 +287,7 @@ def tail(log,lines=40):
     except OSError:return []
     return [l[:400] for l in text.splitlines()[-lines:]]
 
-def execute(command,r,log,binary):
+def execute(command,r,log,binary,journal=None):
     started=now();t0=time.time()
     receipt={'kind':'VolumeCopyResult','schemaVersion':1,'command':command,'copyId':r.get('copyId'),'phase':r.get('phase'),'operationId':r.get('operationId'),'startedAt':started,'status':'Refused','checks':[]}
     try:
@@ -243,6 +297,10 @@ def execute(command,r,log,binary):
         if command=='preflight':
             receipt['status']='Passed'
             return receipt
+        if facts['relax']:
+            if not journal:raise Refused('Invalid copy request')
+            receipt['podSecurity']=[{'side':e['side'],'namespace':e['namespace'],'from':e['original'],'to':RELAXED,'restored':False} for e in facts['relax']]
+            relax_pod_security(facts['relax'],journal)
         ours=facts['ours']
         if not facts['targetExists']:
             receipt['targetClaimUid']=create_claim(r,facts);receipt['targetCreated']=True;ours=True
@@ -269,18 +327,29 @@ def execute(command,r,log,binary):
     except Exception as e:   # never leave the engine without a receipt
         receipt['status']='Failed' if receipt.get('arguments') else 'Refused'
         receipt['reason']='Unexpected error: '+type(e).__name__
+    if receipt.get('podSecurity'):
+        # Always, whatever happened above: put the namespaces' level back.
+        receipt['podSecurity']=restore_pod_security(journal)
+        failed=[x for x in receipt['podSecurity'] if not x['restored']]
+        if failed:receipt['warning']='Pod Security was not put back on '+', '.join(x['namespace']+' ('+x['side']+')' for x in failed)+'. '+' '.join(x.get('note','') for x in failed)
     receipt['finishedAt']=now();receipt['seconds']=round(time.time()-t0,1)
     if command=='copy' and log:receipt['logTail']=tail(log)
     return receipt
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('command',choices=['preflight','copy']);p.add_argument('--request',required=True);p.add_argument('--out',required=True);p.add_argument('--log');p.add_argument('--pv-migrate',default='pv-migrate')
+    p=argparse.ArgumentParser();p.add_argument('command',choices=['preflight','copy','restore-pod-security']);p.add_argument('--request');p.add_argument('--journal');p.add_argument('--out',required=True);p.add_argument('--log');p.add_argument('--pv-migrate',default='pv-migrate')
     a=p.parse_args()
     signal.signal(signal.SIGTERM,lambda *_:STOP.append(1))
+    if a.command=='restore-pod-security':
+        if not a.journal:p.error('--journal is required')
+        results=restore_pod_security(a.journal)
+        with open(a.out,'w') as f:json.dump({'kind':'PodSecurityRestore','results':results},f)
+        return 0 if all(x['restored'] for x in results) else 1
+    if not a.request:p.error('--request is required')
     try:r=json.loads(Path(a.request).read_text())
     except (OSError,ValueError):r={}
     if a.command=='copy' and not a.log:p.error('--log is required for copy')
-    receipt=execute(a.command,r,a.log,a.pv_migrate)
+    receipt=execute(a.command,r,a.log,a.pv_migrate,a.journal)
     tmp=a.out+'.tmp'
     with open(tmp,'w') as f:json.dump(receipt,f,indent=1)
     os.replace(tmp,a.out)

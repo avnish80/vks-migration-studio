@@ -16,7 +16,7 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
   const [copy, setCopy] = useState<Copy | null>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [nonRoot, setNonRoot] = useState(false);
+  const [mode, setMode] = useState<'root' | 'relax' | 'nonRoot'>('root');
   const [strategy, setStrategy] = useState('loadbalancer');
   const [confirm, setConfirm] = useState('');
   const [stopped, setStopped] = useState(false);
@@ -64,17 +64,22 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
         <>
           {copy?.state === 'Copied' && <p><span className="badge method-fcd-adoption">Copied</span> <span className="hint">{formatTime(copy.updatedAt)} · the data is not validated: compare it before starting the application on the target.</span></p>}
           <p className="hint">Copies the files to a claim of the same name on the target with pv-migrate (rsync over SSH, pushed from the source). The source claim is mounted read-only and never changed.</p>
-          <label className="check"><input type="checkbox" checked={nonRoot} onChange={e => setNonRoot(e.target.checked)} /> Run without root (needed where the namespace enforces the restricted Pod Security Standard; file ownership and modes are then not preserved, and files only their owner can read are not copied)</label>
+          <fieldset>
+            <legend>How the copy Pods run</legend>
+            <label className="check"><input type="radio" name="copy-mode" checked={mode === 'root'} onChange={() => setMode('root')} /> As root. Keeps ownership and modes; the namespaces must already allow it (Pod Security baseline or privileged)</label>
+            <label className="check"><input type="radio" name="copy-mode" checked={mode === 'relax'} onChange={() => setMode('relax')} /> As root, and relax Pod Security for the copy. The engine sets both namespaces (source and target) to baseline while each copy runs, then puts back what was there. During that time root Pods can be started in them. The data logins must be created with --allow-pod-security</label>
+            <label className="check"><input type="radio" name="copy-mode" checked={mode === 'nonRoot'} onChange={() => setMode('nonRoot')} /> Without root. Nothing is relaxed, but ownership and modes are not preserved, and files only their owner can read are not copied</label>
+          </fieldset>
           <label htmlFor="copy-strategy">How the source reaches the target</label>
           <select id="copy-strategy" value={strategy} onChange={e => setStrategy(e.target.value)}>
             <option value="loadbalancer">Load balancer on the target (recommended)</option>
             <option value="nodeport">Node port on the target</option>
           </select>
-          <div className="actions"><button className="btn" type="button" disabled={busy} onClick={() => void act(`/api/projects/${projectId}/copies`, { claimId: row.id, nonRoot, strategy })}>{copy?.state === 'Copied' ? 'Prepare another copy' : 'Prepare copy'}</button></div>
+          <div className="actions"><button className="btn" type="button" disabled={busy} onClick={() => void act(`/api/projects/${projectId}/copies`, { claimId: row.id, nonRoot: mode === 'nonRoot', relaxPodSecurity: mode === 'relax', strategy })}>{copy?.state === 'Copied' ? 'Prepare another copy' : 'Prepare copy'}</button></div>
         </>
       ) : (
         <>
-          <p><span className={`badge ${copy.state.endsWith('Failed') ? 'method-velero-kopia' : ''}`}>{STATE_LABEL[copy.state] ?? copy.state}</span> <span className="hint">to class {copy.targetClass}{copy.options.nonRoot ? ' · without root' : ''} · {copy.options.strategy === 'nodeport' ? 'node port' : 'load balancer'}{copy.seededAt ? ` · last first copy ${formatTime(copy.seededAt)}` : ''}</span></p>
+          <p><span className={`badge ${copy.state.endsWith('Failed') ? 'method-velero-kopia' : ''}`}>{STATE_LABEL[copy.state] ?? copy.state}</span> <span className="hint">to class {copy.targetClass}{copy.options.nonRoot ? ' · without root' : copy.options.relaxPodSecurity ? ' · as root, Pod Security relaxed for the copy' : ' · as root'} · {copy.options.strategy === 'nodeport' ? 'node port' : 'load balancer'}{copy.seededAt ? ` · last first copy ${formatTime(copy.seededAt)}` : ''}</span></p>
           {copy.detail && <div className="alert warn" role="status">{copy.detail}</div>}
           {missing.length > 0 && (
             <div className="alert warn">
@@ -104,6 +109,7 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
               <summary>Attempts ({copy.history.length})</summary>
               <ul className="plain">{copy.history.map(h => (
                 <li key={h.n} className="hint">#{h.n} {h.phase === 'seed' ? 'copy' : 'final copy'} · {h.status}{h.seconds !== null ? ` · ${h.seconds} s` : ''} · {formatTime(h.startedAt)}{h.targetCreated ? ' · created the target claim' : ''}{h.phase === 'final' && h.status === 'Passed' ? (h.deletedExtraneous ? ' · removed target files that no longer exist on the source' : ' · files that exist only on the target were kept') : ''}{h.reason ? ` · ${h.reason}` : ''}
+                  {(h.podSecurity ?? []).map((p, i) => <div key={i} className={p.restored ? undefined : 'text-danger'}>Pod Security on {p.namespace} ({p.side}): {p.from ?? 'no level'} → {p.to} for the copy, {p.restored ? 'put back' : `NOT put back. ${p.note ?? ''}`}</div>)}
                   {(h.checks ?? []).length > 0 && <ul className="plain">{(h.checks ?? []).map((c, i) => <li key={i}>{c.ok ? '✓' : '✗'} {c.name}{c.detail ? `: ${c.detail}` : ''}</li>)}</ul>}</li>
               ))}</ul>
               {copy.log.length > 0 && <pre className="code" aria-label="Copy log">{copy.log.join('\n')}</pre>}
