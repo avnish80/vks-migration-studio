@@ -210,7 +210,7 @@ describe('stateful data', () => {
   it('creates a suggested group, and keeps a one-namespace group to its namespace', async () => {
     window.history.replaceState(null, '', '/estate?project=p1');
     const w = (namespace: string, name: string) => ({ id: `${namespace}-${name}`, resource: `${namespace}/Deployment/${name}`, kind: 'Deployment', namespace, name, state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null });
-    const member = (resource: string) => { const [namespace, kind, name] = resource.split('/'); return { resource, namespace, kind, name, present: true, workloadId: null, state: 'Assessed', blockers: 0, reviews: 0 }; };
+    const member = (resource: string) => { const [namespace, kind, name] = resource.split('/'); return { resource, namespace, kind, name, present: true, workloadId: null, state: 'Assessed', blockers: 0, reviews: 0, plan: null, run: null }; };
     let groups: Record<string, unknown>[] = [];
     const sent: { method: string; body: Record<string, unknown> }[] = [];
     const view = (id: string, b: Record<string, unknown>) => { const members = (b.members as string[]).map(member); return { id, name: b.name, scope: b.scope, namespace: b.namespace ?? null, namespaces: [...new Set(members.map(m => m.namespace))].sort(), members,

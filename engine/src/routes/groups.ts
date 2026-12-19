@@ -8,6 +8,8 @@ import { record } from '../audit.js';
 import { CopyError, dataContext } from '../copy.js';
 import { lastActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
 import type { JobRunner } from '../jobs.js';
+import { PilotError } from '../pilot.js';
+import { groupPilotStep, pilotMembers, type PilotStep } from '../groupPilots.js';
 import { listContexts } from '../kube.js';
 import { effectivePlatform } from '../platform.js';
 
@@ -33,12 +35,13 @@ const bodySchema = { type: 'object', additionalProperties: false, required: ['na
 
 class GroupError extends Error { constructor(public status: number, message: string) { super(message); } }
 const fail = (reply: FastifyReply, e: unknown) => {
+  if (e instanceof PilotError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
   if (e instanceof CopyError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
   if (e instanceof GroupError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
   throw e;
 };
 
-export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config, copyJobs: JobRunner): void {
+export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config, copyJobs: JobRunner, jobs: JobRunner): void {
   const groups = core.modules.groups as GroupsCore;
   const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: MoverRow[] } };
 
@@ -89,16 +92,20 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     } catch { /* kubeconfig unreadable: logins are shown as unknown */ }
 
     const actions = await lastActions(db, p.id);
+    const pilots = new Map<string, Awaited<ReturnType<typeof pilotMembers>>>();
+    for (const g of rows) pilots.set(g.id, await pilotMembers(db, g));
     const grouped = new Set(memberRows.map(m => m.resource_id));
     const applications = workloads.filter(w => w.state !== 'NotInLatestSnapshot' && effectivePlatform(w.platform, w.platform_override) === null);
     return {
       ungrouped: applications.filter(w => !grouped.has(w.resource_id)).length,
       applications: applications.length,
       items: rows.map(g => {
+        const piloting = new Map((pilots.get(g.id) ?? []).map(x => [x.resource, x]));
         const members = memberRows.filter(m => m.group_id === g.id).map(m => {
-          const w = byResource.get(m.resource_id);
+          const w = byResource.get(m.resource_id), pm = piloting.get(m.resource_id);
           const [namespace = '', kind = '', ...rest] = m.resource_id.split('/');
-          return { resource: m.resource_id, namespace, kind, name: rest.join('/'), present: !!w && w.state !== 'NotInLatestSnapshot', workloadId: w?.id ?? null, state: w?.state ?? null, blockers: w?.blockers ?? 0, reviews: w?.reviews ?? 0 };
+          return { resource: m.resource_id, namespace, kind, name: rest.join('/'), present: !!w && w.state !== 'NotInLatestSnapshot', workloadId: w?.id ?? null, state: w?.state ?? null, blockers: w?.blockers ?? 0, reviews: w?.reviews ?? 0,
+            plan: pm?.plan ? { id: pm.plan.id, blockers: pm.plan.blockers } : null, run: pm?.run ? { id: pm.run.id, state: pm.run.state } : null };
         });
         const ids = new Set(members.map(m => m.resource));
         const mine = volumes.filter(v => v.consumers.some(c => ids.has(c) || ids.has(`${v.namespace}/${c}`)));
@@ -113,6 +120,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
             blocked: members.filter(m => m.blockers > 0).length, review: members.filter(m => m.blockers === 0 && m.reviews > 0).length,
             states: members.reduce<Record<string, number>>((acc, m) => { const k = m.state ?? 'Not in the inventory'; acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
           },
+          pilots: members.filter(m => m.present).reduce<Record<string, number>>((acc, m) => { const k = m.run?.state ?? (m.plan ? (m.plan.blockers ? 'Plan blocked' : 'Planned') : 'No plan'); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
           volumes: {
             count: mine.length, gib: Math.round(mine.reduce((n, v) => n + (v.gib ?? 0), 0) * 10) / 10, decided: mine.filter(v => decided.has(v.id)).length,
             byMethod: count(v => v.method), copies: count(v => copyState.get(v.id) ?? 'No copy'),
@@ -180,6 +188,17 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
 
   const group = (gid: string) => db.selectFrom('groups').select(['id', 'project_id', 'name']).where('id', '=', gid).executeTakeFirst();
   const noGroup = (reply: FastifyReply) => reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
+
+  /** The same pilot step for every workload of the group that is ready for it. */
+  for (const step of ['plan', 'validate', 'deploy', 'inspect', 'cleanup'] as const) {
+    app.post<{ Params: { gid: string }; Body: { acknowledgePrerequisites?: boolean; confirmGroup?: string; acknowledgeExternalState?: boolean } }>(`/api/groups/:gid/pilots/${step}`, {
+      schema: { body: { type: 'object', additionalProperties: false, properties: { acknowledgePrerequisites: { type: 'boolean' }, confirmGroup: { type: 'string', maxLength: 80 }, acknowledgeExternalState: { type: 'boolean' } } } },
+    }, async (request, reply) => {
+      const g = await group(request.params.gid); if (!g) return noGroup(reply);
+      try { return reply.code(202).send(await groupPilotStep(db, core, config, jobs, g, step as PilotStep, request.body ?? {})); }
+      catch (e) { return fail(reply, e); }
+    });
+  }
 
   /** Prepare a copy for every claim of the group that has a direct-copy decision and none yet. */
   app.post<{ Params: { gid: string }; Body: { nonRoot?: boolean; relaxPodSecurity?: boolean; strategy?: 'loadbalancer' | 'nodeport' } }>('/api/groups/:gid/copies/prepare', {
