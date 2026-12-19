@@ -51,7 +51,7 @@ spec:
       containers:
         - name: writer
           image: busybox:1.36
-          command: [sh, -c, "mkdir -p /data/dir && echo one > /data/first.txt && echo old > /data/gone.txt && echo nested > /data/dir/n.txt && sleep 86400"]
+          command: [sh, -c, "mkdir -p /data/dir && echo one > /data/first.txt && echo old > /data/gone.txt && echo nested > /data/dir/n.txt && mkdir -m 700 /data/lost+found && sleep 86400"]
           volumeMounts: [{ name: d, mountPath: /data }]
       volumes: [{ name: d, persistentVolumeClaim: { claimName: data } }]
 YAML
@@ -127,4 +127,9 @@ files=$(target_files); echo "$files"
 # The source is untouched: same claim, still Bound, the Deployment still there at zero.
 [ "$(kubectl --context kind-source -n app get pvc data -o jsonpath='{.status.phase}')" = Bound ] || { echo "source claim is not Bound"; exit 1; }
 api GET "/copies/$copy" | py '[print(h["n"], h["phase"], h["status"], h.get("seconds")) for h in reversed(d["history"])]'
+
+echo "== A second copy without root: the root-only lost+found on the source must not fail it"
+copy=$(api POST "/projects/$pid/copies" -d "{\"claimId\":\"$claim\",\"strategy\":\"nodeport\",\"nonRoot\":true}" | py 'print(d["id"])')
+api POST "/copies/$copy/seed" -d '{}' >/dev/null
+expect_copy "$copy" Seeded
 echo "Volume copy end to end: OK"

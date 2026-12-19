@@ -88,6 +88,7 @@ assert args[:12]==['--source','data','--source-context','src','--source-namespac
 assert '--rsync-push' in args and args[args.index('--strategies')+1]=='loadbalancer' and args[args.index('--id')+1]=='c0123abcd0000-1'
 assert '--dest-delete-extraneous-files' not in args and '--ignore-mounted' not in args and '--non-root' not in args and '--source-mount-read-write' not in args
 assert r['logTail'][-1]=='copying'
+assert args[args.index('--rsync-extra-args')+1]=='--exclude=/lost+found'
 
 # A live source: a seed copy reads it in place; a final copy refuses.
 live=changed(src__pods={'app':[pod('web-0','data'),pod('old','data','Succeeded'),pod('other','x')]})
@@ -136,6 +137,7 @@ refused(r,'Pods on the target');assert r['seconds']>=2.5,r
 strict=changed(dst__namespaces={'kube-system':ns('kube-system','T'),'app':ns('app','ns-t','restricted')})
 refused(run('copy',state=strict)[0],'Run without root')
 r,args,_=run('copy',req(nonRoot=True),strict)
+assert args[args.index('--rsync-extra-args')+1]=='--exclude=/lost+found --no-perms'
 assert r['status']=='Passed' and '--non-root' in args and args[args.index('--non-root')+2].endswith('pv-migrate-restricted-values.yaml') and os.path.isfile(args[args.index('--non-root')+2])
 
 # Leftovers of an interrupted attempt of this copy stop the next one; other copies' releases do not.
