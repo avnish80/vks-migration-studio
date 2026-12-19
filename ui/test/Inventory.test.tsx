@@ -234,10 +234,10 @@ describe('stateful data', () => {
 
     fireEvent.click(screen.getByLabelText('Edit group shop'));
     // One namespace: only that namespace's workloads are offered.
-    expect(screen.getByLabelText(/shop\/cart/)).toBeTruthy();
-    expect(screen.queryByLabelText(/shop-db\/pg/)).toBeNull();
+    expect(screen.getByLabelText(/^shop\/cart Deployment/)).toBeTruthy();
+    expect(screen.queryByLabelText(/^shop-db\/pg Deployment/)).toBeNull();
     fireEvent.click(screen.getByLabelText('Several namespaces'));
-    fireEvent.click(screen.getByLabelText(/shop-db\/pg/));
+    fireEvent.click(screen.getByLabelText(/^shop-db\/pg Deployment/));
     // Back to one namespace with a member outside it: saving is held until it is removed.
     fireEvent.click(screen.getByLabelText('One namespace'));
     expect(screen.getByText(/1 member is outside namespace shop/)).toBeTruthy();
