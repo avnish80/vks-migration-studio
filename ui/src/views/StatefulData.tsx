@@ -65,7 +65,7 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
 
   return (
     <details className="card" open>
-      <summary><strong>Stateful data</strong> <span className="hint">{plan.rows.length} volume{plan.rows.length > 1 ? 's' : ''} · {decided} with a decision · planning only, nothing is copied</span></summary>
+      <summary><strong>Stateful data</strong> <span className="hint">{plan.rows.length} volume{plan.rows.length > 1 ? 's' : ''} · {decided} with a decision · a copy runs only when you start it</span></summary>
       <div className="tiles">
         {Object.entries(plan.totals).filter(([, t]) => t.volumes > 0).map(([m, t]) => (
           <div key={m} className="tile"><div className="k">{METHOD_LABEL[m] ?? m}</div><div className="v">{t.volumes}</div><div className="hint">{t.gib} GiB</div></div>

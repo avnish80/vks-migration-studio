@@ -199,7 +199,13 @@ def migrate_args(r,facts,delete_extraneous):
           '--helm-timeout',r.get('helmTimeout','5m'),'--loadbalancer-timeout',r.get('loadBalancerTimeout','5m')]
     if facts['live']:args.append('--ignore-mounted')
     if delete_extraneous:args.append('--dest-delete-extraneous-files')
-    if r.get('nonRoot'):args+=['--non-root','--helm-values',str(RESTRICTED_VALUES)]
+    # A filesystem's own lost+found (ext4, as on vSphere volumes) is not application data, and only root can
+    # read it: without this a non-root copy ends with rsync exit code 23. Excluded paths are never deleted on
+    # the target either. --no-perms is repeated here because this flag replaces the values file's extra arguments.
+    extra=['--exclude=/lost+found']
+    if r.get('nonRoot'):
+        args+=['--non-root','--helm-values',str(RESTRICTED_VALUES)];extra.append('--no-perms')
+    args+=['--rsync-extra-args',' '.join(extra)]
     for f in r.get('valuesFiles') or []:args+=['--helm-values',f]
     return args
 
@@ -247,7 +253,7 @@ def execute(command,r,log,binary):
         receipt['exitCode']=code
         if why=='stopped':receipt['reason']='The engine was stopped during the copy, and the copy was stopped with it. Run it again; files already copied are not copied twice.'
         elif why:receipt['reason']='The copy did not finish in the time allowed and was stopped. If it could not remove its temporary objects, the next attempt names them.'
-        elif code!=0:receipt['reason']='pv-migrate reported a failure. See the log.'
+        elif code!=0:receipt['reason']='pv-migrate reported a failure. See the log.'+(' Without root, rsync exit code 23 usually means files or folders on the source that only their owner can read.' if r.get('nonRoot') else '')
         else:
             # The copy only counts if both claims are still the ones that were checked.
             src=r['source'];dst=r['target']

@@ -64,7 +64,7 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
         <>
           {copy?.state === 'Copied' && <p><span className="badge method-fcd-adoption">Copied</span> <span className="hint">{formatTime(copy.updatedAt)} · the data is not validated: compare it before starting the application on the target.</span></p>}
           <p className="hint">Copies the files to a claim of the same name on the target with pv-migrate (rsync over SSH, pushed from the source). The source claim is mounted read-only and never changed.</p>
-          <label className="check"><input type="checkbox" checked={nonRoot} onChange={e => setNonRoot(e.target.checked)} /> Run without root (needed where the namespace enforces the restricted Pod Security Standard; file ownership and modes are then not preserved)</label>
+          <label className="check"><input type="checkbox" checked={nonRoot} onChange={e => setNonRoot(e.target.checked)} /> Run without root (needed where the namespace enforces the restricted Pod Security Standard; file ownership and modes are then not preserved, and files only their owner can read are not copied)</label>
           <label htmlFor="copy-strategy">How the source reaches the target</label>
           <select id="copy-strategy" value={strategy} onChange={e => setStrategy(e.target.value)}>
             <option value="loadbalancer">Load balancer on the target (recommended)</option>
