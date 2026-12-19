@@ -14,6 +14,7 @@ import { pilotRoutes } from './routes/pilots.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { storageRoutes } from './routes/storage.js';
 import { copyRoutes } from './routes/copies.js';
+import { groupRoutes } from './routes/groups.js';
 import type { JobRunner } from './jobs.js';
 
 declare module 'fastify' {
@@ -104,6 +105,7 @@ export async function buildApp({ config, db, core, token, jobs, copyJobs, logger
   metricsRoutes(app, db);
   storageRoutes(app, db, core);
   copyRoutes(app, db, core, config, copyJobs);
+  groupRoutes(app, db, core, config);
 
   const uiBuilt = fs.existsSync(config.uiDir) && fs.existsSync(`${config.uiDir}/index.html`);
   if (uiBuilt) await app.register(fastifyStatic, { root: config.uiDir, wildcard: false, index: ['index.html'] });

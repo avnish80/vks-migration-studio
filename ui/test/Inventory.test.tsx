@@ -8,7 +8,9 @@ function mockApi(routes: Record<string, (init?: RequestInit) => Reply>) {
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     calls.push({ url, init });
     const key = `${init?.method ?? 'GET'} ${url}`;
-    const handler = routes[key] ?? (url === '/api/version' ? () => ({ status: 200, body: { version: 't', coreModules: [] } }) : undefined);
+    const handler = routes[key] ?? (url === '/api/version' ? () => ({ status: 200, body: { version: 't', coreModules: [] } })
+      : key.startsWith('GET ') && url.endsWith('/groups') ? () => ({ status: 200, body: { ungrouped: 0, applications: 0, items: [] } })
+      : key.startsWith('GET ') && url.endsWith('/groups/suggestions') ? () => ({ status: 200, body: { items: [] } }) : undefined);
     const { status, body } = handler ? handler(init) : { status: 404, body: { message: `no mock for ${key}` } };
     return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   }));
@@ -203,6 +205,47 @@ describe('stateful data', () => {
     await waitFor(() => expect(saved).toMatchObject({ owner: 'db team', strategy: 'Application replication', targetClass: 'vsan' }));
     expect(JSON.parse(String(calls.find(c => c.init?.method === 'PUT')!.init!.body)).claimId).toBe('app/PersistentVolumeClaim/pg-data');
     expect(await screen.findByText('Plan incomplete')).toBeTruthy();
+  });
+
+  it('creates a suggested group, and keeps a one-namespace group to its namespace', async () => {
+    window.history.replaceState(null, '', '/estate?project=p1');
+    const w = (namespace: string, name: string) => ({ id: `${namespace}-${name}`, resource: `${namespace}/Deployment/${name}`, kind: 'Deployment', namespace, name, state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null });
+    const member = (resource: string) => { const [namespace, kind, name] = resource.split('/'); return { resource, namespace, kind, name, present: true, workloadId: null, state: 'Assessed', blockers: 0, reviews: 0 }; };
+    let groups: Record<string, unknown>[] = [];
+    const sent: { method: string; body: Record<string, unknown> }[] = [];
+    const view = (id: string, b: Record<string, unknown>) => { const members = (b.members as string[]).map(member); return { id, name: b.name, scope: b.scope, namespace: b.namespace ?? null, namespaces: [...new Set(members.map(m => m.namespace))].sort(), members,
+      summary: { workloads: members.length, missing: 0, blocked: 0, review: 0, states: {} }, volumes: { count: 0, gib: 0, decided: 0, byMethod: {}, copies: {}, items: [] }, logins: [] }; };
+    mockApi({
+      'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
+      'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/snapshots': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [w('shop', 'web'), w('shop', 'cart'), w('shop-db', 'pg')] } }),
+      'GET /api/projects/p1/groups': () => ({ status: 200, body: { ungrouped: 3 - groups.reduce((n, g) => n + (g.members as unknown[]).length, 0), applications: 3, items: groups } }),
+      'GET /api/projects/p1/groups/suggestions': () => ({ status: 200, body: { items: groups.length ? [] : [{ name: 'shop', scope: 'namespace', namespace: 'shop', namespaces: ['shop'], members: ['shop/Deployment/web'], reason: 'Everything else in namespace shop' }] } }),
+      'POST /api/projects/p1/groups': init => { const body = JSON.parse(String(init?.body)); sent.push({ method: 'POST', body }); groups = [view('g1', body)]; return { status: 201, body: { id: 'g1' } }; },
+      'PUT /api/groups/g1': init => { const body = JSON.parse(String(init?.body)); sent.push({ method: 'PUT', body }); groups = [view('g1', body)]; return { status: 200, body: { id: 'g1' } }; },
+    });
+    render(<App />);
+    expect(await screen.findByText(/3 of 3 applications not in a group/)).toBeTruthy();
+    fireEvent.click(await screen.findByLabelText('Create group shop'));
+    expect(await screen.findByText('One namespace: shop')).toBeTruthy();
+    expect(sent[0]).toEqual({ method: 'POST', body: { name: 'shop', scope: 'namespace', namespace: 'shop', members: ['shop/Deployment/web'] } });
+
+    fireEvent.click(screen.getByLabelText('Edit group shop'));
+    // One namespace: only that namespace's workloads are offered.
+    expect(screen.getByLabelText(/^shop\/cart Deployment/)).toBeTruthy();
+    expect(screen.queryByLabelText(/^shop-db\/pg Deployment/)).toBeNull();
+    fireEvent.click(screen.getByLabelText('Several namespaces'));
+    fireEvent.click(screen.getByLabelText(/^shop-db\/pg Deployment/));
+    // Back to one namespace with a member outside it: saving is held until it is removed.
+    fireEvent.click(screen.getByLabelText('One namespace'));
+    expect(screen.getByText(/1 member is outside namespace shop/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Save group' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText('Several namespaces'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save group' }));
+    expect(await screen.findByText('Several namespaces: shop, shop-db')).toBeTruthy();
+    expect(sent[1]).toEqual({ method: 'PUT', body: { name: 'shop', scope: 'multi', namespace: null, members: ['shop/Deployment/web', 'shop-db/Deployment/pg'] } });
   });
 
   it('prepares a copy, runs it, and asks for the claim before the final copy', async () => {

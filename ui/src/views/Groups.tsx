@@ -1,0 +1,150 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
+
+const METHOD_LABEL: Record<string, string> = { 'app-replication': 'application replication', 'fcd-adoption': 'zero-copy', 'vmotion-adoption': 'vMotion + adoption', 'rsync-copy': 'direct copy', 'velero-kopia': 'Velero' };
+const scopeText = (g: { scope: string; namespace: string | null; namespaces: string[] }) =>
+  g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
+const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
+
+interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; namespace: string; members: Set<string> }
+
+/**
+ * Application groups: workloads planned and migrated together, kept to one namespace or spanning
+ * several. Planning only: a group changes nothing on a cluster.
+ */
+export function Groups({ projectId, snapshotId, applications }: { projectId: string; snapshotId: string | null; applications: Workload[] }) {
+  const [list, setList] = useState<GroupList>();
+  const [suggestions, setSuggestions] = useState<GroupSuggestion[]>([]);
+  const [draft, setDraft] = useState<Draft>();
+  const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const [l, s] = await Promise.all([api<GroupList>(`/api/projects/${projectId}/groups`), api<{ items: GroupSuggestion[] }>(`/api/projects/${projectId}/groups/suggestions`)]);
+      if (alive.current) { setList(l); setSuggestions(s.items); }
+    } catch (e) { if (alive.current) setError(e instanceof Error ? e.message : 'Could not load the groups.'); }
+  }, [projectId]);
+  useEffect(() => { void load(); }, [load, snapshotId]);
+
+  const run = async (work: () => Promise<unknown>, done?: () => void) => {
+    setBusy(true); setError(undefined);
+    try { await work(); done?.(); await load(); }
+    catch (e) { setError(e instanceof Error ? e.message : 'The request failed.'); }
+    finally { if (alive.current) setBusy(false); }
+  };
+  const create = (s: { name: string; scope: string; namespace: string | null; members: string[] }) =>
+    api(`/api/projects/${projectId}/groups`, { method: 'POST', body: JSON.stringify({ name: s.name, scope: s.scope, namespace: s.namespace, members: s.members }) });
+  const save = (d: Draft) => {
+    const body = JSON.stringify({ name: d.name, scope: d.scope, namespace: d.scope === 'namespace' ? d.namespace || null : null, members: [...d.members] });
+    return d.id ? api(`/api/groups/${d.id}`, { method: 'PUT', body }) : api(`/api/projects/${projectId}/groups`, { method: 'POST', body });
+  };
+
+  if (!list) return error ? <p className="hint">Application groups unavailable: {error}</p> : null;
+  if (applications.length === 0 && list.items.length === 0) return null;
+  const namespaces = [...new Set(applications.map(w => w.namespace))].sort();
+  const owner = new Map<string, AppGroup>();
+  for (const g of list.items) for (const m of g.members) owner.set(m.resource, g);
+  const edit = (g?: AppGroup) => setDraft(g
+    ? { id: g.id, name: g.name, scope: g.scope, namespace: g.namespace ?? g.namespaces[0] ?? namespaces[0] ?? '', members: new Set(g.members.map(m => m.resource)) }
+    : { name: '', scope: 'namespace', namespace: namespaces[0] ?? '', members: new Set() });
+  const editing = draft?.id ? list.items.find(g => g.id === draft.id) : undefined;
+  // In a one-namespace group only that namespace's workloads can be chosen; members outside it stay listed so they can be removed.
+  const choices = draft ? applications.filter(w => draft.scope === 'multi' || w.namespace === draft.namespace || draft.members.has(w.resource)) : [];
+  const outside = draft && draft.scope === 'namespace' ? [...draft.members].filter(m => m.split('/')[0] !== draft.namespace) : [];
+  const toggle = (resource: string) => setDraft(d => { if (!d) return d; const members = new Set(d.members); if (members.has(resource)) members.delete(resource); else members.add(resource); return { ...d, members }; });
+
+  return (
+    <details className="card" open>
+      <summary><strong>Application groups</strong> <span className="hint">{list.items.length} group{list.items.length === 1 ? '' : 's'} · {list.ungrouped} of {list.applications} applications not in a group · planning only</span></summary>
+      {error && <div className="alert error" role="alert">{error}</div>}
+      {list.items.length > 0 && (
+        <table className="spaced">
+          <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Volumes</th><th>Copies</th><th></th></tr></thead>
+          <tbody>
+            {list.items.map(g => (
+              <tr key={g.id}>
+                <td><strong>{g.name}</strong></td>
+                <td>{scopeText(g)}</td>
+                <td>{g.summary.workloads}{g.summary.blocked ? <span className="text-danger"> · {g.summary.blocked} blocked</span> : ''}{g.summary.review ? ` · ${g.summary.review} to review` : ''}{g.summary.missing ? <span className="text-danger"> · {g.summary.missing} no longer in the inventory</span> : ''}</td>
+                <td>{g.volumes.count === 0 ? '—' : <>{g.volumes.count} · {g.volumes.gib} GiB<div className="hint">{g.volumes.decided} of {g.volumes.count} decided · {counts(g.volumes.byMethod, k => METHOD_LABEL[k] ?? k)}</div></>}</td>
+                <td>{g.volumes.count === 0 ? '—' : counts(g.volumes.copies, k => k === 'No copy' ? 'not started' : k)}</td>
+                <td><button className="link" type="button" aria-label={`Edit group ${g.name}`} onClick={() => edit(g)}>Edit</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {!draft && <div className="actions"><button className="btn" type="button" onClick={() => edit()}>New group</button></div>}
+
+      {!draft && suggestions.length > 0 && (
+        <>
+          <h3>Suggested groups</h3>
+          <p className="hint">From the part-of label, Helm releases and namespaces of the applications that are not in a group yet. Create one as it is, then edit it.</p>
+          <table>
+            <thead><tr><th>Name</th><th>Scope</th><th>Workloads</th><th>Why</th><th></th></tr></thead>
+            <tbody>
+              {suggestions.map(s => (
+                <tr key={s.name}>
+                  <td>{s.name}</td><td>{scopeText(s)}</td><td>{s.members.length}</td><td className="hint">{s.reason}</td>
+                  <td><button className="link" type="button" disabled={busy} aria-label={`Create group ${s.name}`} onClick={() => void run(() => create(s))}>Create</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {suggestions.length > 1 && <div className="actions"><button className="btn outline" type="button" disabled={busy} onClick={() => void run(async () => { for (const s of suggestions) await create(s); })}>Create all {suggestions.length}</button></div>}
+        </>
+      )}
+
+      {draft && (
+        <form onSubmit={e => { e.preventDefault(); void run(() => save(draft), () => setDraft(undefined)); }}>
+          <h3>{draft.id ? `Edit group ${editing?.name ?? ''}` : 'New group'}</h3>
+          <label htmlFor="group-name">Name</label>
+          <input id="group-name" value={draft.name} maxLength={80} onChange={e => setDraft({ ...draft, name: e.target.value })} />
+          <fieldset>
+            <legend>Scope</legend>
+            <label className="check"><input type="radio" name="group-scope" checked={draft.scope === 'namespace'} onChange={() => setDraft({ ...draft, scope: 'namespace' })} /> One namespace</label>
+            <label className="check"><input type="radio" name="group-scope" checked={draft.scope === 'multi'} onChange={() => setDraft({ ...draft, scope: 'multi' })} /> Several namespaces</label>
+          </fieldset>
+          {draft.scope === 'namespace' && (
+            <>
+              <label htmlFor="group-namespace">Namespace</label>
+              <select id="group-namespace" value={draft.namespace} onChange={e => setDraft({ ...draft, namespace: e.target.value })}>
+                {namespaces.map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </>
+          )}
+          {outside.length > 0 && <div className="alert warn" role="status">{outside.length} member{outside.length > 1 ? 's are' : ' is'} outside namespace {draft.namespace}. Untick {outside.length > 1 ? 'them' : 'it'}, or choose Several namespaces.</div>}
+          <fieldset>
+            <legend>Workloads ({draft.members.size} chosen)</legend>
+            {choices.length === 0 && <p className="hint">No applications in this namespace.</p>}
+            {choices.map(w => {
+              const other = owner.get(w.resource), taken = !!other && other.id !== draft.id;
+              return <label key={w.resource} className="check"><input type="checkbox" disabled={taken} checked={draft.members.has(w.resource)} onChange={() => toggle(w.resource)} /> {w.namespace}/{w.name} <span className="hint">{w.kind}{taken ? ` · in group ${other.name}` : ''}</span></label>;
+            })}
+            {editing?.members.filter(m => !m.present && draft.members.has(m.resource)).map(m => (
+              <label key={m.resource} className="check"><input type="checkbox" checked onChange={() => toggle(m.resource)} /> {m.namespace}/{m.name} <span className="text-danger">no longer in the inventory</span></label>
+            ))}
+          </fieldset>
+          {editing && editing.volumes.items.length > 0 && (
+            <>
+              <h3>Volumes of this group</h3>
+              <ul className="plain">{editing.volumes.items.map(v => <li key={v.id}>{v.namespace}/{v.name} <span className="hint">{v.gib ?? '?'} GiB · {METHOD_LABEL[v.method] ?? v.method}{v.decided ? ' · decided' : ' · no decision'}{v.copy ? ` · copy: ${v.copy}` : ''}</span></li>)}</ul>
+              {editing.logins.some(l => l.present === false) && (
+                <div className="alert warn"><p>Data logins still to create for copies (one per namespace and side):</p>
+                  <ul className="plain">{editing.logins.filter(l => l.present === false).map(l => <li key={`${l.namespace}/${l.side}`}><code>{l.command}</code></li>)}</ul></div>
+              )}
+            </>
+          )}
+          <div className="actions">
+            <button className="btn" type="submit" disabled={busy || !draft.name.trim() || outside.length > 0}>{draft.id ? 'Save group' : 'Create group'}</button>
+            <button className="btn outline" type="button" onClick={() => setDraft(undefined)}>Cancel</button>
+            {draft.id && <button className="btn outline" type="button" disabled={busy} onClick={() => { if (window.confirm('Delete this group? Its workloads, decisions and copies stay as they are.')) void run(() => api(`/api/groups/${draft.id}`, { method: 'DELETE' }), () => setDraft(undefined)); }}>Delete group</button>}
+          </div>
+        </form>
+      )}
+    </details>
+  );
+}

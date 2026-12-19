@@ -1,0 +1,188 @@
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { Config } from '../config.js';
+import type { Core } from '../core.js';
+import type { DB } from '../db/index.js';
+import { getBlob } from '../blobs.js';
+import { record } from '../audit.js';
+import { dataContext } from '../copy.js';
+import { listContexts } from '../kube.js';
+import { effectivePlatform } from '../platform.js';
+
+/*
+ * Application groups: workloads that are planned and migrated together. A group is kept to one
+ * namespace or may span several; a workload belongs to at most one group. Planning only: nothing
+ * here touches a cluster.
+ */
+
+interface GroupsCore {
+  suggest: (raw: unknown, allowed?: string[]) => { name: string; scope: string; namespace: string | null; namespaces: string[]; members: string[]; reason: string }[];
+  check: (group: { name: string; scope: string; namespace?: string | null }, members: string[]) => string[];
+  namespaceOf: (id: string) => string;
+}
+interface MoverRow { id: string; kind: string; namespace: string; name: string; gib: number | null; method: string; consumers: string[] }
+interface Body { name: string; scope: 'namespace' | 'multi'; namespace?: string | null; members?: string[] }
+
+const bodySchema = { type: 'object', additionalProperties: false, required: ['name', 'scope'], properties: {
+  name: { type: 'string', minLength: 1, maxLength: 80 }, scope: { type: 'string', enum: ['namespace', 'multi'] },
+  namespace: { anyOf: [{ type: 'string', minLength: 1, maxLength: 63 }, { type: 'null' }] },
+  members: { type: 'array', maxItems: 5000, items: { type: 'string', minLength: 1, maxLength: 600 } },
+} } as const;
+
+class GroupError extends Error { constructor(public status: number, message: string) { super(message); } }
+const fail = (reply: FastifyReply, e: unknown) => {
+  if (e instanceof GroupError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
+  throw e;
+};
+
+export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config): void {
+  const groups = core.modules.groups as GroupsCore;
+  const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: MoverRow[] } };
+
+  const sourceInventory = async (projectId: string) => {
+    const s = await db.selectFrom('snapshots').select('blob_hash').where('project_id', '=', projectId).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+    return s ? getBlob(db, s.blob_hash) : null;
+  };
+
+  /** Checks a definition and that its members are known application workloads not in another group. */
+  async function validate(projectId: string, body: Body, groupId?: string): Promise<{ name: string; namespace: string | null; members: string[] }> {
+    const name = body.name.trim(), members = [...new Set(body.members ?? [])];
+    const namespace = body.scope === 'namespace' ? body.namespace ?? null : null;
+    const problems = groups.check({ name, scope: body.scope, namespace }, members);
+    if (problems.length) throw new GroupError(400, problems.join(' '));
+    const sameName = await db.selectFrom('groups').select('id').where('project_id', '=', projectId).where('name', '=', name).executeTakeFirst();
+    if (sameName && sameName.id !== groupId) throw new GroupError(409, `This project already has a group named "${name}".`);
+    if (members.length) {
+      const known = new Set((await db.selectFrom('workloads').select('resource_id').where('project_id', '=', projectId).execute()).map(w => w.resource_id));
+      const unknown = members.filter(m => !known.has(m));
+      if (unknown.length) throw new GroupError(400, `Not workloads of this project: ${unknown.slice(0, 5).join(', ')}.`);
+      const elsewhere = await db.selectFrom('group_members').innerJoin('groups', 'groups.id', 'group_members.group_id').select(['group_members.resource_id', 'groups.name', 'groups.id'])
+        .where('group_members.project_id', '=', projectId).where('group_members.resource_id', 'in', members).execute();
+      const taken = elsewhere.filter(e => e.id !== groupId);
+      if (taken.length) throw new GroupError(409, `Already in another group: ${taken.slice(0, 5).map(t => `${t.resource_id} (${t.name})`).join(', ')}. A workload belongs to one group.`);
+    }
+    return { name, namespace, members };
+  }
+
+  app.get<{ Params: { id: string } }>('/api/projects/:id/groups', async (request, reply) => {
+    const p = await db.selectFrom('projects').select(['id', 'source_cluster_id', 'target_cluster_id']).where('id', '=', request.params.id).executeTakeFirst();
+    if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    const rows = await db.selectFrom('groups').selectAll().where('project_id', '=', p.id).orderBy('name').execute();
+    const memberRows = await db.selectFrom('group_members').select(['group_id', 'resource_id']).where('project_id', '=', p.id).orderBy('resource_id').execute();
+    const workloads = await db.selectFrom('workloads').selectAll().where('project_id', '=', p.id).execute();
+    const byResource = new Map(workloads.map(w => [w.resource_id, w]));
+    const inventory = await sourceInventory(p.id);
+    const volumes = inventory ? mover.recommend(inventory, null, {}).rows.filter(r => r.kind === 'PersistentVolumeClaim') : [];
+    const decided = new Set((await db.selectFrom('storage_decisions').select('claim_id').where('project_id', '=', p.id).execute()).map(d => d.claim_id));
+    const copies = await db.selectFrom('copies').select(['claim_id', 'state']).where('project_id', '=', p.id).where('state', '!=', 'Discarded').orderBy('created_at').execute();
+    const copyState = new Map(copies.map(c => [c.claim_id, c.state]));
+    // Data logins are per namespace; which exist is read once.
+    let contexts: Set<string> | null = null, clusters: { source?: string; target?: string } = {};
+    try {
+      const ids = [p.source_cluster_id, p.target_cluster_id].filter((x): x is string => !!x);
+      const cl = ids.length ? await db.selectFrom('clusters').select(['id', 'context_name']).where('id', 'in', ids).execute() : [];
+      clusters = { source: cl.find(c => c.id === p.source_cluster_id)?.context_name, target: cl.find(c => c.id === p.target_cluster_id)?.context_name };
+      contexts = new Set((await listContexts(config)).map(c => c.name));
+    } catch { /* kubeconfig unreadable: logins are shown as unknown */ }
+
+    const grouped = new Set(memberRows.map(m => m.resource_id));
+    const applications = workloads.filter(w => w.state !== 'NotInLatestSnapshot' && effectivePlatform(w.platform, w.platform_override) === null);
+    return {
+      ungrouped: applications.filter(w => !grouped.has(w.resource_id)).length,
+      applications: applications.length,
+      items: rows.map(g => {
+        const members = memberRows.filter(m => m.group_id === g.id).map(m => {
+          const w = byResource.get(m.resource_id);
+          const [namespace = '', kind = '', ...rest] = m.resource_id.split('/');
+          return { resource: m.resource_id, namespace, kind, name: rest.join('/'), present: !!w && w.state !== 'NotInLatestSnapshot', workloadId: w?.id ?? null, state: w?.state ?? null, blockers: w?.blockers ?? 0, reviews: w?.reviews ?? 0 };
+        });
+        const ids = new Set(members.map(m => m.resource));
+        const mine = volumes.filter(v => v.consumers.some(c => ids.has(c) || ids.has(`${v.namespace}/${c}`)));
+        const namespaces = [...new Set(members.map(m => m.namespace))].sort();
+        const copyNamespaces = [...new Set(mine.map(v => v.namespace))].sort();
+        const count = (pick: (v: MoverRow) => string) => mine.reduce<Record<string, number>>((acc, v) => { const k = pick(v); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {});
+        return {
+          id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at,
+          members,
+          summary: {
+            workloads: members.length, missing: members.filter(m => !m.present).length,
+            blocked: members.filter(m => m.blockers > 0).length, review: members.filter(m => m.blockers === 0 && m.reviews > 0).length,
+            states: members.reduce<Record<string, number>>((acc, m) => { const k = m.state ?? 'Not in the inventory'; acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
+          },
+          volumes: {
+            count: mine.length, gib: Math.round(mine.reduce((n, v) => n + (v.gib ?? 0), 0) * 10) / 10, decided: mine.filter(v => decided.has(v.id)).length,
+            byMethod: count(v => v.method), copies: count(v => copyState.get(v.id) ?? 'No copy'),
+            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: v.method, decided: decided.has(v.id), copy: copyState.get(v.id) ?? null })),
+          },
+          logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
+            const cluster = clusters[side];
+            const context = cluster ? dataContext(cluster, ns) : null;
+            return { namespace: ns, side, context, present: context && contexts ? contexts.has(context) : null, command: cluster ? `scripts/data-kubeconfig.sh ${cluster} ${ns} ${side}` : null };
+          })),
+        };
+      }),
+    };
+  });
+
+  /** Proposed groups for application workloads that are not in a group yet. */
+  app.get<{ Params: { id: string } }>('/api/projects/:id/groups/suggestions', async (request, reply) => {
+    const p = await db.selectFrom('projects').select('id').where('id', '=', request.params.id).executeTakeFirst();
+    if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    const inventory = await sourceInventory(p.id);
+    if (!inventory) return { items: [] };
+    const workloads = await db.selectFrom('workloads').select(['resource_id', 'platform', 'platform_override']).where('project_id', '=', p.id).execute();
+    const grouped = new Set((await db.selectFrom('group_members').select('resource_id').where('project_id', '=', p.id).execute()).map(m => m.resource_id));
+    const allowed = workloads.filter(w => effectivePlatform(w.platform, w.platform_override) === null && !grouped.has(w.resource_id)).map(w => w.resource_id);
+    const names = new Set((await db.selectFrom('groups').select('name').where('project_id', '=', p.id).execute()).map(g => g.name));
+    return { items: groups.suggest(inventory, allowed).map(s => { let name = s.name; for (let n = 2; names.has(name); n++) name = `${s.name}-${n}`; names.add(name); return { ...s, name }; }) };
+  });
+
+  app.post<{ Params: { id: string }; Body: Body }>('/api/projects/:id/groups', { schema: { body: bodySchema } }, async (request, reply) => {
+    const p = await db.selectFrom('projects').select('id').where('id', '=', request.params.id).executeTakeFirst();
+    if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    try {
+      const v = await validate(p.id, request.body);
+      const id = crypto.randomUUID(), now = new Date().toISOString();
+      await db.transaction().execute(async trx => {
+        await trx.insertInto('groups').values({ id, project_id: p.id, name: v.name, scope: request.body.scope, namespace: v.namespace, created_at: now, updated_at: now }).execute();
+        if (v.members.length) await trx.insertInto('group_members').values(v.members.map(m => ({ group_id: id, project_id: p.id, resource_id: m }))).execute();
+      });
+      await record(db, 'group.created', `project/${p.id}`, { group: id, name: v.name, scope: request.body.scope, namespace: v.namespace, members: v.members.length });
+      return reply.code(201).send({ id });
+    } catch (e) {
+      if (e instanceof Error && /UNIQUE/i.test(e.message)) return reply.code(409).send({ error: 'Conflict', message: 'A workload was just added to another group, or the name was just taken. Reload and try again.' });
+      return fail(reply, e);
+    }
+  });
+
+  /** Replace a group's definition and members. */
+  app.put<{ Params: { gid: string }; Body: Body }>('/api/groups/:gid', { schema: { body: { ...bodySchema, required: ['name', 'scope', 'members'] } } }, async (request, reply) => {
+    const g = await db.selectFrom('groups').selectAll().where('id', '=', request.params.gid).executeTakeFirst();
+    if (!g) return reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
+    try {
+      const v = await validate(g.project_id, request.body, g.id);
+      await db.transaction().execute(async trx => {
+        await trx.updateTable('groups').set({ name: v.name, scope: request.body.scope, namespace: v.namespace, updated_at: new Date().toISOString() }).where('id', '=', g.id).execute();
+        await trx.deleteFrom('group_members').where('group_id', '=', g.id).execute();
+        if (v.members.length) await trx.insertInto('group_members').values(v.members.map(m => ({ group_id: g.id, project_id: g.project_id, resource_id: m }))).execute();
+      });
+      await record(db, 'group.updated', `project/${g.project_id}`, { group: g.id, name: v.name, scope: request.body.scope, namespace: v.namespace, members: v.members.length });
+      return { id: g.id };
+    } catch (e) {
+      if (e instanceof Error && /UNIQUE/i.test(e.message)) return reply.code(409).send({ error: 'Conflict', message: 'A workload was just added to another group, or the name was just taken. Reload and try again.' });
+      return fail(reply, e);
+    }
+  });
+
+  /** Removes the group only: its workloads, decisions and copies stay as they are. */
+  app.delete<{ Params: { gid: string } }>('/api/groups/:gid', async (request, reply) => {
+    const g = await db.selectFrom('groups').selectAll().where('id', '=', request.params.gid).executeTakeFirst();
+    if (!g) return reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
+    await db.transaction().execute(async trx => {
+      await trx.deleteFrom('group_members').where('group_id', '=', g.id).execute();
+      await trx.deleteFrom('groups').where('id', '=', g.id).execute();
+    });
+    await record(db, 'group.deleted', `project/${g.project_id}`, { group: g.id, name: g.name });
+    return reply.code(204).send();
+  });
+}
