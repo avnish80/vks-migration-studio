@@ -63,8 +63,8 @@ scripts/collector-kubeconfig.sh kind-target "$work/target.kc"
 scripts/data-kubeconfig.sh kind-source app source "$work/source-data.kc" --allow-pod-security
 scripts/data-kubeconfig.sh kind-target app target "$work/target-data.kc" --allow-pod-security
 # The label permission covers this namespace only.
-if kubectl --kubeconfig "$work/source-data.kc" auth can-i patch namespace default -q; then echo "data login can patch another namespace"; exit 1; fi
-kubectl --kubeconfig "$work/source-data.kc" auth can-i patch namespace app -q || { echo "data login cannot patch its namespace"; exit 1; }
+if kubectl --kubeconfig "$work/source-data.kc" auth can-i patch namespace/default -q; then echo "data login can patch another namespace"; exit 1; fi
+kubectl --kubeconfig "$work/source-data.kc" auth can-i patch namespace/app -q || { echo "data login cannot patch its namespace"; exit 1; }
 # The source data login must not be able to create claims or change workloads.
 for verb in "create persistentvolumeclaims" "delete persistentvolumeclaims" "patch deployments.apps" "create deployments.apps" "create services" "delete pods" "create pods" "patch statefulsets.apps" "list nodes"; do
   if kubectl --kubeconfig "$work/source-data.kc" -n app auth can-i $verb -q; then echo "source data login can $verb"; exit 1; fi
