@@ -7,8 +7,9 @@ const scopeText = (g: { scope: string; namespace: string | null; namespaces: str
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
 
-const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy' };
-const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed' };
+const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
+const PILOT_BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
+const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', planned: 'planned', blocked: 'plan has blockers', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed' };
 
 interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; namespace: string; members: Set<string> }
 
@@ -33,7 +34,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
   }, [projectId]);
   useEffect(() => { void load(); }, [load, snapshotId]);
   // While a group action or one of its copies runs, follow it.
-  const active = !!list?.items.some(g => g.lastAction?.state === 'Running' || 'Seeding' in g.volumes.copies || 'Finalizing' in g.volumes.copies);
+  const active = !!list?.items.some(g => g.lastAction?.state === 'Running' || 'Seeding' in g.volumes.copies || 'Finalizing' in g.volumes.copies || PILOT_BUSY.some(s => s in (g.pilots ?? {})));
   useEffect(() => {
     if (!active) return;
     const t = setInterval(() => { void load(); }, 4000);
@@ -42,6 +43,9 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
   const [mode, setMode] = useState<'root' | 'relax' | 'nonRoot'>('relax');
   const [confirm, setConfirm] = useState('');
   const [stopped, setStopped] = useState(false);
+  const [prereq, setPrereq] = useState(false);
+  const [pilotConfirm, setPilotConfirm] = useState('');
+  const [external, setExternal] = useState(false);
 
   const run = async (work: () => Promise<unknown>, done?: () => void) => {
     setBusy(true); setError(undefined);
@@ -76,13 +80,14 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
       {error && <div className="alert error" role="alert">{error}</div>}
       {list.items.length > 0 && (
         <table className="spaced">
-          <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Volumes</th><th>Copies</th><th></th></tr></thead>
+          <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Pilots</th><th>Volumes</th><th>Copies</th><th></th></tr></thead>
           <tbody>
             {list.items.map(g => (
               <tr key={g.id}>
                 <td><strong>{g.name}</strong></td>
                 <td>{scopeText(g)}</td>
                 <td>{g.summary.workloads}{g.summary.blocked ? <span className="text-danger"> · {g.summary.blocked} blocked</span> : ''}{g.summary.review ? ` · ${g.summary.review} to review` : ''}{g.summary.missing ? <span className="text-danger"> · {g.summary.missing} no longer in the inventory</span> : ''}</td>
+                <td>{Object.keys(g.pilots ?? {}).length === 0 ? '—' : counts(g.pilots ?? {}, k => k === 'No plan' ? 'not planned' : k)}</td>
                 <td>{g.volumes.count === 0 ? '—' : <>{g.volumes.count} · {g.volumes.gib} GiB<div className="hint">{g.volumes.decided} of {g.volumes.count} decided · {counts(g.volumes.byMethod, k => METHOD_LABEL[k] ?? k)}</div></>}</td>
                 <td>{g.volumes.count === 0 ? '—' : counts(g.volumes.copies, k => k === 'No copy' ? 'not started' : k)}</td>
                 <td><button className="link" type="button" aria-label={`Edit group ${g.name}`} onClick={() => edit(g)}>Edit</button></td>
@@ -152,16 +157,38 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               )}
             </>
           )}
+          {editing && editing.lastAction && (
+            <div className={`alert ${editing.lastAction.state === 'Refused' ? 'warn' : 'info'}`} role="status">
+              <p>Last action: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'checking…' : editing.lastAction.state === 'Done' ? 'done' : 'not started'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
+              <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
+            </div>
+          )}
+          {editing && editing.members.some(m => m.present) && (
+            <section aria-label="Pilots for this group">
+              <h3>Pilots for this group</h3>
+              <p className="hint">Takes the same pilot step for every workload that is ready for it; the others are listed with the reason. Each workload keeps its own plan, run and evidence, and its own choices (image digests, smoke test) are made on the workload. The pilot login named for each namespace is used when the engine has it.</p>
+              <ul className="plain">{editing.members.filter(m => m.present).map(m => <li key={m.resource}>{m.namespace}/{m.name} <span className="hint">{m.run ? m.run.state : m.plan ? (m.plan.blockers ? 'plan has blockers' : 'planned') : 'not planned'}</span></li>)}</ul>
+              <div className="actions">
+                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/plan`, { method: 'POST', body: '{}' }))}>Plan pilots</button>
+                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/inspect`, { method: 'POST', body: '{}' }))}>Inspect pilots</button>
+              </div>
+              <label className="check"><input type="checkbox" checked={prereq} onChange={e => setPrereq(e.target.checked)} /> The prerequisites listed in each plan are in place on the target</label>
+              <div className="actions">
+                <button className="btn outline" type="button" disabled={busy || !prereq} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/validate`, { method: 'POST', body: JSON.stringify({ acknowledgePrerequisites: true }) }))}>Validate pilots</button>
+              </div>
+              <label htmlFor="group-pilot-confirm">Type {editing.name} to deploy or clean up</label>
+              <input id="group-pilot-confirm" value={pilotConfirm} onChange={e => setPilotConfirm(e.target.value)} autoComplete="off" />
+              <label className="check"><input type="checkbox" checked={external} onChange={e => setExternal(e.target.checked)} /> For clean-up: external effects (data written, messages sent) have been reviewed with the owners</label>
+              <div className="actions">
+                <button className="btn outline" type="button" disabled={busy || pilotConfirm !== editing.name} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/deploy`, { method: 'POST', body: JSON.stringify({ confirmGroup: pilotConfirm }) }))}>Deploy pilots</button>
+                <button className="btn outline" type="button" disabled={busy || pilotConfirm !== editing.name || !external} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/cleanup`, { method: 'POST', body: JSON.stringify({ confirmGroup: pilotConfirm, acknowledgeExternalState: true }) }))}>Clean up pilots</button>
+              </div>
+            </section>
+          )}
           {editing && editing.volumes.items.length > 0 && (
             <section aria-label="Copies for this group">
               <h3>Copies for this group</h3>
               <p className="hint">For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
-              {editing.lastAction && (
-                <div className={`alert ${editing.lastAction.state === 'Refused' ? 'warn' : 'info'}`} role="status">
-                  <p>{ACTION_LABEL[editing.lastAction.kind]} · {editing.lastAction.state === 'Running' ? 'checking…' : editing.lastAction.state === 'Done' ? 'done' : 'not started'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
-                  <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
-                </div>
-              )}
               <label htmlFor="group-copy-mode">How the copy Pods run</label>
               <select id="group-copy-mode" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
                 <option value="relax">As root, relax Pod Security for each copy and put it back</option>

@@ -156,6 +156,56 @@ describe('pilot runs', () => {
     expect(audit).toEqual(expect.arrayContaining(['pilot.plan', 'pilot.run.start', 'pilot.deploy.request', 'pilot.deploy.passed', 'pilot.cleanup.request', 'pilot.cleanup.absent']));
   });
 
+  it('takes each pilot step for a whole group, using the login named for the namespace', async () => {
+    const { pid, wid } = await ready(`example.net/web@${DIGEST}`);
+    // No login chosen on the Clusters page: the one named "<target>-pilot-<namespace>" is found by name and checked.
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-target-pilot-app']));
+    fs.writeFileSync(path.join(dir, 'lab-target-pilot-app.uid'), '22222222-2222-2222-2222-222222222222');
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] })).json().id;
+    const group = async () => (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    const step = (name: string, body: object = {}) => call('POST', `/api/groups/${gid}/pilots/${name}`, body);
+    const runOf = async () => (await group()).members[0].run?.id as string;
+    expect((await group()).pilots).toEqual({ 'No plan': 1 });
+
+    expect((await step('validate', { acknowledgePrerequisites: true })).json().items[0]).toMatchObject({ outcome: 'skipped', message: 'No plan.' });
+    // The workload's own choices are made once on the workload; the group re-plans with them.
+    expect((await plan(pid, wid, { settings: { smokePort: 8080 } })).json().blockers).toEqual([]);
+    const planned = (await step('plan')).json();
+    expect(planned.items).toEqual([{ claimId: 'app/Deployment/web', namespace: 'app', claim: 'Deployment/web', outcome: 'planned', message: null }]);
+    const inputs = (await call('GET', `/api/projects/${pid}/workloads/${wid}/pilot`)).json().planInputs;
+    expect(inputs).toMatchObject({ context: 'lab-target-pilot-app', settings: { smokePort: 8080 } });
+    expect((await group()).pilots).toEqual({ Planned: 1 });
+
+    expect((await step('validate')).statusCode).toBe(400);   // prerequisites not confirmed
+    expect((await step('validate', { acknowledgePrerequisites: true })).json().items[0].outcome).toBe('started');
+    expect((await settle(await runOf())).state).toBe('Validated');
+    expect((await step('plan')).json().items[0]).toMatchObject({ outcome: 'skipped' });   // an unresolved run keeps its plan
+
+    expect((await step('deploy', { confirmGroup: 'web' })).statusCode).toBe(400);
+    expect((await step('deploy', { confirmGroup: 'shop' })).json().items[0].outcome).toBe('started');
+    const runId = await runOf();
+    expect((await settle(runId)).state).toBe('PilotPassed');
+    expect(calls().find(a => a[1] === 'deploy')).toEqual(expect.arrayContaining(['--context', 'lab-target-pilot-app', '--confirm-workload', 'app/Deployment/web']));
+    expect((await group()).pilots).toEqual({ PilotPassed: 1 });
+
+    // Clean-up needs a fresh inspection, like a single run; the group reports why it was refused.
+    expect((await step('cleanup', { confirmGroup: 'shop', acknowledgeExternalState: true })).json().items[0]).toMatchObject({ outcome: 'skipped', message: 'Its run is PilotPassed.' });
+    expect((await step('inspect')).json().items[0].outcome).toBe('started');
+    expect((await settle(runId)).state).toBe('Inspected');
+    expect((await step('cleanup', { confirmGroup: 'shop' })).statusCode).toBe(400);
+    scenario({ cleanup: 'Absent' });
+    expect((await step('cleanup', { confirmGroup: 'shop', acknowledgeExternalState: true })).json().items[0].outcome).toBe('started');
+    expect((await settle(runId)).state).toBe('Cleaned');
+    const g = await group();
+    expect(g.lastAction).toMatchObject({ kind: 'pilot-cleanup', state: 'Done' });
+    expect(g.members[0].run).toBeNull();
+
+    // A named login that can write cluster-wide is refused, not skipped.
+    fs.writeFileSync(path.join(dir, 'lab-target-pilot-app.admin'), '');
+    expect((await step('plan')).json().items[0]).toMatchObject({ outcome: 'refused' });
+    expect((await step('plan')).json().items[0].message).toContain('every namespace');
+  });
+
   it('a failed deploy that created objects needs recovery; one that created nothing closes', async () => {
     const { tgt, pid, wid } = await ready(`example.net/web@${DIGEST}`);
     await call('PUT', `/api/clusters/${tgt}/pilot-context`, { contextName: 'lab-target-pilot' });

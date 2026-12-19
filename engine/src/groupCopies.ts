@@ -13,8 +13,8 @@ import { JobFailure, type JobHandler, type JobRunner } from './jobs.js';
  * every claim's checks must pass (no Pod still using it) before any final copy starts.
  */
 
-export interface ActionItem { claimId: string; namespace: string; claim: string; outcome: 'created' | 'started' | 'skipped' | 'refused' | 'ready'; message: string | null }
-export type ActionKind = 'prepare' | 'seed' | 'final';
+export interface ActionItem { claimId: string; namespace: string; claim: string; outcome: 'created' | 'started' | 'skipped' | 'refused' | 'ready' | 'planned' | 'blocked'; message: string | null }
+export type ActionKind = 'prepare' | 'seed' | 'final' | 'pilot-plan' | 'pilot-validate' | 'pilot-deploy' | 'pilot-inspect' | 'pilot-cleanup';
 const OPEN_RESTING = ['Ready', 'Seeded', 'SeedFailed', 'FinalFailed'];
 const message = (e: unknown) => e instanceof CopyError ? e.message : 'The request failed.';
 
@@ -36,7 +36,7 @@ async function openCopies(db: DB, projectId: string, claims: Claim[]) {
   return new Map(rows.map(r => [r.claim_id, { id: r.id, state: r.state }]));
 }
 
-async function saveAction(db: DB, group: { id: string; project_id: string; name: string }, kind: ActionKind, state: 'Running' | 'Done' | 'Refused', items: ActionItem[], note: string | null, id: string = crypto.randomUUID()) {
+export async function saveAction(db: DB, group: { id: string; project_id: string; name: string }, kind: ActionKind, state: 'Running' | 'Done' | 'Refused', items: ActionItem[], note: string | null, id: string = crypto.randomUUID()) {
   const now = new Date().toISOString();
   const result = JSON.stringify({ items, note });
   const existing = await db.selectFrom('group_actions').select('id').where('id', '=', id).executeTakeFirst();
@@ -44,7 +44,7 @@ async function saveAction(db: DB, group: { id: string; project_id: string; name:
   else await db.insertInto('group_actions').values({ id, group_id: group.id, project_id: group.project_id, kind, state, result, created_at: now, finished_at: state === 'Running' ? null : now }).execute();
   if (state !== 'Running') {
     const tally = items.reduce<Record<string, number>>((acc, i) => { acc[i.outcome] = (acc[i.outcome] ?? 0) + 1; return acc; }, {});
-    await record(db, `group.copies.${kind}`, `project/${group.project_id}`, { group: group.id, name: group.name, state, ...tally });
+    await record(db, kind.startsWith('pilot-') ? `group.pilots.${kind.slice(6)}` : `group.copies.${kind}`, `project/${group.project_id}`, { group: group.id, name: group.name, state, ...tally });
   }
   return id;
 }

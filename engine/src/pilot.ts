@@ -8,7 +8,7 @@ import type { DB } from './db/index.js';
 import { getBlob, putBlob } from './blobs.js';
 import { record } from './audit.js';
 import { JobFailure, type JobHandler } from './jobs.js';
-import { kubeEnv } from './kube.js';
+import { canI, clusterUid, kubeEnv, listContexts } from './kube.js';
 import { inventoryClusterUid } from './inventory.js';
 
 /*
@@ -60,13 +60,36 @@ function canonical(value: unknown): string {
  * plan's revision is a hash of exactly the inputs it depends on (design 3.4): editing anything else in
  * the project never invalidates it.
  */
-export async function createPlan(db: DB, core: Core, projectId: string, workloadId: string, options: PlanOptions) {
+/** What every pilot login must be: not an inventory login, reaching this target, and limited to namespaces. */
+export async function assertPilotLogin(db: DB, config: Config, name: string, targetUid: string | null): Promise<void> {
+  const registered = await db.selectFrom('clusters').select('context_name').where('context_name', '=', name).where('retired_at', 'is', null).executeTakeFirst();
+  if (registered) throw new PilotError(400, 'That context is registered as a cluster for inventory. Use the separate, namespace-scoped pilot login (scripts/pilot-kubeconfig).');
+  if ((await clusterUid(config, name)) !== targetUid) throw new PilotError(400, 'That context reaches a different cluster than this target.');
+  // A pilot login must be limited to namespaces: refuse one that can write cluster-wide.
+  if (await canI(config, name, ['create', 'deployments.apps', '--all-namespaces'])) throw new PilotError(400, 'That context can create Deployments in every namespace. Use a namespace-scoped pilot login (scripts/pilot-kubeconfig).');
+}
+
+/** The pilot login named for a namespace by scripts/pilot-kubeconfig.sh: "<target context>-pilot-<namespace>". */
+export const pilotContextFor = (targetContext: string, namespace: string) => `${targetContext}-pilot-${namespace}`;
+
+export async function createPlan(db: DB, core: Core, config: Config, projectId: string, workloadId: string, options: PlanOptions) {
   const workload = await db.selectFrom('workloads').selectAll().where('id', '=', workloadId).where('project_id', '=', projectId).executeTakeFirst();
   if (!workload) throw new PilotError(404, 'No workload with that id.');
   const project = await db.selectFrom('projects').selectAll().where('id', '=', projectId).executeTakeFirstOrThrow();
   if (!project.target_cluster_id) throw new PilotError(400, 'Choose a VKS target cluster for this project first.');
   const target = await db.selectFrom('clusters').selectAll().where('id', '=', project.target_cluster_id).executeTakeFirstOrThrow();
-  if (!target.pilot_context_name) throw new PilotError(400, 'The target cluster has no pilot login. Add one on the Clusters page.');
+  // A pilot login is per namespace. The one named for this workload's namespace is used when the engine has it, so
+  // workloads in several namespaces (a group) need no switching; otherwise the login chosen on the Clusters page.
+  const namespace = workload.resource_id.split('/')[0] ?? '';
+  const named = pilotContextFor(target.context_name, namespace);
+  const hasNamed = (await listContexts(config).catch(() => [])).some(c => c.name === named);
+  // The named login gets the same checks as one chosen by hand; a login that fails them is an error, never skipped.
+  if (hasNamed) {
+    try { await assertPilotLogin(db, config, named, target.observed_uid); }
+    catch (e) { throw e instanceof PilotError ? new PilotError(400, `Pilot login "${named}": ${e.message}`) : new PilotError(400, `Pilot login "${named}" could not be checked: the target did not answer.`); }
+  }
+  const pilotContext = hasNamed ? named : target.pilot_context_name;
+  if (!pilotContext) throw new PilotError(400, `The target cluster has no pilot login for namespace ${namespace}. Create it with: scripts/pilot-kubeconfig.sh ${target.context_name} ${namespace}, add it to the engine's kubeconfig, or choose one on the Clusters page.`);
   const latest = (side: 'source' | 'target') => db.selectFrom('snapshots').selectAll().where('project_id', '=', projectId).where('side', '=', side).orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
   const [srcSnap, tgtSnap] = [await latest('source'), await latest('target')];
   if (!srcSnap) throw new PilotError(400, 'Collect or import a source inventory first.');
@@ -75,11 +98,11 @@ export async function createPlan(db: DB, core: Core, projectId: string, workload
   const targetUid = inventoryClusterUid(targetInv as never);
   if (targetUid && target.observed_uid && targetUid !== target.observed_uid) throw new PilotError(400, 'The latest target inventory is from a different cluster than the project target. Collect the target again.');
 
-  const inputs = { workload: workload.resource_id, source: srcSnap.blob_hash, target: tgtSnap.blob_hash, context: target.pilot_context_name, targetUid: target.observed_uid, serviceAccount: options.serviceAccount ?? '', images: options.images ?? {}, settings: options.settings ?? {} };
+  const inputs = { workload: workload.resource_id, source: srcSnap.blob_hash, target: tgtSnap.blob_hash, context: pilotContext, targetUid: target.observed_uid, serviceAccount: options.serviceAccount ?? '', images: options.images ?? {}, settings: options.settings ?? {} };
   const inputHash = crypto.createHash('sha256').update(canonical(inputs)).digest('hex');
   let plan;
   try {
-    plan = exec(core).plan(source, targetInv, { revision: inputHash, context: target.pilot_context_name, settings: options.settings ?? {}, pilot: { workload: workload.resource_id, serviceAccount: options.serviceAccount, images: options.images ?? {} } });
+    plan = exec(core).plan(source, targetInv, { revision: inputHash, context: pilotContext, settings: options.settings ?? {}, pilot: { workload: workload.resource_id, serviceAccount: options.serviceAccount, images: options.images ?? {} } });
   } catch (e) { throw new PilotError(400, e instanceof Error ? e.message : 'Could not build a plan.'); }
   const blob = await putBlob(db, plan);
   const id = crypto.randomUUID(), now = new Date().toISOString();
@@ -158,10 +181,12 @@ async function syncWorkload(db: DB, workloadId: string) {
 
 /** A plan names a pilot login and a cluster; both must still be the project's current target. */
 async function assertPlanTarget(db: DB, plan: { project_id: string | null; settings: string | null }) {
-  const inputs = (plan.settings ? JSON.parse(plan.settings) : {}) as { context?: string; targetUid?: string };
+  const inputs = (plan.settings ? JSON.parse(plan.settings) : {}) as { context?: string; targetUid?: string; workload?: string };
   const project = plan.project_id ? await db.selectFrom('projects').select('target_cluster_id').where('id', '=', plan.project_id).executeTakeFirst() : undefined;
-  const target = project?.target_cluster_id ? await db.selectFrom('clusters').select(['pilot_context_name', 'observed_uid', 'retired_at']).where('id', '=', project.target_cluster_id).executeTakeFirst() : undefined;
-  if (!target || target.retired_at || target.pilot_context_name !== inputs.context || target.observed_uid !== inputs.targetUid) {
+  const target = project?.target_cluster_id ? await db.selectFrom('clusters').select(['context_name', 'pilot_context_name', 'observed_uid', 'retired_at']).where('id', '=', project.target_cluster_id).executeTakeFirst() : undefined;
+  // The login is either the one chosen on the Clusters page or the one named for the workload's namespace.
+  const named = target && inputs.workload ? pilotContextFor(target.context_name, inputs.workload.split('/')[0] ?? '') : null;
+  if (!target || target.retired_at || !inputs.context || (target.pilot_context_name !== inputs.context && named !== inputs.context) || target.observed_uid !== inputs.targetUid) {
     throw new PilotError(409, "The project's target cluster or its pilot login changed after this plan was made. Create a new plan.");
   }
 }

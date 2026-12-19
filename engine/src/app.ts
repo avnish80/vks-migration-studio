@@ -105,7 +105,7 @@ export async function buildApp({ config, db, core, token, jobs, copyJobs, logger
   metricsRoutes(app, db);
   storageRoutes(app, db, core);
   copyRoutes(app, db, core, config, copyJobs);
-  groupRoutes(app, db, core, config, copyJobs);
+  groupRoutes(app, db, core, config, copyJobs, jobs);
 
   const uiBuilt = fs.existsSync(config.uiDir) && fs.existsSync(`${config.uiDir}/index.html`);
   if (uiBuilt) await app.register(fastifyStatic, { root: config.uiDir, wildcard: false, index: ['index.html'] });

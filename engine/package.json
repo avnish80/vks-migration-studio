@@ -1,6 +1,6 @@
 {
   "name": "vks-migration-studio-engine",
-  "version": "1.4.0-alpha.5",
+  "version": "1.4.0-alpha.6",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
