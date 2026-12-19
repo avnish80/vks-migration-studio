@@ -9,6 +9,7 @@ import { JobRunner } from './jobs.js';
 import { collectHandler } from './collect.js';
 import { pilotHandler, recoverRuns } from './pilot.js';
 import { copyHandler, recoverCopies } from './copy.js';
+import { groupFinalHandler, recoverGroupActions } from './groupCopies.js';
 
 async function main(): Promise<void> {
   // Everything the engine writes (database, token) is private to its user.
@@ -19,7 +20,8 @@ async function main(): Promise<void> {
   const core = loadCore(config.coreDir);
   const { token, created } = loadOrCreateToken(config.dataDir, config.token);
   const jobs = new JobRunner(db, { collect: collectHandler(db, core, config), pilot: pilotHandler(db, config) });
-  const copyJobs = new JobRunner(db, { copy: copyHandler(db, config) }, 500, config.copyParallel);
+  const copyJobs: JobRunner = new JobRunner(db, { copy: copyHandler(db, config), 'group-final': groupFinalHandler(db, core, config, () => copyJobs) }, 500, config.copyParallel);
+  await recoverGroupActions(db);
   const interrupted = await recoverCopies(db, config);
   if (interrupted) process.stdout.write(`${interrupted} volume copy(ies) were interrupted by a restart and are marked failed.\n`);
   const recovered = await recoverRuns(db, config);

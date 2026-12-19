@@ -10,10 +10,16 @@ if (script.endsWith('data-runner.py')) {
   // Test double for the volume copy runner: the receipt follows scenario.json's "copy" (a list plays one entry per call).
   const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };
   const sc = fs.existsSync(path.join(dir, 'scenario.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'), 'utf8')) : {};
+  const request = JSON.parse(fs.readFileSync(o('--request'), 'utf8'));
+  if (mode === 'preflight') {
+    // scenario.preflight maps a claim name to 'Refused'; everything else passes. Nothing is counted or logged.
+    const bad = (sc.preflight || {})[request.source.claim] === 'Refused';
+    fs.writeFileSync(o('--out'), JSON.stringify({ kind: 'VolumeCopyResult', phase: request.phase, status: bad ? 'Refused' : 'Passed', ...(bad ? { reason: 'Pods on the source still use the claim: web-0.' } : {}) }));
+    process.exit(bad ? 1 : 0);
+  }
   const f = path.join(dir, 'copy.count'), i = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
   fs.writeFileSync(f, String(i + 1));
   let want = Array.isArray(sc.copy) ? sc.copy[Math.min(i, sc.copy.length - 1)] : sc.copy ?? 'Passed';
-  const request = JSON.parse(fs.readFileSync(o('--request'), 'utf8'));
   fs.writeFileSync(path.join(dir, 'copy-request.json'), JSON.stringify(request));
   if (want === 'Crash') process.exit(1);
   const warn = want === 'Warn'; if (warn) want = 'Passed';

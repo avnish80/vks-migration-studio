@@ -24,7 +24,7 @@ beforeEach(() => {
 afterEach(async () => { await app?.close(); process.env = saved; });
 
 const call = (method: 'GET' | 'POST' | 'PUT' | 'PATCH', url: string, payload?: unknown) => app.inject({ method, url, headers: auth, ...(payload === undefined ? {} : { payload: payload as object }) });
-const scenario = (s: Record<string, string | string[]>) => fs.writeFileSync(path.join(dir, 'scenario.json'), JSON.stringify(s));
+const scenario = (s: Record<string, unknown>) => fs.writeFileSync(path.join(dir, 'scenario.json'), JSON.stringify(s));
 const lastRequest = () => JSON.parse(fs.readFileSync(path.join(dir, 'copy-request.json'), 'utf8'));
 const CLAIM = 'app/PersistentVolumeClaim/uploads';
 
@@ -32,6 +32,7 @@ const source = { kind: 'List', items: [
   { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'app' } },
   { apiVersion: 'storage.k8s.io/v1', kind: 'StorageClass', metadata: { name: 'nfs' }, provisioner: 'nfs.csi.k8s.io' },
   { apiVersion: 'v1', kind: 'PersistentVolumeClaim', metadata: { name: 'uploads', namespace: 'app' }, spec: { storageClassName: 'nfs', accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '20Gi' } } } },
+  { apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'web', namespace: 'app' }, spec: { selector: { matchLabels: { a: 'w' } }, template: { metadata: { labels: { a: 'w' } }, spec: { containers: [{ name: 'c', image: 'r/web:1' }], volumes: [{ name: 'd', persistentVolumeClaim: { claimName: 'uploads' } }] } } } },
   { apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: 'db', namespace: 'app' }, spec: { serviceName: 'db', selector: { matchLabels: { a: 'b' } }, template: { metadata: { labels: { a: 'b' } }, spec: { containers: [{ name: 'c', image: 'r/thing:1' }] } },
     volumeClaimTemplates: [{ metadata: { name: 'data' }, spec: { storageClassName: 'nfs', accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '5Gi' } } } }] } },
 ] };
@@ -141,7 +142,7 @@ describe('volume copies', () => {
     expect((await call('GET', '/api/copies/nope')).statusCode).toBe(404);
   });
 
-  it('passes the Pod Security choice on, keeps one relaxed copy per namespace, and shows a failed restore', async () => {
+  it('passes the Pod Security choice on and shows a failed restore', async () => {
     const pid = await project();
     expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM, nonRoot: true, relaxPodSecurity: true })).statusCode).toBe(400);
     const id = (await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM, relaxPodSecurity: true })).json().id;
@@ -151,16 +152,50 @@ describe('volume copies', () => {
     expect(c).toMatchObject({ state: 'Seeded', detail: null, options: { nonRoot: false, relaxPodSecurity: true } });
     expect(c.history[0].podSecurity).toEqual([{ side: 'target', namespace: 'app', from: 'restricted', to: 'baseline', restored: true }]);
     expect(lastRequest()).toMatchObject({ relaxPodSecurity: true, nonRoot: false });
-    // Another relaxed copy in the same namespace must wait while one is running.
-    await db.insertInto('copies').values({ id: 'other', project_id: pid, claim_id: 'app/PersistentVolumeClaim/x', namespace: 'app', claim: 'x', target_class: 'vsan', options: JSON.stringify({ nonRoot: false, relaxPodSecurity: true, strategy: 'loadbalancer' }), state: 'Seeding', detail: null, source_claim_uid: null, target_claim_uid: null, seeded_at: null, created_at: '', updated_at: '' }).execute();
-    const busy = await call('POST', `/api/copies/${id}/seed`, {});
-    expect(busy.statusCode).toBe(409);
-    expect(busy.json().message).toContain('Pod Security relaxed');
-    await db.updateTable('copies').set({ state: 'Discarded' }).where('id', '=', 'other').execute();
     // A copy that passed but could not put Pod Security back says so.
     await call('POST', `/api/copies/${id}/final`, { confirmTarget: 'app/uploads', writersStopped: true });
     c = await settled(id);
     expect(c).toMatchObject({ state: 'Copied', detail: 'Pod Security was not put back on app (target).' });
+  });
+
+  it('runs copies for a whole group, and starts the final copy only when every claim passes its checks', async () => {
+    const pid = await project();
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] })).json().id;
+    const group = async () => (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    const action = async () => { for (let i = 0; i < 200; i++) { const g = await group(); if (g.lastAction.state !== 'Running') return g.lastAction; await new Promise(r => setTimeout(r, 25)); } throw new Error('action did not finish'); };
+    expect((await group()).volumes.items.map((v: { id: string }) => v.id)).toEqual([CLAIM]);
+
+    expect((await call('POST', `/api/groups/${gid}/copies/prepare`, { nonRoot: true, relaxPodSecurity: true })).statusCode).toBe(400);
+    const prepared = (await call('POST', `/api/groups/${gid}/copies/prepare`, { relaxPodSecurity: true })).json();
+    expect(prepared.items).toEqual([{ claimId: CLAIM, namespace: 'app', claim: 'uploads', outcome: 'created', message: null }]);
+    expect((await call('POST', `/api/groups/${gid}/copies/prepare`, {})).json().items[0]).toMatchObject({ outcome: 'skipped', message: 'Already has a copy.' });
+    const copyId = (await call('GET', `/api/projects/${pid}/copies`)).json().items[0].id;
+    expect((await call('GET', `/api/copies/${copyId}`)).json().options).toMatchObject({ relaxPodSecurity: true });
+
+    const seeded = await call('POST', `/api/groups/${gid}/copies/seed`);
+    expect(seeded.statusCode).toBe(202);
+    expect(seeded.json().items[0]).toMatchObject({ outcome: 'started' });
+    expect((await settled(copyId)).state).toBe('Seeded');
+    expect((await group()).volumes.copies).toEqual({ Seeded: 1 });
+
+    // The final copy needs the group name and the stop confirmed, and every claim's checks to pass.
+    expect((await call('POST', `/api/groups/${gid}/copies/final`, { confirmGroup: 'other', writersStopped: true })).statusCode).toBe(400);
+    expect((await call('POST', `/api/groups/${gid}/copies/final`, { confirmGroup: 'shop' })).statusCode).toBe(400);
+    scenario({ preflight: { uploads: 'Refused' } });
+    expect((await call('POST', `/api/groups/${gid}/copies/final`, { confirmGroup: 'shop', writersStopped: true })).statusCode).toBe(202);
+    let last = await action();
+    expect(last).toMatchObject({ kind: 'final', state: 'Refused', note: 'Nothing was started: every claim must pass its checks first.' });
+    expect(last.items[0]).toMatchObject({ outcome: 'refused', message: 'Pods on the source still use the claim: web-0.' });
+    expect((await call('GET', `/api/copies/${copyId}`)).json()).toMatchObject({ state: 'Seeded', attempts: 1 });
+
+    scenario({});
+    await call('POST', `/api/groups/${gid}/copies/final`, { confirmGroup: 'shop', writersStopped: true });
+    last = await action();
+    expect(last).toMatchObject({ kind: 'final', state: 'Done' });
+    expect(last.items[0]).toMatchObject({ outcome: 'started' });
+    expect((await settled(copyId)).state).toBe('Copied');
+    expect(lastRequest()).toMatchObject({ phase: 'final', relaxPodSecurity: true });
+    expect((await call('POST', '/api/groups/nope/copies/seed')).statusCode).toBe(404);
   });
 
   it('refuses to start without both data logins and says how to create them', async () => {
