@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.11` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.11`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.1` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.1`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,11 +63,30 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.11
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.1
 docker exec vks-studio cat /data/token
 ```
 
 Reach it through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 <jump-host>`), not by publishing the port. To upgrade, `docker pull` the new tag, `docker rm -f vks-studio` and run it again: data and token stay in the volume.
+
+### Source platform (what will not carry over)
+
+After a source inventory is collected or imported, the estate page shows a **Source platform** card: which platform the cluster is, the evidence for that, and what the platform provides that VKS does not have or does differently. It is read-only: nothing is converted or changed, and the list is a planning aid, not a guarantee that everything else works.
+
+| Source | What is reported |
+|---|---|
+| **Red Hat OpenShift** (also ROSA) | Routes; DeploymentConfigs; images in the internal registry; ImageStreams; BuildConfigs; operators installed by OLM; service accounts that rely on an SCC, with the Pod Security level that corresponds on VKS; custom SCCs; service certificates from the service CA; egress firewalls and egress IPs; project node selectors |
+| **Amazon EKS** (and Kubernetes on AWS) | IAM roles for service accounts; AWS load balancer settings and ACM certificates on Services; ALB Ingresses with their ACM, Cognito/OIDC and WAF settings; TargetGroupBindings; security groups for Pods; EBS, EFS, FSx and S3-mount volumes; images in ECR; scheduling tied to node groups, instance types or AWS zones; ExternalName Services pointing at AWS endpoints; Karpenter |
+| **VKS**, other Kubernetes | The platform is named; there is nothing platform-specific to replace. GKE and AKS are recognised but have no specific checks yet |
+
+Each finding is marked **Replace** (it will not work on VKS until replaced) or **Review** (it works differently or needs a decision), says what to do on VKS, and lists where it occurs. Workloads in the platform's own namespaces (`openshift-*`, `kube-system` and so on) are left out and appear under Platform add-ons.
+
+Limits to know about:
+
+- Only objects in the cluster are read. IAM policies, EKS Pod Identity, security groups and the AWS services an application calls are configured in AWS and are not seen. Secrets and ConfigMaps are never read.
+- OpenShift and EKS kinds are read by collector 0.5.0 and later. Re-apply `deploy/kubernetes/collector-rbac.yaml` on the source so the collector login may list them, then collect again. An inventory from an earlier version shows the platform but not these findings, and the card says so.
+- A Route's inline TLS key is never stored, and its certificates are replaced by a marker; a BuildConfig's webhook secrets, inline Dockerfile and Git credentials are removed. This applies to collected and imported inventories alike.
+- A DeploymentConfig is reported here but is not yet listed as a workload, so it cannot be piloted until it is rewritten as a Deployment.
 
 ### Application groups
 

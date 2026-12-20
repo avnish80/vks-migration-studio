@@ -15,6 +15,8 @@ const NAMESPACES: [RegExp, string][] = [
   [/^velero$/, 'Velero backup'],
   [/^(avi-system|ako-system|nsx-system|antrea-|calico-|tigera-)/, 'Networking or load-balancer integration'],
   [/^(gatekeeper-system|kyverno)$/, 'Policy engine'],
+  [/^(openshift|openshift-.*)$/, 'OpenShift platform namespace'],
+  [/^(amazon-cloudwatch|amazon-guardduty|aws-observability|karpenter)$/, 'Amazon EKS add-on'],
 ];
 
 interface Meta { labels?: Record<string, string>; annotations?: Record<string, string> }

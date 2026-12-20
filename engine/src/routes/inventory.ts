@@ -7,6 +7,7 @@ import type { DB } from '../db/index.js';
 import type { JobRunner } from '../jobs.js';
 import { jobView } from '../jobs.js';
 import { record } from '../audit.js';
+import { getBlob } from '../blobs.js';
 import { diffSnapshot, InventoryError, latestAnalysis, storeSnapshot } from '../inventory.js';
 import { effectivePlatform } from '../platform.js';
 
@@ -90,6 +91,18 @@ export function inventoryRoutes(app: FastifyInstance, db: DB, core: Core, config
     const rows = await db.selectFrom('snapshots as s').leftJoin('clusters as c', 'c.id', 's.cluster_id')
       .select(['s.id', 's.side', 's.origin', 's.resource_count', 's.collected_at', 's.stored_at', 's.coverage', 'c.context_name']).where('s.project_id', '=', p.id).orderBy('s.stored_at', 'desc').orderBy('s.id', 'desc').limit(100).execute();
     return { items: rows.map(r => ({ id: r.id, side: r.side, origin: r.origin, resources: r.resource_count, collectedAt: r.collected_at, storedAt: r.stored_at, context: r.context_name, coverage: JSON.parse(r.coverage) })) };
+  });
+
+  /**
+   * The source profile, read-only: which platform the latest source inventory comes from and what
+   * that platform provides that will not carry over to VKS as it is (dist/source-profile.js).
+   */
+  app.get<{ Params: { id: string } }>('/api/projects/:id/source-profile', async (request, reply) => {
+    const p = await project(request.params.id); if (!p) return notFound(reply);
+    const s = await db.selectFrom('snapshots').select(['id', 'blob_hash', 'collected_at', 'stored_at']).where('project_id', '=', p.id).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+    if (!s) return { snapshotId: null };
+    const profiler = core.modules['source-profile'] as { profile: (raw: unknown) => Record<string, unknown> };
+    return { snapshotId: s.id, collectedAt: s.collected_at ?? s.stored_at, ...profiler.profile(await getBlob(db, s.blob_hash)) };
   });
 
   app.get<{ Params: { id: string; sid: string } }>('/api/projects/:id/snapshots/:sid/diff', async (request, reply) => {

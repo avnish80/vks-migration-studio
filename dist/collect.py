@@ -34,6 +34,22 @@ def redact(item):
                 for key,fields in [('helm',['values','valuesObject','parameters','fileParameters']),('plugin',['env','parameters']),('kustomize',['patches'])]:
                     if isinstance(source.get(key),dict):
                         for f in fields:source[key].pop(f,None)
+    # OpenShift: a Route can carry its TLS private key and certificates inline; a BuildConfig can carry
+    # webhook secrets, credentials in its Git URL and an inline Dockerfile.
+    if kind=='Route' and isinstance(spec.get('tls'),dict):
+        tls=spec['tls'];tls.pop('key',None)
+        for f in ['certificate','caCertificate','destinationCACertificate']:
+            if f in tls:tls[f]='[redacted]'
+    if kind=='BuildConfig':
+        for t in spec.get('triggers') if isinstance(spec.get('triggers'),list) else []:
+            if isinstance(t,dict):
+                for hook in t.values():
+                    if isinstance(hook,dict):hook.pop('secret',None)
+        source=spec.get('source') if isinstance(spec.get('source'),dict) else {}
+        source.pop('dockerfile',None)
+        git=source.get('git') if isinstance(source.get('git'),dict) else {}
+        if isinstance(git.get('uri'),str):git['uri']=re.sub(r'^([a-z+]+://)[^/@]*@',r'\1',git['uri'])
+        for f in ['httpProxy','httpsProxy']:git.pop(f,None)
     return item
 def clean(v):
     if isinstance(v,list):return [clean(x) for x in v]
@@ -48,8 +64,9 @@ for name in resources:
     try:
         items.extend(redact(x) for x in clean(query(['get',name,'--all-namespaces','-o','json']).get('items',[])));queried.append(name)
     except Exception as e:errors.append({'resource':name,'reason':str(e) if isinstance(e,RuntimeError) else 'Other'})
-# Known controller/policy types. API absence is recorded as coverage information.
-optional=['csidrivers.storage.k8s.io','volumesnapshotclasses.snapshot.storage.k8s.io','configs.config.gatekeeper.sh','syncsets.syncset.gatekeeper.sh','providers.externaldata.gatekeeper.sh','assign.mutations.gatekeeper.sh','assignmetadata.mutations.gatekeeper.sh','assignimage.mutations.gatekeeper.sh','modifyset.mutations.gatekeeper.sh','adminnetworkpolicies.policy.networking.k8s.io','baselineadminnetworkpolicies.policy.networking.k8s.io','validatingpolicies.policies.kyverno.io','mutatingpolicies.policies.kyverno.io','network-attachment-definitions.k8s.cni.cncf.io','constrainttemplates.templates.gatekeeper.sh','clusterpolicies.kyverno.io','policies.kyverno.io','applications.argoproj.io','applicationsets.argoproj.io','helmreleases.helm.toolkit.fluxcd.io','kustomizations.kustomize.toolkit.fluxcd.io','externalsecrets.external-secrets.io','secretstores.external-secrets.io','clustersecretstores.external-secrets.io','gateways.gateway.networking.k8s.io','gatewayclasses.gateway.networking.k8s.io','httproutes.gateway.networking.k8s.io','grpcroutes.gateway.networking.k8s.io','tlsroutes.gateway.networking.k8s.io','tcproutes.gateway.networking.k8s.io','udproutes.gateway.networking.k8s.io','referencegrants.gateway.networking.k8s.io','httpproxies.projectcontour.io','scaledobjects.keda.sh','verticalpodautoscalers.autoscaling.k8s.io','clusternetworkpolicies.crd.antrea.io','networkpolicies.crd.antrea.io','globalnetworkpolicies.crd.projectcalico.org','networkpolicies.crd.projectcalico.org','ciliumnetworkpolicies.cilium.io','ciliumclusterwidenetworkpolicies.cilium.io','authorizationpolicies.security.istio.io','peerauthentications.security.istio.io','virtualservices.networking.istio.io','destinationrules.networking.istio.io','gateways.networking.istio.io','serviceentries.networking.istio.io']
+# Known controller/policy types. API absence is recorded as coverage information. The OpenShift and
+# Amazon EKS kinds at the end are read for the source profile (dist/source-profile.js).
+optional=['csidrivers.storage.k8s.io','volumesnapshotclasses.snapshot.storage.k8s.io','configs.config.gatekeeper.sh','syncsets.syncset.gatekeeper.sh','providers.externaldata.gatekeeper.sh','assign.mutations.gatekeeper.sh','assignmetadata.mutations.gatekeeper.sh','assignimage.mutations.gatekeeper.sh','modifyset.mutations.gatekeeper.sh','adminnetworkpolicies.policy.networking.k8s.io','baselineadminnetworkpolicies.policy.networking.k8s.io','validatingpolicies.policies.kyverno.io','mutatingpolicies.policies.kyverno.io','network-attachment-definitions.k8s.cni.cncf.io','constrainttemplates.templates.gatekeeper.sh','clusterpolicies.kyverno.io','policies.kyverno.io','applications.argoproj.io','applicationsets.argoproj.io','helmreleases.helm.toolkit.fluxcd.io','kustomizations.kustomize.toolkit.fluxcd.io','externalsecrets.external-secrets.io','secretstores.external-secrets.io','clustersecretstores.external-secrets.io','gateways.gateway.networking.k8s.io','gatewayclasses.gateway.networking.k8s.io','httproutes.gateway.networking.k8s.io','grpcroutes.gateway.networking.k8s.io','tlsroutes.gateway.networking.k8s.io','tcproutes.gateway.networking.k8s.io','udproutes.gateway.networking.k8s.io','referencegrants.gateway.networking.k8s.io','httpproxies.projectcontour.io','scaledobjects.keda.sh','verticalpodautoscalers.autoscaling.k8s.io','clusternetworkpolicies.crd.antrea.io','networkpolicies.crd.antrea.io','globalnetworkpolicies.crd.projectcalico.org','networkpolicies.crd.projectcalico.org','ciliumnetworkpolicies.cilium.io','ciliumclusterwidenetworkpolicies.cilium.io','authorizationpolicies.security.istio.io','peerauthentications.security.istio.io','virtualservices.networking.istio.io','destinationrules.networking.istio.io','gateways.networking.istio.io','serviceentries.networking.istio.io','routes.route.openshift.io','deploymentconfigs.apps.openshift.io','imagestreams.image.openshift.io','buildconfigs.build.openshift.io','securitycontextconstraints.security.openshift.io','subscriptions.operators.coreos.com','clusterversions.config.openshift.io','egressfirewalls.k8s.ovn.org','egressips.k8s.ovn.org','egressnetworkpolicies.network.openshift.io','targetgroupbindings.elbv2.k8s.aws','ingressclassparams.elbv2.k8s.aws','securitygrouppolicies.vpcresources.k8s.aws','nodepools.karpenter.sh','ec2nodeclasses.karpenter.k8s.aws']
 def listing(args):
     """Run a discovery command. kubectl exits 1 with a partial list when one aggregated API is
     down; keep that list and record the gap as a category, never the raw error."""
@@ -71,7 +88,7 @@ try:
 except Exception:errors.append({'resource':'api-resources','reason':'Other'})
 api_versions,problem=listing(['api-versions']);api_discovery=problem is None
 if problem:errors.append({'resource':'api-versions','reason':problem})
-result={'kind':'List','apiVersion':'v1','sourceVersion':version,'collection':{'complete':False,'collectorVersion':'0.4.0','queriedResources':queried,'apiVersions':api_versions,'apiDiscoveryComplete':api_discovery,'collectedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'errors':errors,'limitations':['Secrets and ConfigMaps are not queried. Inline env values, data, status and managedFields are omitted.','Not all custom resources are collected. Confirm unknown operators locally.','Annotations, pod commands/args and arbitrary custom fields may contain sensitive data. Inspect before import.','Runtime dependencies, target compatibility and enforcement are not tested.']},'items':items}
+result={'kind':'List','apiVersion':'v1','sourceVersion':version,'collection':{'complete':False,'collectorVersion':'0.5.0','queriedResources':queried,'apiVersions':api_versions,'apiDiscoveryComplete':api_discovery,'collectedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'errors':errors,'limitations':['Secrets and ConfigMaps are not queried. Inline env values, data, status and managedFields are omitted.','Not all custom resources are collected. Confirm unknown operators locally.','Annotations, pod commands/args and arbitrary custom fields may contain sensitive data. Inspect before import.','Runtime dependencies, target compatibility and enforcement are not tested.']},'items':items}
 fd=os.open(a.output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
 with os.fdopen(fd,'w') as f:json.dump(result,f,indent=2)
 print(f'Wrote {len(items)} resources to {a.output}; {len(errors)} query failures. Review file before import.')

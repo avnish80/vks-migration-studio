@@ -11,6 +11,16 @@ function redactGitOps(r){
  if(r.kind==='Kustomization'){delete spec.patches;if(spec.postBuild&&typeof spec.postBuild==='object')delete spec.postBuild.substitute;}
  if(r.kind==='ApplicationSet'){delete spec.generators;delete spec.templatePatch;}
  if(r.kind==='Application'||r.kind==='ApplicationSet')for(const s of [spec,spec.template?.spec].filter(x=>x&&typeof x==='object'))for(const src of [s.source,...(Array.isArray(s.sources)?s.sources:[])])if(src&&typeof src==='object'){for(const f of ['values','valuesObject','parameters','fileParameters'])if(src.helm&&typeof src.helm==='object')delete src.helm[f];for(const f of ['env','parameters'])if(src.plugin&&typeof src.plugin==='object')delete src.plugin[f];if(src.kustomize&&typeof src.kustomize==='object')delete src.kustomize.patches;}
+ // OpenShift, same rule as collect.py: inline TLS keys and certificates on a Route; webhook secrets,
+ // credentials in the Git URL and an inline Dockerfile on a BuildConfig.
+ if(r.kind==='Route'&&spec.tls&&typeof spec.tls==='object'){delete spec.tls.key;for(const f of ['certificate','caCertificate','destinationCACertificate'])if(f in spec.tls)spec.tls[f]='[redacted]';}
+ if(r.kind==='BuildConfig'){
+  for(const t of Array.isArray(spec.triggers)?spec.triggers:[])if(t&&typeof t==='object')for(const hook of Object.values(t))if(hook&&typeof hook==='object')delete hook.secret;
+  const source=spec.source&&typeof spec.source==='object'?spec.source:{};delete source.dockerfile;
+  const git=source.git&&typeof source.git==='object'?source.git:{};
+  if(typeof git.uri==='string')git.uri=git.uri.replace(/^([a-z+]+:\/\/)[^\/@]*@/,'$1');
+  delete git.httpProxy;delete git.httpsProxy;
+ }
  return r;
 }
 function normalize(raw){let items=Array.isArray(raw)?raw:raw.items; if(!Array.isArray(items))throw Error('Expected a Kubernetes List, an array of resources, or collector inventory with items.');items=items.flatMap(x=>x?.kind?.endsWith('List')&&Array.isArray(x.items)?x.items:[x]);if(items.length>30000)throw Error('Maximum 30,000 resources. Export a smaller namespace scope.');if(items.some(x=>!x||typeof x.kind!=='string'||!x.metadata?.name))throw Error('Each resource needs kind and metadata.name.');return {items:sanitize(items).map(redactGitOps),collection:sanitize(raw.collection||{}),sourceVersion:raw.sourceVersion||'Not supplied'};}

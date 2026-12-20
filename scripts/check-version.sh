@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One version everywhere: engine, UI, manifest image tag, and (for a release) the git tag.
-# Usage: scripts/check-version.sh [git-tag]      e.g. scripts/check-version.sh v1.4.0-alpha.11
+# Usage: scripts/check-version.sh [git-tag]      e.g. scripts/check-version.sh v1.5.0-alpha.1
 set -euo pipefail
 cd "$(dirname "$0")/.."
 engine=$(node -p "require('./engine/package.json').version")

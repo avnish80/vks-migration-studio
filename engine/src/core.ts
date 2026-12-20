@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
  * The planning core: the existing browser modules in dist/, reused unchanged
  * (design section 3.2). They are UMD-style files that export with module.exports.
  */
-const MODULES = ['engine', 'preflight', 'images', 'security', 'routing', 'pilot', 'storage', 'datamover', 'adoption', 'groups', 'gitops', 'target-checks', 'acceptance', 'waves', 'execution', 'project', 'journey', 'changes', 'handoff'] as const;
+const MODULES = ['engine', 'preflight', 'images', 'security', 'routing', 'pilot', 'storage', 'datamover', 'adoption', 'source-profile', 'groups', 'gitops', 'target-checks', 'acceptance', 'waves', 'execution', 'project', 'journey', 'changes', 'handoff'] as const;
 export type CoreModuleName = (typeof MODULES)[number];
 
 export interface Core {
