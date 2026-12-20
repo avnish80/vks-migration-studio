@@ -219,7 +219,7 @@ describe('stateful data', () => {
       'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
       'GET /api/projects/p1/snapshots': () => ({ status: 200, body: { items: [] } }),
       'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
-      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [] } }),
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [{ id: 'w1', resource: 'app/Deployment/web', kind: 'Deployment', namespace: 'app', name: 'web', state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null }] } }),
       'GET /api/projects/p1/storage?copyMiBps=100': () => ({ status: 200, body: { sourceSnapshotId: 's', targetSnapshotId: 't', copyMiBps: 100, vcenter: 'same', strategies: ['vSphere volume adoption (FCD)', 'Rsync volume copy'], targetClasses: [{ name: 'vsan', provisioner: 'csi.vsphere.vmware.com', default: true }],
         totals: { 'fcd-adoption': { volumes: 1, gib: 5 } }, gaps: [], groups: [], rows: [row] } }),
       'POST /api/projects/p1/storage/adoption': () => ({ status: 200, body: refuse
