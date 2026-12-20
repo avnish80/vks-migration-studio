@@ -93,7 +93,7 @@ export interface AppGroup {
   summary: { workloads: number; missing: number; blocked: number; review: number; states: Record<string, number> };
   volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; decided: boolean; copy: string | null }[] };
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
-  lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
+  lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused' | 'Failed'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
 }
 export interface GroupList { ungrouped: number; applications: number; items: AppGroup[]; veleroLogins?: { side: string; context: string; present: boolean; command: string }[] }
 export interface GroupSuggestion { name: string; scope: 'namespace' | 'multi'; namespace: string | null; namespaces: string[]; members: string[]; reason: string }
