@@ -46,6 +46,21 @@ describe('application groups', () => {
     expect(g.volumes.items.map((v: { id: string }) => v.id).sort()).toEqual(['shop-db/PersistentVolumeClaim/pgdata', 'shop/PersistentVolumeClaim/uploads']);
     expect(g.volumes.copies).toEqual({ 'No copy': 2 });
     expect(g.logins).toHaveLength(4);   // source and target, for each namespace with a volume
+    expect(g.volumes.byMethod).toEqual({ 'rsync-copy': 2 });   // nothing decided: the engine's suggestion, marked as one
+    expect(g.volumes.items.every((v: { suggested: boolean }) => v.suggested)).toBe(true);
+
+    // A saved decision replaces the suggestion, and data logins are only asked for where a direct copy is meant.
+    const decide = (claimId: string, strategy: string) => call('PUT', `/api/projects/${pid}/storage`, { claimId, decision: { strategy } });
+    expect((await decide('shop/PersistentVolumeClaim/uploads', 'Velero/Kopia backup and restore')).statusCode).toBe(200);
+    expect((await decide('shop-db/PersistentVolumeClaim/pgdata', 'Application backup/restore')).statusCode).toBe(200);
+    let decidedGroup = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    expect(decidedGroup.volumes).toMatchObject({ decided: 2, byMethod: { 'velero-kopia': 1, 'Application backup/restore': 1 } });
+    expect(decidedGroup.volumes.items.map((v: { name: string; method: string; suggested: boolean }) => [v.name, v.method, v.suggested]).sort()).toEqual([['pgdata', 'Application backup/restore', false], ['uploads', 'velero-kopia', false]]);
+    expect(decidedGroup.logins).toEqual([]);
+    expect((await decide('shop-db/PersistentVolumeClaim/pgdata', 'Rsync volume copy')).statusCode).toBe(200);
+    decidedGroup = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    expect(decidedGroup.volumes.byMethod).toEqual({ 'velero-kopia': 1, 'rsync-copy': 1 });
+    expect(decidedGroup.logins.map((l: { namespace: string; side: string }) => [l.namespace, l.side])).toEqual([['shop-db', 'source'], ['shop-db', 'target']]);
     // Grouped workloads are no longer suggested.
     expect((await call('GET', `/api/projects/${pid}/groups/suggestions`)).json().items.map((s: { name: string }) => s.name)).toEqual(['shop-2', 'tools']);
     const audit = (await call('GET', '/api/audit?limit=20')).json().items.map((a: { action: string }) => a.action);

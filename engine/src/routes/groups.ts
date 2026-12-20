@@ -44,7 +44,9 @@ const fail = (reply: FastifyReply, e: unknown) => {
 
 export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config, copyJobs: JobRunner, jobs: JobRunner): void {
   const groups = core.modules.groups as GroupsCore;
-  const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: MoverRow[] } };
+  const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: MoverRow[] }; METHODS: Record<string, { strategy: string }> };
+  // A saved decision names its method by strategy; the views use the method's key where there is one.
+  const methodOfStrategy = new Map(Object.entries(mover.METHODS).map(([key, m]) => [m.strategy, key]));
 
   const sourceInventory = async (projectId: string) => {
     const s = await db.selectFrom('snapshots').select('blob_hash').where('project_id', '=', projectId).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
@@ -80,7 +82,16 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const byResource = new Map(workloads.map(w => [w.resource_id, w]));
     const inventory = await sourceInventory(p.id);
     const volumes = inventory ? mover.recommend(inventory, null, {}).rows.filter(r => r.kind === 'PersistentVolumeClaim') : [];
-    const decided = new Set((await db.selectFrom('storage_decisions').select('claim_id').where('project_id', '=', p.id).execute()).map(d => d.claim_id));
+    const decisionRows = await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', p.id).execute();
+    const decided = new Set(decisionRows.map(d => d.claim_id));
+    // What the group views show for a volume is the method that was decided; the engine's suggestion only stands in until then.
+    const decidedMethod = new Map<string, string>();
+    for (const d of decisionRows) {
+      let strategy: unknown;
+      try { strategy = (JSON.parse(d.decision) as { strategy?: unknown }).strategy; } catch { strategy = undefined; }
+      if (typeof strategy === 'string' && strategy) decidedMethod.set(d.claim_id, methodOfStrategy.get(strategy) ?? strategy);
+    }
+    const methodOf = (v: MoverRow) => decidedMethod.get(v.id) ?? v.method;
     const copies = await db.selectFrom('copies').select(['claim_id', 'state']).where('project_id', '=', p.id).where('state', '!=', 'Discarded').orderBy('created_at').execute();
     const copyState = new Map(copies.map(c => [c.claim_id, c.state]));
     // Data logins are per namespace; which exist is read once.
@@ -113,7 +124,8 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
         const ids = new Set(members.map(m => m.resource));
         const mine = volumes.filter(v => v.consumers.some(c => ids.has(c) || ids.has(`${v.namespace}/${c}`)));
         const namespaces = [...new Set(members.map(m => m.namespace))].sort();
-        const copyNamespaces = [...new Set(mine.map(v => v.namespace))].sort();
+        // Data logins are only needed where a volume is, or is suggested to be, a direct copy.
+        const copyNamespaces = [...new Set(mine.filter(v => methodOf(v) === 'rsync-copy').map(v => v.namespace))].sort();
         const count = (pick: (v: MoverRow) => string) => mine.reduce<Record<string, number>>((acc, v) => { const k = pick(v); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {});
         return {
           id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at, lastAction: actions.get(g.id) ?? null,
@@ -126,8 +138,8 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
           pilots: members.filter(m => m.present).reduce<Record<string, number>>((acc, m) => { const k = m.run?.state ?? (m.plan ? (m.plan.blockers ? 'Plan blocked' : 'Planned') : 'No plan'); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
           volumes: {
             count: mine.length, gib: Math.round(mine.reduce((n, v) => n + (v.gib ?? 0), 0) * 10) / 10, decided: mine.filter(v => decided.has(v.id)).length,
-            byMethod: count(v => v.method), copies: count(v => copyState.get(v.id) ?? 'No copy'),
-            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: v.method, decided: decided.has(v.id), copy: copyState.get(v.id) ?? null })),
+            byMethod: count(methodOf), copies: count(v => copyState.get(v.id) ?? 'No copy'),
+            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyState.get(v.id) ?? null })),
           },
           logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
             const cluster = clusters[side];

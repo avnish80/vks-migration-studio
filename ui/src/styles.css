@@ -165,6 +165,8 @@ textarea { min-height: 72px; resize: vertical; }
 .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
 .actions { display: flex; gap: 8px; margin-top: 16px; }
 .alert { display: flex; gap: 10px; padding: 10px 14px; border-radius: var(--radius); border: 1px solid; margin-bottom: 16px; }
+.alert.stack { flex-direction: column; gap: 4px; }
+.alert.stack > * { margin: 0; }
 .alert.error { background: var(--danger-bg); border-color: var(--danger); }
 .alert.info { background: var(--info-bg); border-color: var(--info-border); }
 .alert.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-fg); }
