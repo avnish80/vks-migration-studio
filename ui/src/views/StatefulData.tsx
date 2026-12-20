@@ -3,6 +3,7 @@ import { api, type StoragePlan, type VolumePlan } from '../api';
 import { addUnsavedGuard } from '../router';
 
 import { VolumeCopy } from './VolumeCopy';
+import { VolumeAdoption } from './VolumeAdoption';
 const METHOD_LABEL: Record<string, string> = {
   'app-replication': 'Application replication',
   'fcd-adoption': 'Zero-copy adoption',
@@ -180,6 +181,7 @@ function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { pro
         </div>
       </form>
       {row.kind === 'PersistentVolumeClaim' && row.decision.strategy === 'Rsync volume copy' && <VolumeCopy projectId={projectId} row={row} />}
+      {row.kind === 'PersistentVolumeClaim' && row.decision.strategy === 'vSphere volume adoption (FCD)' && <VolumeAdoption projectId={projectId} row={row} />}
       {row.unknowns.length > 0 && <details><summary>What the plan cannot check</summary><ul className="plain">{row.unknowns.map((u, i) => <li key={i} className="hint">{u}</li>)}</ul></details>}
     </aside>
   );

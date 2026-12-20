@@ -19,6 +19,7 @@ function vcenterOf(settings: string): VCenter | null {
 function modules(core: Core) {
   return {
     storage: core.modules.storage as { plan: (raw: unknown, target: unknown, settings: Record<string, Decision>, options?: { vcenter: string | null }) => StoragePlan; validateSettings: (raw: unknown, settings: unknown) => Record<string, Decision>; STRATEGIES: string[]; FIELDS: string[] },
+    adoption: core.modules.adoption as { runbook: (raw: unknown, claimId: string, options: Record<string, string | undefined>) => { ok: boolean; reasons: string[]; filename?: string; script?: string; [k: string]: unknown } },
     mover: core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => Recommendations; METHODS: Record<string, { label: string; strategy: string; downtime: string }> },
   };
 }
@@ -39,7 +40,7 @@ async function decisions(db: DB, projectId: string): Promise<Record<string, Deci
  * storage planner. Nothing here moves data.
  */
 export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
-  const { storage, mover } = modules(core);
+  const { storage, mover, adoption } = modules(core);
 
   // Query strings are not coerced (strict validation), so the throughput arrives as digits.
   app.get<{ Params: { id: string }; Querystring: { copyMiBps?: string } }>('/api/projects/:id/storage', {
@@ -92,6 +93,34 @@ export function storageRoutes(app: FastifyInstance, db: DB, core: Core): void {
     if (!done) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
     await record(db, 'storage.options', `project/${request.params.id}`, { vcenter });
     return { vcenter: vcenter === 'unknown' ? null : vcenter };
+  });
+
+  /**
+   * The zero-copy adoption runbook for one claim (same Supervisor namespace): a script the operator
+   * runs stage by stage with their own kubeconfig. Read-only: nothing is run and no cluster is contacted.
+   */
+  app.post<{ Params: { id: string }; Body: { claimId: string; supervisorContext?: string; supervisorNamespace?: string; snapshotClass?: string } }>('/api/projects/:id/storage/adoption', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['claimId'], properties: {
+      claimId: { type: 'string', minLength: 1, maxLength: 600 },
+      supervisorContext: { type: 'string', maxLength: 200 }, supervisorNamespace: { type: 'string', maxLength: 63 }, snapshotClass: { type: 'string', maxLength: 253 },
+    } } },
+  }, async (request, reply) => {
+    const p = await db.selectFrom('projects').select(['id', 'source_cluster_id', 'target_cluster_id']).where('id', '=', request.params.id).executeTakeFirst();
+    if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    const source = await latest(db, p.id, 'source');
+    if (!source) return reply.code(409).send({ error: 'Conflict', message: 'Collect or import a source inventory first.' });
+    const { claimId } = request.body;
+    const ids = [p.source_cluster_id, p.target_cluster_id].filter((x): x is string => !!x);
+    const clusters = ids.length ? await db.selectFrom('clusters').select(['id', 'context_name']).where('id', 'in', ids).execute() : [];
+    const decision = (await decisions(db, p.id))[claimId] ?? {};
+    const clean = (v: string | undefined) => v?.trim() || undefined;
+    const book = adoption.runbook(source.inventory, claimId, {
+      sourceContext: clusters.find(c => c.id === p.source_cluster_id)?.context_name, targetContext: clusters.find(c => c.id === p.target_cluster_id)?.context_name,
+      supervisorContext: clean(request.body.supervisorContext), supervisorNamespace: clean(request.body.supervisorNamespace), snapshotClass: clean(request.body.snapshotClass),
+      targetClaim: clean(decision.targetPVC),
+    });
+    if (book.ok) await record(db, 'storage.adoption.runbook', `project/${p.id}`, { claim: claimId, file: book.filename });
+    return { claimId, sourceSnapshotId: source.id, decided: decision.strategy ?? null, ...book };
   });
 
   /** Record (or clear, with an empty decision) the operator's decision for one volume. */

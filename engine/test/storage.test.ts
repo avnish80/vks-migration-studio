@@ -101,4 +101,29 @@ describe('data movement plan', () => {
     expect((await call('PUT', `/api/projects/${pid}/storage`, { claimId: UP, decision: {} })).statusCode).toBe(200);
     expect((await call('GET', `/api/projects/${pid}/storage`)).json().orphanedDecisions).toEqual([]);
   });
+  it('writes the zero-copy adoption runbook for a VKS volume and says why not for others', async () => {
+    const pid = await project();
+    const res = await call('POST', `/api/projects/${pid}/storage/adoption`, { claimId: PG, supervisorContext: ' sup ', supervisorNamespace: 'tenant-a' });
+    expect(res.statusCode, res.body).toBe(200);
+    const book = res.json();
+    expect(book).toMatchObject({ ok: true, claimId: PG, decided: null, filename: 'adopt-app-pg-data.sh', facts: { supervisorClaim: 'fcd-1', volume: 'pv-1' }, settings: { supervisorContext: 'sup', supervisorNamespace: 'tenant-a', targetClaim: 'pg-data' } });
+    expect(book.script).toContain("SUP_PVC='fcd-1'");
+    expect(book.script).toContain('SUP_NS="${SUP_NS:-tenant-a}"');
+    expect(book.stages.map((s: { stage: string }) => s.stage)).toEqual(['discover', 'snapshot', 'remove-source', 'adopt', 'verify', 'cleanup', 'release-snapshot', 'restore-source']);
+    // The decision's target claim name is used, and the decided method is reported.
+    await call('PUT', `/api/projects/${pid}/storage`, { claimId: PG, decision: { strategy: 'vSphere volume adoption (FCD)', targetPVC: 'pg-data-new' } });
+    const renamed = (await call('POST', `/api/projects/${pid}/storage/adoption`, { claimId: PG })).json();
+    expect(renamed).toMatchObject({ ok: true, decided: 'vSphere volume adoption (FCD)', settings: { supervisorContext: null, targetClaim: 'pg-data-new' } });
+
+    const none = (await call('POST', `/api/projects/${pid}/storage/adoption`, { claimId: UP })).json();
+    expect(none.ok).toBe(false);
+    expect(none.script).toBeUndefined();
+    expect(none.reasons[0]).toContain('PersistentVolume is not in the inventory');
+    const unsafe = (await call('POST', `/api/projects/${pid}/storage/adoption`, { claimId: PG, supervisorContext: '$(id)' })).json();
+    expect(unsafe.ok).toBe(false);
+    expect((await call('POST', `/api/projects/${pid}/storage/adoption`, {})).statusCode).toBe(400);
+    expect((await call('POST', '/api/projects/nope/storage/adoption', { claimId: PG })).statusCode).toBe(404);
+    const audit = (await call('GET', '/api/audit?limit=20')).json().items.filter((a: { action: string }) => a.action === 'storage.adoption.runbook');
+    expect(audit).toHaveLength(2);   // only written runbooks are recorded
+  });
 });
