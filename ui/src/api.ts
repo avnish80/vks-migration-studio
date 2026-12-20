@@ -91,7 +91,7 @@ export interface AppGroup {
   members: { resource: string; namespace: string; kind: string; name: string; present: boolean; workloadId: string | null; state: string | null; blockers: number; reviews: number; plan?: { id: string; blockers: number } | null; run?: { id: string; state: string } | null }[];
   pilots?: Record<string, number>;
   summary: { workloads: number; missing: number; blocked: number; review: number; states: Record<string, number> };
-  volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; decided: boolean; copy: string | null }[] };
+  volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null }[] };
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused' | 'Failed'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
 }

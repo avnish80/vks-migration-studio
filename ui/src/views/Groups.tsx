@@ -152,15 +152,15 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
           {editing && editing.volumes.items.length > 0 && (
             <>
               <h3>Volumes of this group</h3>
-              <ul className="plain">{editing.volumes.items.map(v => <li key={v.id}>{v.namespace}/{v.name} <span className="hint">{v.gib ?? '?'} GiB · {METHOD_LABEL[v.method] ?? v.method}{v.decided ? ' · decided' : ' · no decision'}{v.copy ? ` · copy: ${v.copy}` : ''}</span></li>)}</ul>
+              <ul className="plain">{editing.volumes.items.map(v => <li key={v.id}>{v.namespace}/{v.name} <span className="hint">{v.gib ?? '?'} GiB · {METHOD_LABEL[v.method] ?? v.method}{v.suggested ? ' (suggested)' : ''}{v.decided ? ' · decided' : ' · no decision'}{v.copy ? ` · copy: ${v.copy}` : ''}</span></li>)}</ul>
               {editing.logins.some(l => l.present === false) && (
-                <div className="alert warn"><p>Data logins still to create for copies (one per namespace and side):</p>
+                <div className="alert stack warn"><p>Data logins still to create for copies (one per namespace and side):</p>
                   <ul className="plain">{editing.logins.filter(l => l.present === false).map(l => <li key={`${l.namespace}/${l.side}`}><code>{l.command}</code></li>)}</ul></div>
               )}
             </>
           )}
           {editing && editing.lastAction && (
-            <div className={`alert ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' ? 'warn' : 'info'}`} role="status">
+            <div className={`alert stack ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' ? 'warn' : 'info'}`} role="status">
               <p>Last action: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'not started'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
               <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
@@ -216,7 +216,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               <h3>Move this group's volumes with Velero</h3>
               <p className="hint">For groups whose volumes all have the decision Velero/Kopia backup and restore. One shot: with the applications stopped, the source backs up every claim in the group's namespaces and moves the data to S3; the target then restores the claims (not the workloads) with the StorageClass you chose. Velero works by namespace, so every claim in those namespaces must be part of the group. Needs Velero with data movement on both clusters, the read-only backup location on the target (scripts/velero-source-location.sh, once), and a Velero login on each cluster.</p>
               {(list.veleroLogins ?? []).some(l => !l.present) && (
-                <div className="alert warn"><p>Velero logins still to create and add to the engine's kubeconfig:</p>
+                <div className="alert stack warn"><p>Velero logins still to create and add to the engine's kubeconfig:</p>
                   <ul className="plain">{(list.veleroLogins ?? []).filter(l => !l.present).map(l => <li key={l.side}><code>{l.command}</code></li>)}</ul></div>
               )}
               <label htmlFor="group-velero-confirm">Type {editing.name} to confirm</label>
