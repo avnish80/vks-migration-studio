@@ -36,7 +36,7 @@ const STAGES=[
  ['adopt','Create the claim on the target','Creates a static PersistentVolume in the target cluster that points at the same Supervisor claim, and the claim bound to it, and waits until it is Bound.'],
  ['verify','Look at the data on the target','Starts a Pod on the target that mounts the claim read-only and lists its files.'],
  ['cleanup','Remove the reader Pod','Deletes the reader Pod. Start the application on the target after this.'],
- ['release-snapshot','Delete the snapshot when rollback is no longer needed','Asks you to type the claim\'s name, checks the source PersistentVolume is gone, then deletes the Supervisor snapshot.'],
+ ['release-snapshot','Delete the snapshot when rollback is no longer needed','Asks you to type the claim\'s name, checks that no delete of the original source volume is pending, then deletes the Supervisor snapshot.'],
  ['restore-source','Rollback: give the volume back to the source cluster','For use instead of "adopt", or after deleting the target claim: creates the static PersistentVolume and claim in the source cluster again. Refuses while the target still has the claim.'],
 ];
 
@@ -370,8 +370,18 @@ stage_cleanup() {
 
 stage_release_snapshot() {
   settings; load_state; supervisor_chain
-  [ -z "$(name_of src get pv "$EXPECT_PV")" ] || die "The source still has PersistentVolume $EXPECT_PV. Deleting the snapshot now could let a pending delete remove the disk."
-  [ -z "$(name_of src -n "$NS" get pvc "$CLAIM")" ] || die "The source has claim $NS/$CLAIM. Keep the snapshot."
+  # The snapshot is what stops a pending delete of the original source volume from removing the disk.
+  # It may go when that volume is gone (adopted, or given back to the source under a new
+  # PersistentVolume), or when nothing was removed at all and the original claim is intact.
+  if [ -n "$(name_of src get pv "$EXPECT_PV")" ]; then
+    local pvdel claimpv claimdel
+    pvdel=$(src get pv "$EXPECT_PV" -o jsonpath='{.metadata.deletionTimestamp}') || die "Could not read PersistentVolume $EXPECT_PV on the source."
+    [ -z "$pvdel" ] || die "The source PersistentVolume $EXPECT_PV is still being deleted. Deleting the snapshot now could let that delete remove the disk. Keep the snapshot."
+    [ -n "$(name_of src -n "$NS" get pvc "$CLAIM")" ] || die "The source still has PersistentVolume $EXPECT_PV without its claim. Deleting the snapshot now could let a pending delete remove the disk. Keep the snapshot."
+    claimpv=$(src -n "$NS" get pvc "$CLAIM" -o jsonpath='{.spec.volumeName}') || die "Could not read claim $NS/$CLAIM on the source."
+    claimdel=$(src -n "$NS" get pvc "$CLAIM" -o jsonpath='{.metadata.deletionTimestamp}') || die "Could not read claim $NS/$CLAIM on the source."
+    [ "$claimpv" = "$EXPECT_PV" ] && [ -z "$claimdel" ] || die "The source claim $NS/$CLAIM is being deleted or no longer uses $EXPECT_PV. Keep the snapshot."
+  fi
   confirm "This deletes Supervisor snapshot $SUP_NS/$SNAPSHOT. After this there is no rollback point for the adoption."
   sup -n "$SUP_NS" delete volumesnapshot "$SNAPSHOT" --timeout=5m
   say "The snapshot is deleted."
