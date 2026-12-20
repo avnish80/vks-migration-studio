@@ -207,6 +207,45 @@ describe('stateful data', () => {
     expect(await screen.findByText('Plan incomplete')).toBeTruthy();
   });
 
+  it('writes the adoption runbook for a volume decided as zero-copy, or says why not', async () => {
+    window.history.replaceState(null, '', '/estate?project=p1');
+    const row = { id: 'app/PersistentVolumeClaim/data', kind: 'PersistentVolumeClaim', namespace: 'app', name: 'data', request: '5Gi', gib: 5, accessModes: ['ReadWriteOnce'], volumeMode: 'Filesystem',
+      sourceClass: 'vsan', driver: 'csi.vsphere.vmware.com', consumers: ['app/Deployment/web'], application: null,
+      method: 'fcd-adoption', label: 'Zero-copy adoption', strategy: 'vSphere volume adoption (FCD)', downtime: 'Minutes', reasons: ['VKS volume backed by a vSphere disk.'], cautions: [], prerequisites: [], alternatives: ['rsync-copy'],
+      targetClass: { name: 'vsan', provisioner: 'csi.vsphere.vmware.com', why: 'same name as the source' }, copyHours: null, decision: { strategy: 'vSphere volume adoption (FCD)', targetClass: 'vsan' }, status: 'Plan incomplete', missing: [], blockers: [], unknowns: [] };
+    let refuse = false;
+    const calls = mockApi({
+      'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
+      'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/snapshots': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [{ id: 'w1', resource: 'app/Deployment/web', kind: 'Deployment', namespace: 'app', name: 'web', state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null }] } }),
+      'GET /api/projects/p1/storage?copyMiBps=100': () => ({ status: 200, body: { sourceSnapshotId: 's', targetSnapshotId: 't', copyMiBps: 100, vcenter: 'same', strategies: ['vSphere volume adoption (FCD)', 'Rsync volume copy'], targetClasses: [{ name: 'vsan', provisioner: 'csi.vsphere.vmware.com', default: true }],
+        totals: { 'fcd-adoption': { volumes: 1, gib: 5 } }, gaps: [], groups: [], rows: [row] } }),
+      'POST /api/projects/p1/storage/adoption': () => ({ status: 200, body: refuse
+        ? { claimId: row.id, ok: false, reasons: ['The source is not a VKS cluster.'], reference: 'https://example.test/procedure', decided: row.decision.strategy, facts: null }
+        : { claimId: row.id, ok: true, reasons: [], reference: 'https://example.test/procedure', decided: row.decision.strategy, filename: 'adopt-app-data.sh', script: '#!/usr/bin/env bash\n',
+          facts: { namespace: 'app', claim: 'data', volume: 'pvc-1', supervisorClaim: 'sup-claim-1', size: '5Gi', fsType: 'ext4', consumers: ['app/Deployment/web'] },
+          cautions: ['There is no second copy of the data.'], settings: { sourceContext: 's', targetContext: 't', supervisorContext: 'sup', supervisorNamespace: 'tenant-a', snapshotClass: 'volumesnapshotclass-delete', targetNamespace: 'app', targetClaim: 'data' },
+          stages: [{ stage: 'discover', title: 'Read the chain and check it', detail: 'Changes nothing.', command: 'bash adopt-app-data.sh discover' }, { stage: 'remove-source', title: 'Remove the source claim', detail: 'Asks first.', command: 'bash adopt-app-data.sh remove-source' }] } }),
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText('Open app/data'));
+    expect(await screen.findByText('Adopt the disk (zero-copy)')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Supervisor context (optional)'), { target: { value: ' sup ' } });
+    fireEvent.change(screen.getByLabelText('Supervisor namespace of both clusters (optional)'), { target: { value: 'tenant-a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Write the runbook' }));
+    expect(await screen.findByRole('button', { name: 'Download adopt-app-data.sh' })).toBeTruthy();
+    expect(JSON.parse(String(calls.find(c => c.init?.method === 'POST')!.init!.body))).toEqual({ claimId: row.id, supervisorContext: 'sup', supervisorNamespace: 'tenant-a' });
+    expect(screen.getByText('bash adopt-app-data.sh remove-source')).toBeTruthy();
+    expect(screen.getByText('There is no second copy of the data.')).toBeTruthy();
+    expect(screen.getByText(/Supervisor claim sup-claim-1/)).toBeTruthy();
+    refuse = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Write the runbook' }));
+    expect(await screen.findByText('The source is not a VKS cluster.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Download adopt-app-data.sh' })).toBeNull();
+  });
+
   it('creates a suggested group, and keeps a one-namespace group to its namespace', async () => {
     window.history.replaceState(null, '', '/estate?project=p1');
     const w = (namespace: string, name: string) => ({ id: `${namespace}-${name}`, resource: `${namespace}/Deployment/${name}`, kind: 'Deployment', namespace, name, state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null });

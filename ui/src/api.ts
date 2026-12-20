@@ -109,3 +109,11 @@ export interface StoragePlan {
   targetClasses: { name: string; provisioner: string; default: boolean }[]; totals: Record<string, { volumes: number; gib: number }>;
   gaps: { resource: string; reason: string }[]; groups: unknown[]; orphanedDecisions?: string[]; rows: VolumePlan[];
 }
+
+export interface AdoptionRunbook {
+  claimId: string; ok: boolean; reasons: string[]; reference: string; decided: string | null;
+  facts: { namespace: string; claim: string; volume: string | null; supervisorClaim: string | null; size: string | null; fsType: string; consumers: string[] } | null;
+  filename?: string; script?: string; cautions?: string[];
+  settings?: { sourceContext: string | null; targetContext: string | null; supervisorContext: string | null; supervisorNamespace: string | null; snapshotClass: string; targetNamespace: string; targetClaim: string };
+  stages?: { stage: string; title: string; detail: string; command: string }[];
+}

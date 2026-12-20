@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.10` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.10`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.11` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.11`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.10
+  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.11
 docker exec vks-studio cat /data/token
 ```
 
@@ -197,6 +197,32 @@ Progress and the result per claim are shown on the group. `STUDIO_VELERO_NAMESPA
 `velero`) and `STUDIO_VELERO_SOURCE_LOCATION` (when the source has several backup locations) adjust
 it. The backup is kept for seven days and then expires. This method has unit tests but no
 end-to-end test in CI; treat the first move on a new platform as a rehearsal.
+
+### Adopt a VKS volume without copying (assisted)
+
+For a volume of a VKS cluster whose target cluster is in the **same Supervisor namespace**. The disk stays where it is: a static PersistentVolume in the target cluster points at the Supervisor claim the source volume already uses. The Studio writes a script for the claim; **you run it, and the Studio changes nothing on any cluster**. It follows the validated VKS-to-VKS procedure (scenario 1), which its authors describe as a proof of concept: rehearse it with a disposable volume first, and keep an independent backup.
+
+1. Under **Stateful data**, open the claim, choose the method **vSphere volume adoption (FCD)** and **Save decision**.
+2. In **Adopt the disk (zero-copy)**, optionally fill in the Supervisor's kubeconfig context and the Supervisor namespace, then **Write the runbook** and download `adopt-<namespace>-<claim>.sh`.
+3. On a machine whose kubeconfig has the source cluster, the target cluster and the Supervisor, run the stages in order and read what each prints:
+
+   ```bash
+   export SUP_CONTEXT=<supervisor context> SUP_NS=<supervisor namespace>   # if not filled in above
+   bash adopt-shop-data.sh discover          # reads and checks; changes nothing
+   # stop the application on the source and keep it stopped
+   bash adopt-shop-data.sh snapshot          # Supervisor snapshot that protects the disk
+   bash adopt-shop-data.sh remove-source     # deletes the source claim and PersistentVolume; asks first
+   bash adopt-shop-data.sh adopt             # creates the claim on the target
+   bash adopt-shop-data.sh verify            # lists the files from a read-only Pod on the target
+   bash adopt-shop-data.sh cleanup           # removes that Pod; then start the application on the target
+   bash adopt-shop-data.sh release-snapshot  # only when rollback is no longer needed; asks first
+   ```
+
+   To roll back after `remove-source`, run `restore-source` instead of `adopt` (or after deleting the target claim and its PersistentVolume): it gives the volume back to the source cluster.
+
+What the script checks before it deletes the source claim: the claim, PersistentVolume and Supervisor claim are the ones in the inventory; the Supervisor claim is in the namespace you gave (otherwise the clusters are not in one Supervisor namespace and it stops); no Pod uses the claim and the volume is detached; the snapshot is ready; and the target does not already have the claim. A query that fails is never read as "not there". It never removes finalizers, never forces a deletion and never changes a reclaim policy; if a stage stops, leave things as they are and read its message.
+
+The login for the Supervisor needs to read PersistentVolumes and to manage claims and VolumeSnapshots in the Supervisor namespace. The adopted claim on the target has no StorageClass, which is expected. Not covered in this release: a target in another Supervisor namespace or vCenter (those procedures need vCenter access), sources that are not VKS clusters, shared and raw block volumes.
 
 ### Operations
 

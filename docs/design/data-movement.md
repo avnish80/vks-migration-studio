@@ -35,6 +35,14 @@ of a running database is not consistent.
   old registration and keeps the disk, then `CnsRegisterVolume` registers it in the target
   namespace. The Supervisor PersistentVolume's reclaim policy is not changed in either case.
 
+What the Studio does for this method today (1.4): for a VKS source whose target is in the same
+Supervisor namespace it writes a runbook script per claim (`dist/adoption.js`), which the operator
+runs stage by stage: discover, snapshot, remove-source, adopt, verify, cleanup, release-snapshot,
+and restore-source for rollback. The engine runs none of it and holds no Supervisor or vCenter
+login. This is the one method in which the source claim is deleted, so it stays in the operator's
+hands; the other scenarios (another Supervisor namespace, another vCenter, non-VKS vSphere CSI
+sources) are documented by the playbook and not yet written by the Studio.
+
 ### 2. vMotion to the target vCenter, then adoption
 
 1. Stop the application and confirm the volume is detached.
