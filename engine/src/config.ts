@@ -24,6 +24,9 @@ export interface Config {
   pvMigrateValues?: string;
   /** Image for the Jobs that compare source and target (needs sh, find, sort, xargs, sha256sum, stat). Default: pv-migrate's rsync image. */
   verifyImage?: string;
+  /** Velero's namespace on the clusters, and which of the source's backup locations to use when it has several. */
+  veleroNamespace: string;
+  veleroSourceLocation?: string;
   copyParallel: number;
 }
 
@@ -49,6 +52,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     pvMigrate: env.STUDIO_PV_MIGRATE || 'pv-migrate',
     pvMigrateValues: env.STUDIO_PV_MIGRATE_VALUES || undefined,
     verifyImage: env.STUDIO_VERIFY_IMAGE || undefined,
+    veleroNamespace: env.STUDIO_VELERO_NAMESPACE || 'velero',
+    veleroSourceLocation: env.STUDIO_VELERO_SOURCE_LOCATION || undefined,
     copyParallel,
   };
 }

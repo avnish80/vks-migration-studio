@@ -212,6 +212,53 @@ describe('volume copies', () => {
     expect((await call('POST', '/api/groups/nope/copies/seed')).statusCode).toBe(404);
   });
 
+  it('moves a group with Velero once every claim has the Velero decision and both logins exist', async () => {
+    const pid = await project();
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] })).json().id;
+    const group = async () => (await call('GET', `/api/projects/${pid}/groups`)).json();
+    const action = async () => { for (let i = 0; i < 200; i++) { const a = (await group()).items[0].lastAction; if (a.state !== 'Running') return a; await new Promise(r => setTimeout(r, 25)); } throw new Error('action did not finish'); };
+    const go = (body: object = { confirmGroup: 'shop', writersStopped: true }) => call('POST', `/api/groups/${gid}/velero`, body);
+
+    expect((await go({ confirmGroup: 'shop' })).statusCode).toBe(400);
+    expect((await go({ confirmGroup: 'x', writersStopped: true })).statusCode).toBe(400);
+    let res = await go();   // the claim's decision is still a direct copy
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('Not set for: app/uploads');
+    await call('PUT', `/api/projects/${pid}/storage`, { claimId: CLAIM, decision: { targetClass: 'vsan', strategy: 'Velero/Kopia backup and restore' } });
+    res = await go();
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('scripts/velero-kubeconfig.sh lab-source source and scripts/velero-kubeconfig.sh lab-target target');
+    expect((await group()).veleroLogins.map((l: { present: boolean }) => l.present)).toEqual([false, false]);
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app', 'lab-source-velero', 'lab-target-velero']));
+
+    scenario({ velero: 'Refused' });
+    expect((await go()).statusCode).toBe(202);
+    let last = await action();
+    expect(last).toMatchObject({ kind: 'velero', state: 'Refused' });
+    expect(last.note).toContain('Pods in namespace app on the source still use the claims');
+    expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toHaveLength(0);
+
+    scenario({});
+    expect((await go()).statusCode).toBe(202);
+    last = await action();
+    expect(last).toMatchObject({ kind: 'velero', state: 'Done' });
+    expect(last.items).toEqual([{ claimId: CLAIM, namespace: 'app', claim: 'uploads', outcome: 'restored', message: null }]);
+    const request = JSON.parse(fs.readFileSync(path.join(dir, 'velero-request.json'), 'utf8'));
+    expect(request).toMatchObject({ kind: 'VeleroMoveRequest', claims: [{ namespace: 'app', name: 'uploads', targetClass: 'vsan' }],
+      source: { context: 'lab-source-velero', clusterUid: '11111111-1111-1111-1111-111111111111', veleroNamespace: 'velero' }, target: { context: 'lab-target-velero', veleroNamespace: 'velero' } });
+    expect(request.name).toMatch(/^studio-[a-f0-9]{8}-2$/);   // the second attempt has its own backup name
+    // The moved claim has a finished copy record, so it can be compared like any other copy.
+    const copies = (await call('GET', `/api/projects/${pid}/copies`)).json().items;
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toMatchObject({ state: 'Copied', claimId: CLAIM, targetClass: 'vsan', actions: ['verify'], options: { method: 'velero' } });
+
+    scenario({ velero: 'Failed' });
+    await go();
+    last = await action();
+    expect(last).toMatchObject({ state: 'Failed' });
+    expect(last.items[0]).toMatchObject({ outcome: 'failed', message: 'Not restored on the target.' });
+  });
+
   it('refuses to start without both data logins and says how to create them', async () => {
     const pid = await project();
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));

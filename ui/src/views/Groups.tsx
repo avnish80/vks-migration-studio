@@ -7,9 +7,9 @@ const scopeText = (g: { scope: string; namespace: string | null; namespaces: str
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
 
-const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
+const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', velero: 'Move with Velero', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
 const PILOT_BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
-const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', planned: 'planned', blocked: 'plan has blockers', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed' };
+const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', planned: 'planned', blocked: 'plan has blockers', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed', restored: 'restored on the target', failed: 'failed' };
 
 interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; namespace: string; members: Set<string> }
 
@@ -46,6 +46,8 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
   const [prereq, setPrereq] = useState(false);
   const [pilotConfirm, setPilotConfirm] = useState('');
   const [external, setExternal] = useState(false);
+  const [veleroConfirm, setVeleroConfirm] = useState('');
+  const [veleroStopped, setVeleroStopped] = useState(false);
 
   const run = async (work: () => Promise<unknown>, done?: () => void) => {
     setBusy(true); setError(undefined);
@@ -158,8 +160,8 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
             </>
           )}
           {editing && editing.lastAction && (
-            <div className={`alert ${editing.lastAction.state === 'Refused' ? 'warn' : 'info'}`} role="status">
-              <p>Last action: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'checking…' : editing.lastAction.state === 'Done' ? 'done' : 'not started'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
+            <div className={`alert ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' ? 'warn' : 'info'}`} role="status">
+              <p>Last action: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'not started'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
               <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
           )}
@@ -206,6 +208,22 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               <label className="check"><input type="checkbox" checked={stopped} onChange={e => setStopped(e.target.checked)} /> Every application of this group is stopped on the source and will not be started there again</label>
               <div className="actions">
                 <button className="btn outline" type="button" disabled={busy || confirm !== editing.name || !stopped || editing.lastAction?.state === 'Running'} onClick={() => void run(() => api(`/api/groups/${editing.id}/copies/final`, { method: 'POST', body: JSON.stringify({ confirmGroup: confirm, writersStopped: stopped }) }), () => { setConfirm(''); setStopped(false); })}>Run final copy for the group</button>
+              </div>
+            </section>
+          )}
+          {editing && editing.volumes.items.length > 0 && (
+            <section aria-label="Move with Velero">
+              <h3>Move this group's volumes with Velero</h3>
+              <p className="hint">For groups whose volumes all have the decision Velero/Kopia backup and restore. One shot: with the applications stopped, the source backs up every claim in the group's namespaces and moves the data to S3; the target then restores the claims (not the workloads) with the StorageClass you chose. Velero works by namespace, so every claim in those namespaces must be part of the group. Needs Velero with data movement on both clusters, the read-only backup location on the target (scripts/velero-source-location.sh, once), and a Velero login on each cluster.</p>
+              {(list.veleroLogins ?? []).some(l => !l.present) && (
+                <div className="alert warn"><p>Velero logins still to create and add to the engine's kubeconfig:</p>
+                  <ul className="plain">{(list.veleroLogins ?? []).filter(l => !l.present).map(l => <li key={l.side}><code>{l.command}</code></li>)}</ul></div>
+              )}
+              <label htmlFor="group-velero-confirm">Type {editing.name} to confirm</label>
+              <input id="group-velero-confirm" value={veleroConfirm} onChange={e => setVeleroConfirm(e.target.value)} autoComplete="off" />
+              <label className="check"><input type="checkbox" checked={veleroStopped} onChange={e => setVeleroStopped(e.target.checked)} /> Every application of this group is stopped on the source and will not be started there again (Velero move)</label>
+              <div className="actions">
+                <button className="btn outline" type="button" disabled={busy || veleroConfirm !== editing.name || !veleroStopped || editing.lastAction?.state === 'Running'} onClick={() => void run(() => api(`/api/groups/${editing.id}/velero`, { method: 'POST', body: JSON.stringify({ confirmGroup: veleroConfirm, writersStopped: veleroStopped }) }), () => { setVeleroConfirm(''); setVeleroStopped(false); })}>Back up and restore with Velero</button>
               </div>
             </section>
           )}

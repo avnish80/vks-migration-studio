@@ -92,8 +92,11 @@ is recommended with a prompt to confirm.
    log kept, and a read-only comparison of source and target (file count, size, content hash,
    owners and modes). Application groups run a group's copies together. The operator scales the
    application.
-3. **Orchestrate Velero with S3**: check Velero and the data mover on both sides, run backup and
-   restore, map classes with resource modifiers.
+3. **Orchestrate Velero with S3** (this release): per application group and one shot. A Velero
+   login on each cluster, a read-only view of the source's backups on the target
+   (`scripts/velero-source-location.sh`), then `dist/velero-runner.py` checks both sides, runs one
+   Backup with snapshot data movement and one Restore of the claims, and maps StorageClasses with
+   a resource modifier. Unit-tested; not yet proven end to end in CI.
 4. **Zero-copy, assisted then executed**: generate the exact steps and verify each one (needs a
    Supervisor-namespace login); later run them.
 

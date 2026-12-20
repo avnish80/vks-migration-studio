@@ -8,6 +8,7 @@ import { record } from '../audit.js';
 import { CopyError, dataContext } from '../copy.js';
 import { lastActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
 import type { JobRunner } from '../jobs.js';
+import { requestGroupVelero, veleroLogins } from '../groupVelero.js';
 import { PilotError } from '../pilot.js';
 import { groupPilotStep, pilotMembers, type PilotStep } from '../groupPilots.js';
 import { listContexts } from '../kube.js';
@@ -92,11 +93,13 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     } catch { /* kubeconfig unreadable: logins are shown as unknown */ }
 
     const actions = await lastActions(db, p.id);
+    const velero = await veleroLogins(db, config, p.id);
     const pilots = new Map<string, Awaited<ReturnType<typeof pilotMembers>>>();
     for (const g of rows) pilots.set(g.id, await pilotMembers(db, g));
     const grouped = new Set(memberRows.map(m => m.resource_id));
     const applications = workloads.filter(w => w.state !== 'NotInLatestSnapshot' && effectivePlatform(w.platform, w.platform_override) === null);
     return {
+      veleroLogins: velero,
       ungrouped: applications.filter(w => !grouped.has(w.resource_id)).length,
       applications: applications.length,
       items: rows.map(g => {
@@ -222,6 +225,15 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
     try { return reply.code(202).send({ id: await requestGroupFinal(db, copyJobs, g, request.body ?? {}) }); }
+    catch (e) { return fail(reply, e); }
+  });
+
+  /** Move all the group's volumes with Velero: one backup on the source, one restore on the target. */
+  app.post<{ Params: { gid: string }; Body: { confirmGroup?: string; writersStopped?: boolean } }>('/api/groups/:gid/velero', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, writersStopped: { type: 'boolean' } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    try { return reply.code(202).send({ id: await requestGroupVelero(db, core, config, copyJobs, g, request.body ?? {}) }); }
     catch (e) { return fail(reply, e); }
   });
 

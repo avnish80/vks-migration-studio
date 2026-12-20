@@ -95,7 +95,7 @@ export interface AppGroup {
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
 }
-export interface GroupList { ungrouped: number; applications: number; items: AppGroup[] }
+export interface GroupList { ungrouped: number; applications: number; items: AppGroup[]; veleroLogins?: { side: string; context: string; present: boolean; command: string }[] }
 export interface GroupSuggestion { name: string; scope: 'namespace' | 'multi'; namespace: string | null; namespaces: string[]; members: string[]; reason: string }
 export interface CopyVerification { status: string; at: string; reason: string | null; warning: string | null; contentMatches?: boolean; ownershipMatches?: boolean | null; unreadable?: number; source?: { files?: number; bytes?: number }; target?: { files?: number; bytes?: number } }
 export interface VolumeCopy {
