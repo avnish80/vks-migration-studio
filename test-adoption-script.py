@@ -84,7 +84,7 @@ if verb=='delete':
     if k not in objects:
         if '--ignore-not-found' in flags:save();sys.exit(0)
         fail('Error from server (NotFound)')
-    if k in c.get('stuck',[]):fail('error: timed out waiting for the condition')
+    if k in c.get('stuck',[]):objects[k].setdefault('metadata',{})['deletionTimestamp']='2026-01-01T00:00:00Z';fail('error: timed out waiting for the condition')
     del objects[k];print(rest[1]+' "'+rest[2]+'" deleted');save();sys.exit(0)
 if verb=='apply':
     text=sys.stdin.read();parsed=list(documents(text))
@@ -232,7 +232,12 @@ ok(w.run('restore-source'),'back on the source')
 back=w.load()['src']['objects']
 assert back['pv/studio-restored-shop-data']['spec']['csi']['volumeHandle']=='aaaa1111-bbbb2222' and back['pvc/shop/data']['spec']['volumeName']=='studio-restored-shop-data'
 stopped(w.run('restore-source'),'already has claim')
-stopped(w.run('release-snapshot','shop/data\n'),'Keep the snapshot')
+# After the rollback the original volume is gone, so the snapshot may go too.
+ok(w.run('release-snapshot','shop/data\n'),'snapshot is deleted')
+# Stopping before anything was removed: the claim is intact, the snapshot may go, and nothing on the source was deleted.
+w=World();w.stop_app();ok(w.run('discover'));ok(w.run('snapshot'))
+ok(w.run('release-snapshot','shop/data\n'),'snapshot is deleted')
+assert w.has('src','pvc/shop/data') and w.has('src','pv/pvc-1111') and [c for c in writes(w) if c.startswith('src: ')]==[]
 
 # The clusters are not as the inventory says, or not in one Supervisor namespace: discover stops and changes nothing.
 w=World();w.change(lambda s:s['src']['objects']['pvc/shop/data']['spec'].update(volumeName='pvc-other'))
@@ -284,6 +289,8 @@ w=World();w.stop_app();ok(w.run('discover'));ok(w.run('snapshot'))
 w.change(lambda s:s['src'].update(stuck=['pv/pvc-1111']))
 r=w.run('remove-source','shop/data\n');stopped(r,'Do not remove finalizers and do not delete the snapshot')
 stopped(w.run('adopt'),'still has PersistentVolume pvc-1111')
+stopped(w.run('release-snapshot','shop/data\n'),'still being deleted')
+assert w.has('sup','volumesnapshot/tenant-a/aaaa1111-bbbb2222-studio-adopt')
 assert not any('patch' in c or 'finalizer' in c for c in w.calls())
 w=World();w.stop_app();ok(w.run('discover'));ok(w.run('snapshot'));ok(w.run('remove-source','shop/data\n'))
 w.change(lambda s:s['dst'].update(neverBinds=True))
