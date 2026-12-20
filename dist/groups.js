@@ -20,7 +20,9 @@ const namespaceOf=id=>String(id).split('/')[0];
  * release, then everything left in a namespace. Each workload is proposed once.
  */
 function suggest(raw,allowed){
- const items=E.normalize(raw).items.filter(r=>KINDS.includes(r.kind)&&r.metadata?.namespace&&!(r.metadata.ownerReferences||[]).some(o=>o.controller));
+ // A Job made by a CronJob is part of that CronJob, not a member of its own. Workloads owned by anything else
+ // (an operator's custom resource, for example) are real members.
+ const items=E.normalize(raw).items.filter(r=>KINDS.includes(r.kind)&&r.metadata?.namespace&&!(r.metadata.ownerReferences||[]).some(o=>o.controller&&KINDS.includes(o.kind)));
  const allow=Array.isArray(allowed)?new Set(allowed):null;
  const workloads=items.map(r=>({r,id:E.id(r),ns:r.metadata.namespace})).filter(w=>!allow||allow.has(w.id));
  const taken=new Set(),out=[];

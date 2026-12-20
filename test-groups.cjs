@@ -11,6 +11,7 @@ const inv={kind:'List',items:[
  w('Deployment','solo','solo',{'app.kubernetes.io/instance':'not-helm'}),
  w('Job','solo','run-123',{},{},'nightly'),
  w('CronJob','solo','nightly'),
+ {...w('StatefulSet','tools','chi-0'),metadata:{namespace:'tools',name:'chi-0',ownerReferences:[{controller:true,kind:'ClickHouseInstallation',name:'ch'}]}},
  {apiVersion:'v1',kind:'Service',metadata:{namespace:'shop',name:'web'}},
 ]};
 const s=G.suggest(inv);
@@ -19,10 +20,10 @@ const by=n=>s.find(g=>g.name===n);
 assert.deepEqual(by('shop'),{name:'shop',scope:'multi',namespace:null,namespaces:['shop','shop-db'],members:['shop-db/StatefulSet/pg','shop/Deployment/web'],reason:'Label app.kubernetes.io/part-of=shop'});
 assert.deepEqual(by('tools-obs').members,['tools/Deployment/grafana','tools/StatefulSet/loki']);assert.equal(by('tools-obs').scope,'namespace');assert.equal(by('tools-obs').namespace,'tools');
 assert.deepEqual(by('other-obs').members,['other/Deployment/obs-thing']);
-assert.deepEqual(by('tools').members,['tools/Deployment/adhoc']);
+assert.deepEqual(by('tools').members,['tools/Deployment/adhoc','tools/StatefulSet/chi-0'],'a workload owned by an operator resource is a member');
 assert.deepEqual(by('solo').members,['solo/CronJob/nightly','solo/Deployment/solo'],'a Job owned by a CronJob is not a member of its own; an instance label without Helm is not a release');
 // Every workload is proposed exactly once.
-const all=s.flatMap(g=>g.members);assert.equal(new Set(all).size,all.length);assert.equal(all.length,8);
+const all=s.flatMap(g=>g.members);assert.equal(new Set(all).size,all.length);assert.equal(all.length,9);
 // Only allowed workloads are proposed (the engine passes applications that are not yet in a group).
 const some=G.suggest(inv,['shop/Deployment/web','tools/Deployment/adhoc']);
 assert.deepEqual(some.map(g=>[g.name,g.scope,g.members]),[['shop','namespace',['shop/Deployment/web']],['tools','namespace',['tools/Deployment/adhoc']]]);
