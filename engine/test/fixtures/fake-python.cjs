@@ -6,6 +6,18 @@ const dir = path.dirname(process.env.KUBECONFIG);
 const args = process.argv.slice(2).filter(a => a !== '-I' && a !== '-B');
 fs.appendFileSync(path.join(dir, 'calls.log'), JSON.stringify(args) + '\n');
 const [script, mode, ...rest] = args;
+if (script.endsWith('velero-runner.py')) {
+  // Test double for the Velero runner: scenario.velero is 'Refused' or 'Failed'; anything else passes.
+  const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };
+  const sc = fs.existsSync(path.join(dir, 'scenario.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'), 'utf8')) : {};
+  const request = JSON.parse(fs.readFileSync(o('--request'), 'utf8'));
+  fs.writeFileSync(path.join(dir, 'velero-request.json'), JSON.stringify(request));
+  const want = sc.velero === 'Refused' || sc.velero === 'Failed' ? sc.velero : 'Passed';
+  fs.writeFileSync(o('--progress'), 'Backup InProgress');
+  fs.writeFileSync(o('--out'), JSON.stringify({ kind: 'VeleroMoveResult', status: want, backup: request.name, ...(want === 'Passed' ? { restore: request.name } : { reason: want === 'Refused' ? 'Pods in namespace app on the source still use the claims: web-0.' : 'The restore ended as PartiallyFailed.' }),
+    claims: request.claims.map(c => ({ ...c, uid: 's-' + c.name, ...(want === 'Passed' ? { targetUid: 't-' + c.name, outcome: 'restored' } : want === 'Failed' ? { outcome: 'missing' } : {}) })) }));
+  process.exit(want === 'Passed' ? 0 : 1);
+}
 if (script.endsWith('data-runner.py')) {
   // Test double for the volume copy runner: the receipt follows scenario.json's "copy" (a list plays one entry per call).
   const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };

@@ -1,0 +1,67 @@
+# Velero login for VKS Migration Studio: lets the engine move an application group's volumes with
+# Velero on this cluster. Created by scripts/velero-kubeconfig.sh (or .ps1), which replaces
+# __VELERO_NAMESPACE__ and, for a source cluster, removes the lines marked target-only (and the
+# reverse). Create one on the source and one on the target.
+#
+# What this login can do:
+#   - In the Velero namespace: read backup locations, backups and their data movements. On the source
+#     it can create Backups; on the target it can create Restores and ConfigMaps (the StorageClass
+#     mapping of one restore). A Backup can include any namespace of the cluster, and a Restore can
+#     create objects in any namespace: this is Velero's own reach. The engine only ever backs up and
+#     restores PersistentVolumeClaims and their volumes, for the namespaces of the group you confirm.
+#   - Cluster-wide, read-only: namespaces, claims, volumes, Pods (to see what uses a claim), storage
+#     and snapshot classes. It cannot read Secrets or ConfigMaps outside the Velero namespace.
+#
+# The token does not expire. Revoke with:
+#   kubectl delete clusterrolebinding,clusterrole vks-migration-studio-velero
+#   kubectl -n __VELERO_NAMESPACE__ delete rolebinding,role vks-migration-studio-velero
+#   kubectl delete namespace vks-migration-studio-velero
+apiVersion: v1
+kind: Namespace
+metadata: { name: vks-migration-studio-velero }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: vks-migration-studio-velero, namespace: vks-migration-studio-velero }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vks-migration-studio-velero-token
+  namespace: vks-migration-studio-velero
+  annotations: { kubernetes.io/service-account.name: vks-migration-studio-velero }
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: vks-migration-studio-velero }
+rules:
+  - { apiGroups: [""], resources: [namespaces, persistentvolumeclaims, persistentvolumes, pods], verbs: [get, list] }
+  - { apiGroups: [storage.k8s.io], resources: [storageclasses], verbs: [get, list] }
+  - { apiGroups: [snapshot.storage.k8s.io], resources: [volumesnapshotclasses], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: vks-migration-studio-velero }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: vks-migration-studio-velero }
+subjects:
+  - { kind: ServiceAccount, name: vks-migration-studio-velero, namespace: vks-migration-studio-velero }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: vks-migration-studio-velero, namespace: __VELERO_NAMESPACE__ }
+rules:
+  - { apiGroups: [apps], resources: [deployments, daemonsets], verbs: [get, list] }
+  - { apiGroups: [velero.io], resources: [backupstoragelocations, backups], verbs: [get, list] }
+  - { apiGroups: [velero.io], resources: [backups], verbs: [create] }   # source-only
+  - { apiGroups: [velero.io], resources: [datauploads], verbs: [get, list] }   # source-only
+  - { apiGroups: [velero.io], resources: [restores], verbs: [get, list, create] }   # target-only
+  - { apiGroups: [velero.io], resources: [datadownloads], verbs: [get, list] }   # target-only
+  - { apiGroups: [""], resources: [configmaps], verbs: [create, delete] }   # target-only
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: vks-migration-studio-velero, namespace: __VELERO_NAMESPACE__ }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: vks-migration-studio-velero }
+subjects:
+  - { kind: ServiceAccount, name: vks-migration-studio-velero, namespace: vks-migration-studio-velero }

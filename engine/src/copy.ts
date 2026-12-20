@@ -151,11 +151,16 @@ export function copyDir(config: Config, copyId: string, attempt: number): string
   return dir;
 }
 
-function runRunner(config: Config, args: string[], timeoutMs: number, stopping: () => boolean): Promise<void> {
+/** Runs one of the Python runners in dist/ (the receipt it writes decides the outcome). */
+export function runPython(config: Config, script: string, args: string[], timeoutMs: number, stopping: () => boolean): Promise<void> {
+  return runRunner(config, args, timeoutMs, stopping, script);
+}
+
+function runRunner(config: Config, args: string[], timeoutMs: number, stopping: () => boolean, script = 'data-runner.py'): Promise<void> {
   return new Promise((resolve, reject) => {
     // When the engine is shutting down the runner is asked to stop: it stops pv-migrate, which removes its temporary objects.
     const watch = setInterval(() => { if (stopping()) { clearInterval(watch); child.kill('SIGTERM'); } }, 500);
-    const child = execFile(config.python, ['-I', '-B', path.join(config.coreDir, 'data-runner.py'), ...args], { env: kubeEnv(config), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, error => {
+    const child = execFile(config.python, ['-I', '-B', path.join(config.coreDir, script), ...args], { env: kubeEnv(config), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, error => {
       clearInterval(watch);
       const e = error as (NodeJS.ErrnoException & { killed?: boolean }) | null;
       if (e?.code === 'ENOENT') return reject(new JobFailure('Python 3 is not installed where the engine runs.'));

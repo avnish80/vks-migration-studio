@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.8` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.8`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.9` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.9`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.8
+  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.9
 docker exec vks-studio cat /data/token
 ```
 
@@ -151,6 +151,52 @@ use the rsync image by default). `STUDIO_COPY_PARALLEL` (default 2) sets how man
 at once. Stop the container with `docker stop -t 300` so a running copy can remove its temporary
 objects. pv-migrate generates a new SSH key pair for every copy and does not check the SSH host key,
 so run copies over a network you trust between the two clusters.
+
+### Move a group's volumes with Velero and S3
+
+For volumes whose decision is **Velero/Kopia backup and restore**. The unit is an application
+group: Velero selects by namespace, so every claim in the group's namespaces moves together and each
+needs that decision. It is one shot, with the applications stopped; there is no first copy while
+they run.
+
+What it needs:
+
+- **Velero with CSI snapshot data movement on both clusters** (on VKS: data protection enabled, with
+  the node agent running), and both connected to the same S3 store.
+- **A read-only view of the source's backups on the target**, created once per pair of clusters with
+  administrator contexts. It adds one read-only backup location on the target and changes nothing on
+  the source:
+
+  ```bash
+  scripts/velero-source-location.sh <source-context> <target-context>
+  ```
+
+- **A Velero login on each cluster**, added to the engine's kubeconfig; the engine finds them by
+  name, `<context>-velero`. Read `deploy/kubernetes/velero-rbac.yaml` first: a login that can create
+  Velero backups or restores has Velero's reach.
+
+  ```bash
+  scripts/velero-kubeconfig.sh <source-context> source
+  scripts/velero-kubeconfig.sh <target-context> target
+  ```
+
+Then: put the workloads in a group, record the Velero decision and target StorageClass for each of
+its volumes, scale the applications to zero, and in the group's **Edit** panel use **Back up and
+restore with Velero** (type the group name to confirm). The engine:
+
+1. Checks both clusters: Velero and its node agent, the backup locations, that no Pod uses the
+   claims, that none of the claims exists on the target yet, and that the namespaces hold no other claims.
+2. Creates one Backup on the source (claims and volumes only, data moved to S3) and waits for it.
+   The snapshot class is named on the backup, so nothing is labelled on the source.
+3. Waits for the target to see the backup, then creates one Restore of the claims (never the
+   workloads), replacing the StorageClass where the target's has another name.
+4. Checks each claim on the target and records a finished copy for it, so you can **Compare source
+   and target** under Stateful data (that step needs the data logins).
+
+Progress and the result per claim are shown on the group. `STUDIO_VELERO_NAMESPACE` (default
+`velero`) and `STUDIO_VELERO_SOURCE_LOCATION` (when the source has several backup locations) adjust
+it. The backup is kept for seven days and then expires. This method has unit tests but no
+end-to-end test in CI; treat the first move on a new platform as a rehearsal.
 
 ### Operations
 
