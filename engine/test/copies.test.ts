@@ -55,7 +55,7 @@ async function project(options: { decide?: boolean; clusters?: boolean } = {}) {
 async function settled(copyId: string) {
   for (let i = 0; i < 200; i++) {
     const c = (await call('GET', `/api/copies/${copyId}`)).json();
-    if (!['Seeding', 'Finalizing'].includes(c.state)) return c;
+    if (!['Seeding', 'Finalizing', 'Verifying'].includes(c.state)) return c;
     await new Promise(r => setTimeout(r, 25));
   }
   throw new Error('copy did not settle');
@@ -107,14 +107,28 @@ describe('volume copies', () => {
     expect((await call('GET', `/api/copies/${copy.id}`)).json().state).toBe('Seeded');
     expect((await call('POST', `/api/copies/${copy.id}/final`, { confirmTarget: 'app/uploads', writersStopped: true })).statusCode).toBe(202);
     c = await settled(copy.id);
-    expect(c).toMatchObject({ state: 'Copied', attempts: 2, actions: [] });
+    expect(c).toMatchObject({ state: 'Copied', attempts: 2, actions: ['verify'], verification: null });
     request = lastRequest();
     expect(request).toMatchObject({ phase: 'final', expect: { sourceClaimUid: 'src-claim', targetClaimUid: 'tgt-claim' } });
     expect(request.operationId).toMatch(/-2$/);
     expect((await call('POST', `/api/copies/${copy.id}/seed`, {})).statusCode).toBe(409);
     expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toHaveLength(1);
+
+    // Comparing source and target records what it found and leaves the copy where it stands.
+    expect(c.actions).toEqual(['verify']);
+    expect((await call('POST', `/api/copies/${copy.id}/verify`, {})).statusCode).toBe(202);
+    c = await settled(copy.id);
+    expect(c).toMatchObject({ state: 'Copied', detail: null, attempts: 3, verification: { status: 'Passed', contentMatches: true, ownershipMatches: true } });
+    expect(c.history[0]).toMatchObject({ phase: 'verify', status: 'Passed' });
+    scenario({ verify: 'Failed' });
+    await call('POST', `/api/copies/${copy.id}/verify`, {});
+    c = await settled(copy.id);
+    expect(c.state).toBe('Copied');
+    expect(c.verification).toMatchObject({ status: 'Failed', contentMatches: false });
+    expect(c.detail).toContain('does not match the source');
+    scenario({});
     const audit = (await call('GET', '/api/audit?limit=50')).json().items.map((a: { action: string }) => a.action).filter((a: string) => a.startsWith('copy.'));
-    expect(audit.sort()).toEqual(['copy.created', 'copy.final.passed', 'copy.final.requested', 'copy.seed.passed', 'copy.seed.requested']);
+    expect([...new Set(audit)].sort()).toEqual(['copy.created', 'copy.final.passed', 'copy.final.requested', 'copy.seed.passed', 'copy.seed.requested', 'copy.verify.failed', 'copy.verify.passed', 'copy.verify.requested']);
     // A finished copy frees the claim for a new one.
     expect((await call('POST', `/api/projects/${pid}/copies`, { claimId: CLAIM })).statusCode).toBe(201);
   });
@@ -131,7 +145,7 @@ describe('volume copies', () => {
     expect(c.history[0]).toMatchObject({ phase: 'final', status: 'Refused' });
     await call('POST', `/api/copies/${id}/final`, { confirmTarget: 'app/uploads', writersStopped: true });
     c = await settled(id);
-    expect(c).toMatchObject({ state: 'FinalFailed', detail: 'pv-migrate reported a failure. See the log.', actions: ['seed', 'final', 'discard'] });
+    expect(c).toMatchObject({ state: 'FinalFailed', detail: 'pv-migrate reported a failure. See the log.', actions: ['seed', 'final', 'verify', 'discard'] });
     await call('POST', `/api/copies/${id}/seed`, {});
     c = await settled(id);
     expect(c.state).toBe('SeedFailed');

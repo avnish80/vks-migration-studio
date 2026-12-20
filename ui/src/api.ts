@@ -97,9 +97,10 @@ export interface AppGroup {
 }
 export interface GroupList { ungrouped: number; applications: number; items: AppGroup[] }
 export interface GroupSuggestion { name: string; scope: 'namespace' | 'multi'; namespace: string | null; namespaces: string[]; members: string[]; reason: string }
+export interface CopyVerification { status: string; at: string; reason: string | null; warning: string | null; contentMatches?: boolean; ownershipMatches?: boolean | null; unreadable?: number; source?: { files?: number; bytes?: number }; target?: { files?: number; bytes?: number } }
 export interface VolumeCopy {
   id: string; projectId: string; claimId: string; namespace: string; claim: string; targetClass: string; options: { nonRoot: boolean; relaxPodSecurity?: boolean; strategy: 'loadbalancer' | 'nodeport' };
-  state: string; detail: string | null; attempts: number; seededAt: string | null; createdAt: string; updatedAt: string; actions: string[];
+  state: string; detail: string | null; verification?: CopyVerification | null; attempts: number; seededAt: string | null; createdAt: string; updatedAt: string; actions: string[];
   logins: { side: string; context: string; present: boolean; command: string }[]; log: string[];
   history: { n: number; phase: string; status: string; startedAt: string; finishedAt: string | null; reason: string | null; seconds: number | null; targetCreated: boolean | null; deletedExtraneous?: boolean | null; podSecurity?: { side: string; namespace: string; from: string | null; to: string; restored: boolean; note?: string }[]; checks?: { name: string; ok: boolean; detail: string }[] }[];
 }

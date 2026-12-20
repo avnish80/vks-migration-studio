@@ -5,6 +5,7 @@ VKS-Migrations/Any-K8s-to-VKS, Apache-2.0).
 
   data-runner.py preflight --request request.json --out receipt.json
   data-runner.py copy      --request request.json --out receipt.json --log copy.log [--journal file]
+  data-runner.py verify    --request request.json --out receipt.json [--journal file]
   data-runner.py restore-pod-security --journal file --out result.json
 
 Rules this runner keeps:
@@ -14,6 +15,8 @@ Rules this runner keeps:
   - Files on the target that no longer exist on the source are removed only on a final copy into a
     claim this runner created, for this copy or an earlier copy of the same source claim.
   - Nothing is forced. A check that cannot be answered counts as failed.
+  - "verify" compares the two claims with no application running: a Job on each side mounts the
+    claim read-only, hashes every file, and the two results are compared. Nothing is written.
   - Only when the operator asked for it, the namespaces' Pod Security level is relaxed to "baseline"
     for the length of one copy and then put back. What was there before is written to a journal
     first, so it can be put back even if this process dies.
@@ -66,7 +69,9 @@ def quantity(value):
     return result
 
 def validate_request(r):
-    if not isinstance(r,dict) or r.get('kind')!='VolumeCopyRequest' or r.get('phase') not in ('seed','final'):raise Refused('Invalid copy request')
+    if not isinstance(r,dict) or r.get('kind')!='VolumeCopyRequest' or r.get('phase') not in ('seed','final','verify'):raise Refused('Invalid copy request')
+    image=r.get('verifyImage')
+    if image is not None and (not isinstance(image,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@-]{0,400}',image)):raise Refused('Invalid image for the comparison')
     for side in ('source','target'):
         s=r.get(side)
         if not isinstance(s,dict):raise Refused('Invalid copy request')
@@ -157,7 +162,7 @@ def same_backing(a,b):
 
 def preflight(r):
     """Every check, in order. Returns what the copy needs; raises Refused with the first failure."""
-    checks=[];src=r['source'];dst=r['target'];final=r['phase']=='final';non_root=bool(r.get('nonRoot'))
+    checks=[];src=r['source'];dst=r['target'];verify=r['phase']=='verify';final=r['phase']=='final' or verify;non_root=bool(r.get('nonRoot'))
     relax=[e for e in (namespace_checks('source',src,r,checks),namespace_checks('target',dst,r,checks)) if e]
     spvc,spv=bound_claim('source',src,checks)
     if spvc is None:raise Refused('The source claim '+src['namespace']+'/'+src['claim']+' does not exist.')
@@ -171,6 +176,7 @@ def preflight(r):
     mark=tpvc['metadata'].get('labels',{}).get(LABEL) if tpvc else None
     earlier=bool(mark) and mark!=r['copyId'] and tpvc['metadata'].get('annotations',{}).get(COPIED_FROM)==src['namespace']+'/'+src['claim']
     ours=bool(mark) and (mark==r['copyId'] or earlier)
+    if verify and (tpvc is None or tpv is None):raise Refused('There is no Bound target claim to compare with. Run a copy first.')
     if tpvc is None:
         if not r.get('createClass'):raise Refused('The target claim does not exist and no target StorageClass was chosen.')
         if expected.get('targetClaimUid'):raise Refused('The target claim this copy wrote to is gone. Start a new copy.')
@@ -194,7 +200,7 @@ def preflight(r):
     busy_target=users(dst['context'],dst['namespace'],dst['claim'],wait) if tpvc is not None else []
     if busy_target:raise Refused('Pods on the target still use the claim: '+', '.join(busy_target[:5])+'. Stop them first, and delete finished Pods that still reference it.')
     busy_source=users(src['context'],src['namespace'],src['claim'],wait)
-    if final and busy_source:raise Refused('Pods on the source still use the claim: '+', '.join(busy_source[:5])+'. Scale the application to zero, wait for its Pods to end (delete finished Pods that still reference it), then run the final copy.')
+    if final and busy_source:raise Refused('Pods on the source still use the claim: '+', '.join(busy_source[:5])+'. Scale the application to zero, wait for its Pods to end (delete finished Pods that still reference it), then '+('compare again: a running application changes files while they are compared.' if verify else 'run the final copy.'))
     if busy_source and 'ReadWriteOncePod' in modes:raise Refused('The source claim is ReadWriteOncePod and in use: it cannot be read while the application runs. Run the final copy with the application stopped.')
     checks.append({'name':'writers','ok':True,'detail':'source in use by '+', '.join(busy_source[:5]) if busy_source else 'no Pod uses the source or target claim'})
     prefix=RELEASE_PREFIX+r['operationId'].rsplit('-',1)[0]+'-'
@@ -258,6 +264,78 @@ def restore_pod_security(journal,entries=None):
         try:os.remove(journal)
         except OSError:pass
     return results
+
+VERIFY_IMAGE='docker.io/utkuozdemir/pv-migrate-rsync:v3.7.0'
+# Runs in the comparison Pod: one hash over every file's content, one over names, owners and modes, and counts.
+# The filesystem's own lost+found is left out, as in the copy. Files that cannot be read are counted, never skipped silently.
+VERIFY_SCRIPT=r'''set -u
+cd /data || exit 2
+find . -mindepth 1 -path ./lost+found -prune -o -type f -print0 2>/work/ferr | sort -z > /work/files
+files=$(tr -cd '\0' < /work/files | wc -c)
+content=$(xargs -0 -r sha256sum < /work/files 2>/work/err | sha256sum | cut -d' ' -f1)
+bytes=$(xargs -0 -r stat -c %s < /work/files 2>/dev/null | awk '{s+=$1} END {printf "%.0f", s}')
+meta=$(find . -mindepth 1 -path ./lost+found -prune -o -print0 2>/dev/null | sort -z | xargs -0 -r stat -c '%n %u %g %a %F' 2>/dev/null | sha256sum | cut -d' ' -f1)
+unreadable=$(( $(wc -l < /work/err) + $(wc -l < /work/ferr) ))
+echo "STUDIO-VERIFY {\"files\":${files:-0},\"bytes\":${bytes:-0},\"content\":\"$content\",\"meta\":\"$meta\",\"unreadable\":$unreadable}"
+'''
+
+def verify_job(r,s,name,timeout):
+    """A Job that mounts the claim read-only and prints its hashes. It never sets fsGroup: that would change ownership on the volume."""
+    if r.get('nonRoot'):pod_sc={'runAsNonRoot':True,'runAsUser':65532,'runAsGroup':65532,'seccompProfile':{'type':'RuntimeDefault'}};caps={'drop':['ALL']}
+    else:pod_sc={'runAsUser':0,'runAsGroup':0,'seccompProfile':{'type':'RuntimeDefault'}};caps={'drop':['ALL'],'add':['DAC_OVERRIDE']}   # root must read every owner's files
+    return {'apiVersion':'batch/v1','kind':'Job','metadata':{'name':name,'namespace':s['namespace'],'labels':{LABEL:r['copyId'],'app.kubernetes.io/name':'studio-verify'}},
+        'spec':{'backoffLimit':0,'activeDeadlineSeconds':timeout,'template':{'metadata':{'labels':{LABEL:r['copyId'],'app.kubernetes.io/name':'studio-verify'}},
+            'spec':{'restartPolicy':'Never','automountServiceAccountToken':False,'securityContext':pod_sc,
+                'containers':[{'name':'verify','image':r.get('verifyImage') or VERIFY_IMAGE,'command':['sh','-c',VERIFY_SCRIPT],
+                    'securityContext':{'allowPrivilegeEscalation':False,'readOnlyRootFilesystem':True,'capabilities':caps},
+                    'resources':{'requests':{'cpu':'50m','memory':'64Mi'}},
+                    'volumeMounts':[{'name':'data','mountPath':'/data','readOnly':True},{'name':'work','mountPath':'/work'}]}],
+                'volumes':[{'name':'data','persistentVolumeClaim':{'claimName':s['claim'],'readOnly':True}},{'name':'work','emptyDir':{}}]}}}}
+
+def verify(r,receipt):
+    """Hashes both claims and compares. Returns nothing; the outcome goes into the receipt."""
+    timeout=int(r.get('timeoutSeconds',86400));name='studio-verify-'+r['operationId'];sides=(('source',r['source']),('target',r['target']));started=[]
+    try:
+        for side,s in sides:
+            try:kubectl(s['context'],['create','-f','-'],json.dumps(verify_job(r,s,name,timeout)))
+            except Kubectl as e:raise Refused('The comparison Job could not be created on the '+side+('. An earlier comparison is still there: wait a moment and try again.' if 'AlreadyExists' in e.stderr else '. Check the data login and the namespace\'s Pod Security.'))
+            started.append((side,s))
+        results={};deadline=time.time()+timeout+120
+        while len(results)<2:
+            for side,s in sides:
+                if side in results:continue
+                job=get(s['context'],['job','-n',s['namespace'],name])
+                status=(job or {}).get('status',{})
+                if job is None or status.get('failed'):
+                    why='';pods=get(s['context'],['pods','-n',s['namespace'],'-l','job-name='+name]) or {}
+                    for p in pods.get('items',[]):
+                        for c in p.get('status',{}).get('containerStatuses',[]) or []:
+                            w=(c.get('state',{}).get('waiting') or c.get('state',{}).get('terminated') or {});why=w.get('reason') or why
+                    raise Refused('The comparison on the '+side+' did not finish'+(' ('+why+')' if why else '')+'. If its Pod was rejected, check Pod Security; if the image could not be pulled, check the registry.')
+                if status.get('succeeded'):
+                    try:out=kubectl(s['context'],['logs','-n',s['namespace'],'job/'+name,'--tail=20'])
+                    except Kubectl:raise Refused('The result of the comparison on the '+side+' could not be read.')
+                    line=[l for l in out.splitlines() if l.startswith('STUDIO-VERIFY ')]
+                    try:results[side]=json.loads(line[-1][len('STUDIO-VERIFY '):])
+                    except (IndexError,ValueError):raise Refused('The comparison on the '+side+' gave no result.')
+            if len(results)<2:
+                if time.time()>deadline or STOP:raise Refused('The comparison did not finish in the time allowed.' if not STOP else 'The engine was stopped during the comparison.')
+                time.sleep(3)
+    finally:
+        for side,s in started:
+            try:kubectl(s['context'],['delete','job','-n',s['namespace'],name,'--ignore-not-found','--wait=false'])
+            except Kubectl:receipt.setdefault('leftJobs',[]).append(side)
+    a,b=results['source'],results['target']
+    content=all(a.get(k)==b.get(k) for k in ('files','bytes','content'))
+    unreadable=int(a.get('unreadable',0))+int(b.get('unreadable',0))
+    meta=None if r.get('nonRoot') else a.get('meta')==b.get('meta')
+    receipt['verification']={'source':a,'target':b,'contentMatches':content,'ownershipMatches':meta,'unreadable':unreadable}
+    if unreadable:receipt['reason']=str(unreadable)+' files or folders could not be read, so the comparison is incomplete. Compare as root (with Pod Security relaxed for the copy) to read every file.'
+    elif not content:receipt['reason']='The target does not match the source: '+('the number of files differs ('+str(a.get('files'))+' on the source, '+str(b.get('files'))+' on the target).' if a.get('files')!=b.get('files') else 'the files are the same in number but their contents differ.')+' Run the copy again, then compare.'
+    else:
+        receipt['status']='Passed'
+        if meta is False:receipt['warning']='The contents match, but owners or modes of some files or folders differ between source and target.'
+    if receipt.get('leftJobs'):receipt['warning']=(receipt.get('warning','')+' The comparison Job could not be removed on the '+' and '.join(receipt['leftJobs'])+': delete job '+name+' there.').strip()
 
 def create_claim(r,facts):
     dst=r['target']
@@ -323,6 +401,10 @@ def attempt(command,r,log,binary,journal,receipt,relaxed):
             if not journal:raise Refused('Invalid copy request')
             relaxed.extend(facts['relax'])   # from here on execute() puts it back, whatever happens
             relax_pod_security(facts['relax'],journal)
+        if command=='verify':
+            receipt['status']='Failed'
+            verify(r,receipt)
+            return
         ours=facts['ours']
         if not facts['targetExists']:
             receipt['targetClaimUid']=create_claim(r,facts);receipt['targetCreated']=True;ours=True
@@ -347,7 +429,7 @@ def attempt(command,r,log,binary,journal,receipt,relaxed):
         if receipt['status']!='Failed':receipt['status']='Refused'
         receipt['reason']=str(e)
     except Exception as e:   # never leave the engine without a receipt
-        receipt['status']='Failed' if receipt.get('arguments') else 'Refused'
+        receipt['status']='Failed' if receipt.get('arguments') or command=='verify' else 'Refused'
         receipt['reason']='Unexpected error: '+type(e).__name__
 
 def execute(command,r,log,binary,journal=None):
@@ -359,13 +441,13 @@ def execute(command,r,log,binary,journal=None):
         if relaxed:
             receipt['podSecurity']=restore_pod_security(journal,relaxed)
             failed=[x for x in receipt['podSecurity'] if not x['restored']]
-            if failed:receipt['warning']='Pod Security was not put back on '+', '.join(str(x['namespace'])+' ('+str(x['side'])+')' for x in failed)+'. '+' '.join(x.get('note','') for x in failed)
+            if failed:receipt['warning']=(receipt.get('warning','')+' ').lstrip()+'Pod Security was not put back on '+', '.join(str(x['namespace'])+' ('+str(x['side'])+')' for x in failed)+'. '+' '.join(x.get('note','') for x in failed)
         receipt['finishedAt']=now();receipt['seconds']=round(time.time()-t0,1)
         if command=='copy' and log:receipt['logTail']=tail(log)
     return receipt
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('command',choices=['preflight','copy','restore-pod-security']);p.add_argument('--request');p.add_argument('--journal');p.add_argument('--out',required=True);p.add_argument('--log');p.add_argument('--pv-migrate',default='pv-migrate')
+    p=argparse.ArgumentParser();p.add_argument('command',choices=['preflight','copy','verify','restore-pod-security']);p.add_argument('--request');p.add_argument('--journal');p.add_argument('--out',required=True);p.add_argument('--log');p.add_argument('--pv-migrate',default='pv-migrate')
     a=p.parse_args()
     signal.signal(signal.SIGTERM,lambda *_:STOP.append(1))
     if a.command=='restore-pod-security':

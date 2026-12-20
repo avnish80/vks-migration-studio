@@ -17,9 +17,12 @@ import { kubeEnv, listContexts } from './kube.js';
  * The engine never scales, changes or deletes anything on the source.
  */
 
-export type Phase = 'seed' | 'final';
-export type CopyState = 'Ready' | 'Seeding' | 'Seeded' | 'SeedFailed' | 'Finalizing' | 'Copied' | 'FinalFailed' | 'Discarded';
-const BUSY: CopyState[] = ['Seeding', 'Finalizing'];
+export type Phase = 'seed' | 'final' | 'verify';
+export type CopyState = 'Verifying' | 'Ready' | 'Seeding' | 'Seeded' | 'SeedFailed' | 'Finalizing' | 'Copied' | 'FinalFailed' | 'Discarded';
+const BUSY: CopyState[] = ['Seeding', 'Finalizing', 'Verifying'];
+const BUSY_STATE: Record<Phase, CopyState> = { seed: 'Seeding', final: 'Finalizing', verify: 'Verifying' };
+/** A comparison can follow any copy, including a finished one. */
+const VERIFIABLE: CopyState[] = ['Seeded', 'SeedFailed', 'FinalFailed', 'Copied'];
 const RESTING: CopyState[] = ['Ready', 'Seeded', 'SeedFailed', 'FinalFailed'];
 export const RSYNC_STRATEGY = 'Rsync volume copy';
 
@@ -73,7 +76,7 @@ export interface StepBody { confirmTarget?: string; writersStopped?: boolean }
 export async function requestCopy(db: DB, config: Config, copyId: string, phase: Phase, body: StepBody): Promise<{ attemptId: string; projectId: string }> {
   const copy = await db.selectFrom('copies').selectAll().where('id', '=', copyId).executeTakeFirst();
   if (!copy) throw new CopyError(404, 'No copy with that id.');
-  if (!RESTING.includes(copy.state as CopyState)) throw new CopyError(409, `This copy is ${copy.state}; it cannot start a ${phase} copy now.`);
+  if (phase === 'verify' ? !VERIFIABLE.includes(copy.state as CopyState) : !RESTING.includes(copy.state as CopyState)) throw new CopyError(409, phase === 'verify' ? `This copy is ${copy.state}; there is nothing to compare yet.` : `This copy is ${copy.state}; it cannot start a ${phase} copy now.`);
   if (phase === 'final') {
     if (body.confirmTarget !== `${copy.namespace}/${copy.claim}`) throw new CopyError(400, `Type the claim (${copy.namespace}/${copy.claim}) to confirm the final copy.`);
     if (body.writersStopped !== true) throw new CopyError(400, 'Confirm that the application is stopped on the source and will not be started there again.');
@@ -91,12 +94,17 @@ export async function requestCopy(db: DB, config: Config, copyId: string, phase:
     if (!(await restoreJournal(config, journal))) throw new CopyError(409, `Pod Security on namespace ${copy.namespace} could not be put back after an earlier copy. Check the pod-security.kubernetes.io/enforce label on both clusters; the engine tries again on the next attempt.`);
   }
   const attemptId = crypto.randomUUID(), now = new Date().toISOString();
-  await db.transaction().execute(async trx => {
-    const claimed = await trx.updateTable('copies').set({ state: phase === 'seed' ? 'Seeding' : 'Finalizing', detail: null, attempts: copy.attempts + 1, updated_at: now })
+  try {
+    await db.transaction().execute(async trx => {
+    const claimed = await trx.updateTable('copies').set({ state: BUSY_STATE[phase], detail: null, attempts: copy.attempts + 1, updated_at: now })
       .where('id', '=', copyId).where('state', '=', copy.state).where('attempts', '=', copy.attempts).executeTakeFirst();
     if (claimed.numUpdatedRows !== 1n) throw new CopyError(409, 'This copy was just changed by another request. Reload and try again.');
     await trx.insertInto('copy_attempts').values({ id: attemptId, copy_id: copyId, n: copy.attempts + 1, phase, status: 'Running', previous_state: copy.state, receipt: null, started_at: now, finished_at: null }).execute();
   });
+  } catch (e) {
+    if (e instanceof Error && /UNIQUE/i.test(e.message)) throw new CopyError(409, 'A newer copy of this claim exists. Compare that one.');
+    throw e;
+  }
   await record(db, `copy.${phase}.requested`, `project/${copy.project_id}`, { copy: copyId, claim: copy.claim_id, attempt: copy.attempts + 1 });
   return { attemptId, projectId: copy.project_id };
 }
@@ -159,7 +167,8 @@ function runRunner(config: Config, args: string[], timeoutMs: number, stopping: 
 async function settle(db: DB, copyId: string, attemptId: string, phase: Phase, previous: CopyState, receipt: Receipt | null) {
   const now = new Date().toISOString();
   const status = receipt?.status === 'Passed' || receipt?.status === 'Refused' ? receipt.status : 'Failed';
-  const state: CopyState = status === 'Passed' ? (phase === 'seed' ? 'Seeded' : 'Copied') : status === 'Refused' ? previous : phase === 'seed' ? 'SeedFailed' : 'FinalFailed';
+  // A comparison never changes where the copy stands: it only records what it found.
+  const state: CopyState = phase === 'verify' ? previous : status === 'Passed' ? (phase === 'seed' ? 'Seeded' : 'Copied') : status === 'Refused' ? previous : phase === 'seed' ? 'SeedFailed' : 'FinalFailed';
   const reason = status === 'Passed' ? null : receipt?.reason ?? 'The copy stopped without a result. Check both namespaces for leftover pv-migrate objects before trying again.';
   // A namespace whose Pod Security could not be put back is always shown, even on a copy that passed.
   const detail = [reason, receipt?.warning].filter(Boolean).join(' ') || null;
@@ -171,6 +180,8 @@ async function settle(db: DB, copyId: string, attemptId: string, phase: Phase, p
       // The target claim is remembered once the runner has written to it (or created it).
       ...(receipt?.targetClaimUid && (status === 'Passed' || receipt.targetCreated || status === 'Failed') ? { target_claim_uid: receipt.targetClaimUid } : {}),
       ...(status === 'Passed' && phase === 'seed' ? { seeded_at: now } : {}),
+      // A new copy makes an earlier comparison out of date; a comparison records its own result.
+      ...(phase === 'verify' ? (status === 'Refused' ? {} : { verification: JSON.stringify({ status, at: now, reason: receipt?.reason ?? null, warning: receipt?.warning ?? null, ...((receipt?.verification as object | undefined) ?? {}) }) }) : status === 'Refused' ? {} : { verification: null }),
     }).where('id', '=', copyId).execute();
   });
   return { state, status, detail };
@@ -184,7 +195,7 @@ async function buildRequest(db: DB, config: Config, copy: CopyRecord, phase: Pha
   return {
     kind: 'VolumeCopyRequest', phase, copyId: copy.id, operationId: `c${copy.id.replace(/-/g, '').slice(0, 12)}-${attempt}`,
     source: side('source'), target: side('target'), createClass: copy.target_class, strategy: opts.strategy, nonRoot: opts.nonRoot, relaxPodSecurity: opts.relaxPodSecurity === true,
-    valuesFiles: config.pvMigrateValues ? [config.pvMigrateValues] : [], timeoutSeconds,
+    valuesFiles: config.pvMigrateValues ? [config.pvMigrateValues] : [], timeoutSeconds, ...(config.verifyImage ? { verifyImage: config.verifyImage } : {}),
     expect: { ...(copy.source_claim_uid ? { sourceClaimUid: copy.source_claim_uid } : {}), ...(copy.target_claim_uid ? { targetClaimUid: copy.target_claim_uid } : {}) },
   };
 }
@@ -237,11 +248,11 @@ export function copyHandler(db: DB, config: Config, options: { timeoutSeconds?: 
         const request = await buildRequest(db, config, copy, phase, attempt.n, timeoutSeconds);
         const requestFile = path.join(dir, 'request.json'), out = path.join(dir, 'receipt.json'), log = path.join(dir, 'copy.log');
         fs.writeFileSync(requestFile, JSON.stringify(request), { mode: 0o600 });
-        await progress(phase === 'seed' ? 'Copying while the application runs' : 'Final copy');
+        await progress(phase === 'seed' ? 'Copying while the application runs' : phase === 'verify' ? 'Comparing source and target' : 'Final copy');
         // The runner stops pv-migrate itself at the time limit; the engine waits a little longer.
         const receipt = await inTurn(opts.nonRoot ? null : copy.namespace, async () => {
           let receipt: Receipt | null = null;
-          await runRunner(config, ['copy', '--request', requestFile, '--out', out, '--log', log, '--journal', journalFile(config, copyId, attempt.n), '--pv-migrate', config.pvMigrate], (timeoutSeconds + 600) * 1000, stopping);
+          await runRunner(config, [phase === 'verify' ? 'verify' : 'copy', '--request', requestFile, '--out', out, '--log', log, '--journal', journalFile(config, copyId, attempt.n), '--pv-migrate', config.pvMigrate], (timeoutSeconds + 600) * 1000, stopping);
           try { receipt = JSON.parse(fs.readFileSync(out, 'utf8')) as Receipt; } catch { /* no receipt: settled as a failure */ }
           // The runner removes its journal once Pod Security is back. One still there (the runner died, or the cluster did
           // not answer) is tried again now; if that fails too, the copy says so and the next attempt is held until it is settled.
@@ -292,7 +303,8 @@ export async function recoverCopies(db: DB, config?: Config): Promise<number> {
     if (queued) continue;
     await db.transaction().execute(async trx => {
       await trx.updateTable('copy_attempts').set({ status: 'Failed', finished_at: now }).where('id', '=', a.id).execute();
-      await trx.updateTable('copies').set({ state: a.phase === 'seed' ? 'SeedFailed' : 'FinalFailed', detail: message, updated_at: now }).where('id', '=', a.copy_id).where('state', 'in', BUSY).execute();
+      const back = a.phase === 'verify' ? await trx.selectFrom('copy_attempts').select('previous_state').where('id', '=', a.id).executeTakeFirst() : undefined;
+      await trx.updateTable('copies').set({ state: back ? back.previous_state : a.phase === 'seed' ? 'SeedFailed' : 'FinalFailed', detail: back ? 'The engine stopped during the comparison. Compare again.' : message, updated_at: now }).where('id', '=', a.copy_id).where('state', 'in', BUSY).execute();
     });
     n++;
   }
@@ -300,14 +312,14 @@ export async function recoverCopies(db: DB, config?: Config): Promise<number> {
 }
 
 const ACTIONS: Record<CopyState, string[]> = {
-  Ready: ['seed', 'final', 'discard'], Seeded: ['seed', 'final', 'discard'], SeedFailed: ['seed', 'final', 'discard'], FinalFailed: ['seed', 'final', 'discard'],
-  Seeding: [], Finalizing: [], Copied: [], Discarded: [],
+  Ready: ['seed', 'final', 'discard'], Seeded: ['seed', 'final', 'verify', 'discard'], SeedFailed: ['seed', 'final', 'verify', 'discard'], FinalFailed: ['seed', 'final', 'verify', 'discard'],
+  Seeding: [], Finalizing: [], Verifying: [], Copied: ['verify'], Discarded: [],
 };
 
-type CopyRow = { id: string; project_id: string; claim_id: string; namespace: string; claim: string; target_class: string; options: string; state: string; detail: string | null; attempts: number; seeded_at: string | null; created_at: string; updated_at: string };
+type CopyRow = { id: string; project_id: string; claim_id: string; namespace: string; claim: string; target_class: string; options: string; state: string; detail: string | null; verification?: string | null; attempts: number; seeded_at: string | null; created_at: string; updated_at: string };
 export function copySummary(c: CopyRow) {
   return { id: c.id, projectId: c.project_id, claimId: c.claim_id, namespace: c.namespace, claim: c.claim, targetClass: c.target_class, options: JSON.parse(c.options) as CopyOptions,
-    state: c.state, detail: c.detail, attempts: c.attempts, seededAt: c.seeded_at, createdAt: c.created_at, updatedAt: c.updated_at, actions: ACTIONS[c.state as CopyState] ?? [] };
+    state: c.state, detail: c.detail, verification: c.verification ? JSON.parse(c.verification) as Record<string, unknown> : null, attempts: c.attempts, seededAt: c.seeded_at, createdAt: c.created_at, updatedAt: c.updated_at, actions: ACTIONS[c.state as CopyState] ?? [] };
 }
 
 /** One copy with its attempts, the current log tail, and whether both data logins are present. */
@@ -330,7 +342,7 @@ export async function copyView(db: DB, config: Config, copyId: string) {
     ...copySummary(c), logins, log,
     history: attempts.map(a => {
       const r = a.receipt ? JSON.parse(a.receipt) as Receipt : null;
-      return { n: a.n, phase: a.phase, status: a.status, startedAt: a.started_at, finishedAt: a.finished_at, reason: r?.reason ?? null, seconds: r?.seconds ?? null, live: r?.live ?? null, targetCreated: r?.targetCreated ?? null, podSecurity: r?.podSecurity ?? [], deletedExtraneous: r?.deletedExtraneous ?? null, checks: r?.checks ?? [] };
+      return { n: a.n, phase: a.phase, status: a.status, startedAt: a.started_at, finishedAt: a.finished_at, reason: r?.reason ?? null, seconds: r?.seconds ?? null, live: r?.live ?? null, targetCreated: r?.targetCreated ?? null, verification: r?.verification ?? null, podSecurity: r?.podSecurity ?? [], deletedExtraneous: r?.deletedExtraneous ?? null, checks: r?.checks ?? [] };
     }),
   };
 }

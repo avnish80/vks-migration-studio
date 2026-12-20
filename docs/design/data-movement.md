@@ -89,8 +89,9 @@ is recommended with a prompt to confirm.
 2. **Execute direct copies** (this release): a per-namespace data login on each cluster
    (`scripts/data-kubeconfig.sh`), a first copy while the application runs and a confirmed final
    copy as engine jobs (`dist/data-runner.py` runs pv-migrate 3.7.0), each attempt's checks and
-   log kept. Not yet: verification of the copied data, StatefulSet claims as one group, and
-   scaling the application (the operator does that).
+   log kept, and a read-only comparison of source and target (file count, size, content hash,
+   owners and modes). Application groups run a group's copies together. The operator scales the
+   application.
 3. **Orchestrate Velero with S3**: check Velero and the data mover on both sides, run backup and
    restore, map classes with resource modifiers.
 4. **Zero-copy, assisted then executed**: generate the exact steps and verify each one (needs a

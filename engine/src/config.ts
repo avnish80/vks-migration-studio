@@ -22,6 +22,8 @@ export interface Config {
   /** pv-migrate executable for volume copies, an optional Helm values file for it (images from a private registry, tolerations), and how many copies run at once. */
   pvMigrate: string;
   pvMigrateValues?: string;
+  /** Image for the Jobs that compare source and target (needs sh, find, sort, xargs, sha256sum, stat). Default: pv-migrate's rsync image. */
+  verifyImage?: string;
   copyParallel: number;
 }
 
@@ -46,6 +48,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     kubeconfig: env.KUBECONFIG || path.join(os.homedir(), '.kube', 'config'),
     pvMigrate: env.STUDIO_PV_MIGRATE || 'pv-migrate',
     pvMigrateValues: env.STUDIO_PV_MIGRATE_VALUES || undefined,
+    verifyImage: env.STUDIO_VERIFY_IMAGE || undefined,
     copyParallel,
   };
 }
