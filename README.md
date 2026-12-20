@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.6` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.6`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.7` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.7`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.6
+  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.7
 docker exec vks-studio cat /data/token
 ```
 
@@ -135,8 +135,9 @@ engine never scales, changes or deletes anything on the source.
      their owner can read are not copied.
 3. **Copy now** while the application runs. Repeat it to shorten the final copy.
 4. **Scale the application to zero on the source yourself**, then run the **final copy** (type the
-   claim to confirm). It refuses to run while any Pod uses the claim. Into a claim the copy created,
-   it also removes files that no longer exist on the source.
+   claim to confirm). It refuses to run while any Pod uses the claim. Into a claim the Studio created
+   (by this copy, or by an earlier copy of the same claim that was discarded), it also removes files
+   that no longer exist on the source. A claim created by anyone else never has files removed.
 5. The copy is not a validation: compare the data before starting the application on the target.
 
 The target needs a LoadBalancer address the source cluster can reach on the SSH port (pv-migrate

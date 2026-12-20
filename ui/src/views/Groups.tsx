@@ -76,7 +76,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
 
   return (
     <details className="card" open>
-      <summary><strong>Application groups</strong> <span className="hint">{list.items.length} group{list.items.length === 1 ? '' : 's'} · {list.ungrouped} of {list.applications} applications not in a group · planning only</span></summary>
+      <summary><strong>Application groups</strong> <span className="hint">{list.items.length} group{list.items.length === 1 ? '' : 's'} · {list.ungrouped} of {list.applications} applications not in a group · actions run only when you start them</span></summary>
       {error && <div className="alert error" role="alert">{error}</div>}
       {list.items.length > 0 && (
         <table className="spaced">

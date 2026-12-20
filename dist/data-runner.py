@@ -12,7 +12,7 @@ Rules this runner keeps:
   - A "seed" copy may run while the application is live; a "final" copy refuses to run while any
     Pod still uses the source or target claim.
   - Files on the target that no longer exist on the source are removed only on a final copy into a
-    claim this runner created for this copy.
+    claim this runner created, for this copy or an earlier copy of the same source claim.
   - Nothing is forced. A check that cannot be answered counts as failed.
   - Only when the operator asked for it, the namespaces' Pod Security level is relaxed to "baseline"
     for the length of one copy and then put back. What was there before is written to a journal
@@ -22,6 +22,7 @@ import argparse,datetime,decimal,json,os,re,signal,subprocess,sys,time
 from pathlib import Path
 
 LABEL='migration-studio.openai/copy'
+COPIED_FROM='migration-studio.openai/copied-from'
 PSA='pod-security.kubernetes.io/enforce'
 RELEASE_PREFIX='pv-migrate-'
 RESTRICTED_VALUES=Path(__file__).with_name('pv-migrate-restricted-values.yaml')
@@ -165,7 +166,11 @@ def preflight(r):
     if expected.get('sourceClaimUid') and expected['sourceClaimUid']!=spvc['metadata']['uid']:raise Refused('The source claim was replaced since this copy began (its UID changed). Start a new copy.')
     size=spv['spec']['capacity']['storage'];modes=spvc['spec'].get('accessModes') or []
     tpvc,tpv=bound_claim('target',dst,checks)
-    ours=bool(tpvc) and tpvc['metadata'].get('labels',{}).get(LABEL)==r['copyId']
+    # The copy's own claim: created by this copy, or by an earlier copy of the same source claim (a copy that was
+    # discarded and prepared again). Both marks are written only when the runner creates a claim.
+    mark=tpvc['metadata'].get('labels',{}).get(LABEL) if tpvc else None
+    earlier=bool(mark) and mark!=r['copyId'] and tpvc['metadata'].get('annotations',{}).get(COPIED_FROM)==src['namespace']+'/'+src['claim']
+    ours=bool(mark) and (mark==r['copyId'] or earlier)
     if tpvc is None:
         if not r.get('createClass'):raise Refused('The target claim does not exist and no target StorageClass was chosen.')
         if expected.get('targetClaimUid'):raise Refused('The target claim this copy wrote to is gone. Start a new copy.')
@@ -183,7 +188,8 @@ def preflight(r):
             if same_backing(spv,tpv):raise Refused('Source and target claims are the same underlying volume.')
             capacity=tpvc.get('status',{}).get('capacity',{}).get('storage') or tpv['spec']['capacity']['storage']
         if quantity(capacity)<quantity(size):raise Refused('The target claim ('+str(capacity)+') is smaller than the source volume ('+size+').')
-        if not ours:checks.append({'name':'target claim ownership','ok':True,'detail':'not created by this copy: files that exist only on the target are kept'})
+        if not ours:checks.append({'name':'target claim ownership','ok':True,'detail':'not created by the Studio: files that exist only on the target are kept'})
+        elif earlier:checks.append({'name':'target claim ownership','ok':True,'detail':'created by an earlier copy of this claim: the final copy removes files that no longer exist on the source'})
     wait=int(r.get('settleSeconds',90))
     busy_target=users(dst['context'],dst['namespace'],dst['claim'],wait) if tpvc is not None else []
     if busy_target:raise Refused('Pods on the target still use the claim: '+', '.join(busy_target[:5])+'. Stop them first, and delete finished Pods that still reference it.')
@@ -256,7 +262,7 @@ def restore_pod_security(journal,entries=None):
 def create_claim(r,facts):
     dst=r['target']
     claim={'apiVersion':'v1','kind':'PersistentVolumeClaim','metadata':{'name':dst['claim'],'namespace':dst['namespace'],'labels':{LABEL:r['copyId']},
-        'annotations':{'migration-studio.openai/copied-from':r['source']['namespace']+'/'+r['source']['claim']}},
+        'annotations':{COPIED_FROM:r['source']['namespace']+'/'+r['source']['claim']}},
         'spec':{'storageClassName':r['createClass'],'accessModes':[m for m in facts['modes'] if m!='ReadOnlyMany'] or ['ReadWriteOnce'],'volumeMode':'Filesystem','resources':{'requests':{'storage':facts['size']}}}}
     try:created=json.loads(kubectl(dst['context'],['create','-f','-','-o','json'],json.dumps(claim)))
     except Kubectl as e:
