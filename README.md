@@ -135,8 +135,9 @@ engine never scales, changes or deletes anything on the source.
      their owner can read are not copied.
 3. **Copy now** while the application runs. Repeat it to shorten the final copy.
 4. **Scale the application to zero on the source yourself**, then run the **final copy** (type the
-   claim to confirm). It refuses to run while any Pod uses the claim. Into a claim the copy created,
-   it also removes files that no longer exist on the source.
+   claim to confirm). It refuses to run while any Pod uses the claim. Into a claim the Studio created
+   (by this copy, or by an earlier copy of the same claim that was discarded), it also removes files
+   that no longer exist on the source. A claim created by anyone else never has files removed.
 5. The copy is not a validation: compare the data before starting the application on the target.
 
 The target needs a LoadBalancer address the source cluster can reach on the SSH port (pv-migrate

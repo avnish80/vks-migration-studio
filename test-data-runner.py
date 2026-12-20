@@ -109,6 +109,16 @@ refused(run('copy',state=changed(src__pods={'app':[pod('web-0','data')]},src__pv
 mine=changed(dst__pvcs={'app/data':pvc('app','data','claim-t','pv-t',labels={'migration-studio.openai/copy':REQUEST['copyId']})},dst__pvs={'pv-t':pv('pv-t','claim-t',handle='other')})
 r,args,_=run('copy',req(phase='final',expect={'sourceClaimUid':'claim-s','targetClaimUid':'claim-t'}),mine)
 assert r['status']=='Passed' and r['deletedExtraneous'] and '--dest-delete-extraneous-files' in args and not r['targetCreated'],r
+# A claim an earlier copy of the same source claim created (discarded, then prepared again) is the copy's own too;
+# the label alone, or a claim copied from another source, is not.
+def marked(label,copied_from):
+    c=pvc('app','data','claim-t','pv-t',labels={'migration-studio.openai/copy':label});c['metadata']['annotations']={'migration-studio.openai/copied-from':copied_from} if copied_from else {}
+    return changed(dst__pvcs={'app/data':c},dst__pvs={'pv-t':pv('pv-t','claim-t',handle='other')})
+r,args,_=run('copy',req(phase='final'),marked('ffffffff-0000-0000-0000-000000000000','app/data'))
+assert r['status']=='Passed' and r['deletedExtraneous'] and '--dest-delete-extraneous-files' in args and any('earlier copy' in c['detail'] for c in r['checks']),r
+for other in (marked('ffffffff-0000-0000-0000-000000000000','app/other'),marked('ffffffff-0000-0000-0000-000000000000',None)):
+    r,args,_=run('copy',req(phase='final'),other)
+    assert r['status']=='Passed' and not r['deletedExtraneous'] and '--dest-delete-extraneous-files' not in args,r
 theirs=changed(dst__pvcs={'app/data':pvc('app','data','claim-t','pv-t')},dst__pvs={'pv-t':pv('pv-t','claim-t',handle='other')})
 r,args,_=run('copy',req(phase='final'),theirs)
 assert r['status']=='Passed' and not r['deletedExtraneous'] and '--dest-delete-extraneous-files' not in args
