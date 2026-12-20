@@ -4,9 +4,18 @@ import { formatTime } from '../time';
 
 const STATE_LABEL: Record<string, string> = {
   Ready: 'Not started', Seeding: 'Copying (application running)', Seeded: 'First copy done', SeedFailed: 'Copy failed',
-  Finalizing: 'Final copy running', Copied: 'Copied', FinalFailed: 'Final copy failed', Discarded: 'Discarded',
+  Finalizing: 'Final copy running', Verifying: 'Comparing source and target', Copied: 'Copied', FinalFailed: 'Final copy failed', Discarded: 'Discarded',
 };
-const BUSY = ['Seeding', 'Finalizing'];
+const BUSY = ['Seeding', 'Finalizing', 'Verifying'];
+
+function Verification({ copy }: { copy: Copy }) {
+  const v = copy.verification;
+  if (!v) return <p className="hint">Not compared since the last copy: the copy itself does not prove the data is identical.</p>;
+  const size = v.source?.files !== undefined ? ` · ${v.source.files} files, ${v.source.bytes ?? '?'} bytes on the source; ${v.target?.files ?? '?'} files, ${v.target?.bytes ?? '?'} bytes on the target` : '';
+  return v.status === 'Passed'
+    ? <p><span className="badge method-fcd-adoption">Contents match</span> <span className="hint">{formatTime(v.at)}{size}{v.ownershipMatches === null || v.ownershipMatches === undefined ? ' · owners and modes not compared (copy without root)' : v.ownershipMatches ? ' · owners and modes match' : ''}{v.warning ? ` · ${v.warning}` : ''}</span></p>
+    : <div className="alert warn" role="status">Comparison {formatTime(v.at)}: {v.reason ?? 'the comparison failed.'}</div>;
+}
 
 /**
  * Runs the direct copy (pv-migrate) for one claim: a first copy while the application runs, then a
@@ -62,7 +71,14 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
       {error && <div className="alert error" role="alert">{error}</div>}
       {!copy || copy.state === 'Copied' || copy.state === 'Discarded' ? (
         <>
-          {copy?.state === 'Copied' && <p><span className="badge method-fcd-adoption">Copied</span> <span className="hint">{formatTime(copy.updatedAt)} · the data is not validated: compare it before starting the application on the target.</span></p>}
+          {copy?.state === 'Copied' && (
+            <>
+              <p><span className="badge method-fcd-adoption">Copied</span> <span className="hint">{formatTime(copy.updatedAt)}</span></p>
+              <Verification copy={copy} />
+              <div className="actions"><button className="btn" type="button" disabled={busy || !copy.actions.includes('verify')} onClick={() => void act(`/api/copies/${copy.id}/verify`)}>Compare source and target</button><span className="hint">Reads every file on both sides (read-only). Do it before starting the application on the target.</span></div>
+              <h3>Another copy</h3>
+            </>
+          )}
           <p className="hint">Copies the files to a claim of the same name on the target with pv-migrate (rsync over SSH, pushed from the source). The source claim is mounted read-only and never changed.</p>
           <fieldset>
             <legend>How the copy Pods run</legend>
@@ -87,6 +103,7 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
               <ul className="plain">{missing.map(l => <li key={l.side}><code>{l.command}</code></li>)}</ul>
             </div>
           )}
+          {!running && copy.seededAt && <Verification copy={copy} />}
           {!running && (
             <>
               <div className="actions">
@@ -100,6 +117,7 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
               <label className="check"><input type="checkbox" checked={stopped} onChange={e => setStopped(e.target.checked)} /> The application is stopped on the source and will not be started there again</label>
               <div className="actions">
                 <button className="btn" type="button" disabled={!can('final') || missing.length > 0 || confirm !== target || !stopped} onClick={() => void act(`/api/copies/${copy.id}/final`, { confirmTarget: confirm, writersStopped: stopped })}>Run final copy</button>
+                <button className="btn outline" type="button" disabled={!can('verify') || missing.length > 0} title="Needs the application stopped on the source" onClick={() => void act(`/api/copies/${copy.id}/verify`)}>Compare source and target</button>
                 <button className="btn outline" type="button" disabled={!can('discard')} onClick={() => { if (window.confirm('Discard this copy record? Nothing is deleted on either cluster; a claim already created on the target stays.')) void act(`/api/copies/${copy.id}/discard`); }}>Discard</button>
               </div>
             </>
@@ -108,7 +126,7 @@ export function VolumeCopy({ projectId, row }: { projectId: string; row: VolumeP
             <details open={running}>
               <summary>Attempts ({copy.history.length})</summary>
               <ul className="plain">{copy.history.map(h => (
-                <li key={h.n} className="hint">#{h.n} {h.phase === 'seed' ? 'copy' : 'final copy'} · {h.status}{h.seconds !== null ? ` · ${h.seconds} s` : ''} · {formatTime(h.startedAt)}{h.targetCreated ? ' · created the target claim' : ''}{h.phase === 'final' && h.status === 'Passed' ? (h.deletedExtraneous ? ' · removed target files that no longer exist on the source' : ' · files that exist only on the target were kept') : ''}{h.reason ? ` · ${h.reason}` : ''}
+                <li key={h.n} className="hint">#{h.n} {h.phase === 'seed' ? 'copy' : h.phase === 'verify' ? 'comparison' : 'final copy'} · {h.status}{h.seconds !== null ? ` · ${h.seconds} s` : ''} · {formatTime(h.startedAt)}{h.targetCreated ? ' · created the target claim' : ''}{h.phase === 'final' && h.status === 'Passed' ? (h.deletedExtraneous ? ' · removed target files that no longer exist on the source' : ' · files that exist only on the target were kept') : ''}{h.reason ? ` · ${h.reason}` : ''}
                   {(h.podSecurity ?? []).map((p, i) => <div key={i} className={p.restored ? undefined : 'text-danger'}>Pod Security on {p.namespace} ({p.side}): {p.from ?? 'no level'} → {p.to} for the copy, {p.restored ? 'put back' : `NOT put back. ${p.note ?? ''}`}</div>)}
                   {(h.checks ?? []).length > 0 && <ul className="plain">{(h.checks ?? []).map((c, i) => <li key={i}>{c.ok ? '✓' : '✗'} {c.name}{c.detail ? `: ${c.detail}` : ''}</li>)}</ul>}</li>
               ))}</ul>

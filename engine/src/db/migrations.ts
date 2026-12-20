@@ -268,6 +268,13 @@ const groupActions: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions };
+const copyVerification: Migration = {
+  async up(db: Kysely<any>) {
+    // The last comparison of source and target for a copy; cleared when a new copy runs.
+    await db.schema.alterTable('copies').addColumn('verification', 'text').execute();
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions, '009_copy_verification': copyVerification };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };

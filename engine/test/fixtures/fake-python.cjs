@@ -17,6 +17,13 @@ if (script.endsWith('data-runner.py')) {
     fs.writeFileSync(o('--out'), JSON.stringify({ kind: 'VolumeCopyResult', phase: request.phase, status: bad ? 'Refused' : 'Passed', ...(bad ? { reason: 'Pods on the source still use the claim: web-0.' } : {}) }));
     process.exit(bad ? 1 : 0);
   }
+  if (mode === 'verify') {
+    // scenario.verify: 'Failed' makes the comparison differ; anything else matches.
+    const bad = sc.verify === 'Failed';
+    fs.writeFileSync(o('--out'), JSON.stringify({ kind: 'VolumeCopyResult', phase: 'verify', status: bad ? 'Failed' : 'Passed', ...(bad ? { reason: 'The target does not match the source: the files are the same in number but their contents differ. Run the copy again, then compare.' } : {}),
+      verification: { source: { files: 3 }, target: { files: 3 }, contentMatches: !bad, ownershipMatches: bad ? null : true, unreadable: 0 }, checks: [], seconds: 2 }));
+    process.exit(bad ? 1 : 0);
+  }
   const f = path.join(dir, 'copy.count'), i = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
   fs.writeFileSync(f, String(i + 1));
   let want = Array.isArray(sc.copy) ? sc.copy[Math.min(i, sc.copy.length - 1)] : sc.copy ?? 'Passed';

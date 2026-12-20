@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.7` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.7`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.4.0-alpha.8` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.8`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.7
+  ghcr.io/avnish80/vks-migration-studio:1.4.0-alpha.8
 docker exec vks-studio cat /data/token
 ```
 
@@ -138,12 +138,16 @@ engine never scales, changes or deletes anything on the source.
    claim to confirm). It refuses to run while any Pod uses the claim. Into a claim the Studio created
    (by this copy, or by an earlier copy of the same claim that was discarded), it also removes files
    that no longer exist on the source. A claim created by anyone else never has files removed.
-5. The copy is not a validation: compare the data before starting the application on the target.
+5. **Compare source and target.** With the application stopped, a Job on each side mounts the claim
+   read-only and hashes every file; the engine compares file count, size, content and, for root
+   copies, owners and modes. Nothing is written. It reads all the data, so allow time for large
+   volumes. A copy shows "Not compared" until this has passed.
 
 The target needs a LoadBalancer address the source cluster can reach on the SSH port (pv-migrate
 falls back to a node port). Both clusters pull `docker.io/utkuozdemir/pv-migrate-sshd` and
 `pv-migrate-rsync`; for a private registry, mount a Helm values file and set
-`STUDIO_PV_MIGRATE_VALUES` to its path. `STUDIO_COPY_PARALLEL` (default 2) sets how many copies run
+`STUDIO_PV_MIGRATE_VALUES` to its path (and `STUDIO_VERIFY_IMAGE` for the comparison Jobs, which
+use the rsync image by default). `STUDIO_COPY_PARALLEL` (default 2) sets how many copies run
 at once. Stop the container with `docker stop -t 300` so a running copy can remove its temporary
 objects. pv-migrate generates a new SSH key pair for every copy and does not check the SSH host key,
 so run copies over a network you trust between the two clusters.

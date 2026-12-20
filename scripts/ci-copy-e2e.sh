@@ -15,7 +15,7 @@ fi' EXIT
 wait_copy() {   # wait until the copy leaves its busy state; print the state
   for _ in $(seq 1 300); do
     s=$(api GET "/copies/$1" | py 'print(d["state"])')
-    case "$s" in Seeding|Finalizing) sleep 2;; *) echo "$s"; return;; esac
+    case "$s" in Seeding|Finalizing|Verifying) sleep 2;; *) echo "$s"; return;; esac
   done
   echo timeout
 }
@@ -130,6 +130,22 @@ files=$(target_files); echo "$files"
 # The source is untouched: same claim, still Bound, the Deployment still there at zero.
 [ "$(kubectl --context kind-source -n app get pvc data -o jsonpath='{.status.phase}')" = Bound ] || { echo "source claim is not Bound"; exit 1; }
 api GET "/copies/$copy" | py '[print(h["n"], h["phase"], h["status"], h.get("seconds")) for h in reversed(d["history"])]'
+
+echo "== Compare source and target: equal after the final copy, different after the target is changed"
+api POST "/copies/$copy/verify" -d '{}' >/dev/null
+expect_copy "$copy" Copied
+api GET "/copies/$copy" | py 'v=d["verification"]; print("verify:", v["status"], v.get("source"), v.get("target"), v.get("reason")); sys.exit(0 if v["status"]=="Passed" and v["contentMatches"] and v["ownershipMatches"] and v["source"]["files"]==3 and v["unreadable"]==0 else 1)'
+kubectl --context kind-target -n app run tamper --image=busybox:1.36 --restart=Never --overrides='{"spec":{"containers":[{"name":"tamper","image":"busybox:1.36","command":["sh","-c","echo tampered > /data/first.txt"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}],"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"data"}}]}}' >/dev/null
+kubectl --context kind-target -n app wait --for=jsonpath='{.status.phase}'=Succeeded pod/tamper --timeout=180s >/dev/null
+kubectl --context kind-target -n app delete pod tamper --wait=true >/dev/null
+api POST "/copies/$copy/verify" -d '{}' >/dev/null
+expect_copy "$copy" Copied
+api GET "/copies/$copy" | py 'v=d["verification"]; print("verify after change:", v["status"], v.get("reason")); sys.exit(0 if v["status"]=="Failed" and v["contentMatches"] is False and "contents differ" in v["reason"] else 1)'
+for c in kind-source kind-target; do
+  left=$(kubectl --context $c -n app get jobs,pods -l app.kubernetes.io/name=studio-verify -o name)
+  [ -z "$left" ] || { echo "comparison objects left on $c: $left"; exit 1; }
+done
+[ "$(kubectl --context kind-source -n app get pvc data -o jsonpath='{.status.phase}')" = Bound ] || { echo "source claim is not Bound"; exit 1; }
 
 echo "== A second copy without root: the root-only lost+found on the source must not fail it"
 copy=$(api POST "/projects/$pid/copies" -d "{\"claimId\":\"$claim\",\"strategy\":\"nodeport\",\"nonRoot\":true}" | py 'print(d["id"])')

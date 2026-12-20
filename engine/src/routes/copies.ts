@@ -34,7 +34,7 @@ export function copyRoutes(app: FastifyInstance, db: DB, core: Core, config: Con
     return v ?? reply.code(404).send({ error: 'NotFound', message: 'No copy with that id.' });
   });
 
-  for (const phase of ['seed', 'final'] as const) {
+  for (const phase of ['seed', 'final', 'verify'] as const) {
     app.post<{ Params: { cid: string }; Body: { confirmTarget?: string; writersStopped?: boolean } }>(`/api/copies/:cid/${phase}`, {
       schema: { body: { type: 'object', additionalProperties: false, properties: { confirmTarget: { type: 'string', maxLength: 600 }, writersStopped: { type: 'boolean' } } } },
     }, async (request, reply) => {

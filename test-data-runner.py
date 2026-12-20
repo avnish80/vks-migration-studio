@@ -21,6 +21,7 @@ if args[0]=='get':
     if kind=='namespace':out(c['namespaces'].get(name))
     if kind=='pvc':out(c['pvcs'].get(ns()+'/'+name))
     if kind=='pv':out(c['pvs'].get(name))
+    if kind=='job':out(c.get('jobs',{}).get(ns()+'/'+name))
     if kind=='storageclass':out(c['storageclasses'].get(name))
     if kind=='pods':out({'items':c['pods'].get(ns(),[])})
     if kind=='secrets':out({'items':c['secrets'].get(ns(),[])})
@@ -30,8 +31,20 @@ if args[0]=='label':
     if change.endswith('-'):labels.pop(change[:-1],None)
     else:k,v=change.split('=');labels[k]=v
     c.setdefault('labelled',[]).append(change);json.dump(state,open(state_file,'w'));print('labeled');sys.exit(0)
+if args[0]=='logs':
+    print('noise');print('STUDIO-VERIFY '+json.dumps(c['verify']));sys.exit(0)
+if args[0]=='delete':
+    c.setdefault('deleted',[]).append(args[-3] if args[-1]=='--wait=false' else args[-1]);c.get('jobs',{}).pop(ns()+'/'+[a for a in args if a.startswith('studio-verify-')][0],None)
+    json.dump(state,open(state_file,'w'));sys.exit(0)
 if args[0]=='create':
-    o=json.load(sys.stdin);o['metadata']['uid']='created-'+o['metadata']['name'];o['status']={'phase':'Pending'}
+    o=json.load(sys.stdin)
+    if o['kind']=='Job':
+        if c.get('nojobs'):sys.stderr.write('Error from server (Forbidden): violates PodSecurity');sys.exit(1)
+        o['status']={'failed':1} if c.get('verify')=='fail' else {'succeeded':1}
+        c.setdefault('jobs',{})[o['metadata']['namespace']+'/'+o['metadata']['name']]=o;json.dump(state,open(state_file,'w'));out(o)
+    sys.stdin=None
+if args[0]=='create':
+    o=o if 'o' in dir() else json.load(sys.stdin);o['metadata']['uid']='created-'+o['metadata']['name'];o['status']={'phase':'Pending'}
     c['pvcs'][o['metadata']['namespace']+'/'+o['metadata']['name']]=o;json.dump(state,open(state_file,'w'));out(o)
 sys.stderr.write('unsupported '+' '.join(args));sys.exit(2)
 '''
@@ -221,4 +234,46 @@ assert args[args.index('--strategies')+1]=='nodeport' and args.count('--helm-val
 # The time limit stops pv-migrate with SIGTERM, so it can remove its temporary objects.
 r,_,_=run('copy',req(timeoutSeconds=1),env={'FAKE_ACT':'hang'})
 assert r['status']=='Failed' and 'time allowed' in r['reason'] and r['exitCode']==130 and r['logTail'][-1]=='cleaned up',r
+# Verify: a read-only Job on each side hashes the claim; equal results pass, and the Jobs are always removed.
+same={'files':3,'bytes':20,'content':'abc','meta':'m1','unreadable':0}
+def both(src,dst,**extra):
+    s=copy.deepcopy(mine);s['src']['verify']=src;s['dst']['verify']=dst
+    for k,v in extra.items():side,key=k.split('__');s[side][key]=v
+    return s
+r,args,after=run('verify',req(phase='verify'),both(same,same))
+assert r['status']=='Passed' and args is None and r['verification']['contentMatches'] and r['verification']['ownershipMatches'] and 'warning' not in r,r
+job=None
+for side in ('src','dst'):
+    assert after[side]['jobs']=={} and any(d.startswith('studio-verify-') for d in after[side]['deleted']),after[side]
+# What the Job is: the claim read-only, no fsGroup (it would change ownership on the volume), root only to read every file.
+import importlib.util
+spec=importlib.util.spec_from_file_location('runner',ROOT/'dist'/'data-runner.py');runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
+j=runner.verify_job(req(phase='verify'),REQUEST['source'],'studio-verify-x',600)['spec']['template']['spec']
+assert j['volumes'][0]['persistentVolumeClaim']=={'claimName':'data','readOnly':True} and j['containers'][0]['volumeMounts'][0]['readOnly'] is True
+assert 'fsGroup' not in j['securityContext'] and j['containers'][0]['securityContext']['capabilities']=={'drop':['ALL'],'add':['DAC_OVERRIDE']} and j['automountServiceAccountToken'] is False
+j=runner.verify_job(req(phase='verify',nonRoot=True),REQUEST['source'],'studio-verify-x',600)['spec']['template']['spec']
+assert j['securityContext']['runAsNonRoot'] and 'fsGroup' not in j['securityContext'] and j['containers'][0]['securityContext']['capabilities']=={'drop':['ALL']}
+# Differences and unreadable files fail the comparison; ownership alone is a warning; without root ownership is not compared.
+r,_,_=run('verify',req(phase='verify'),both(same,{**same,'content':'zzz'}))
+assert r['status']=='Failed' and 'contents differ' in r['reason'] and not r['verification']['contentMatches'],r
+r,_,_=run('verify',req(phase='verify'),both(same,{**same,'files':2}))
+assert r['status']=='Failed' and '3 on the source, 2 on the target' in r['reason'],r
+r,_,_=run('verify',req(phase='verify'),both({**same,'unreadable':2},same))
+assert r['status']=='Failed' and '2 files or folders could not be read' in r['reason'],r
+r,_,_=run('verify',req(phase='verify'),both(same,{**same,'meta':'m2'}))
+assert r['status']=='Passed' and 'owners or modes' in r['warning'] and r['verification']['ownershipMatches'] is False,r
+r,_,_=run('verify',req(phase='verify',nonRoot=True),both(same,{**same,'meta':'m2'}))
+assert r['status']=='Passed' and r['verification']['ownershipMatches'] is None and 'warning' not in r,r
+# It needs a Bound target and no Pod on either claim; a failed or rejected Job is reported and cleaned up.
+refused(run('verify',req(phase='verify'))[0],'no Bound target claim')
+refused(run('verify',req(phase='verify'),both(same,same,src__pods={'app':[pod('web-0','data')]}))[0],'changes files while they are compared')
+r,_,after=run('verify',req(phase='verify'),both('fail',same))
+assert r['status']=='Failed' and 'comparison on the source did not finish' in r['reason'] and after['src']['jobs']=={},r
+r,_,after=run('verify',req(phase='verify'),both(same,same,dst__nojobs=True))
+assert r['status']=='Failed' and 'could not be created on the target' in r['reason'] and after['src']['jobs']=={},'the source Job is removed when the target one cannot start'
+# With Pod Security relaxed for the copy, the comparison relaxes and restores the same way.
+strict_both=both(same,same);strict_both['dst']['namespaces']['app']['metadata']['labels']={E:'restricted'}
+r,_,after=run('verify',req(phase='verify',relaxPodSecurity=True),strict_both)
+assert r['status']=='Passed' and all(x['restored'] for x in r['podSecurity']) and after['dst']['namespaces']['app']['metadata']['labels'][E]=='restricted',r
+refused(run('verify',req(phase='verify'),strict_both)[0],'restricted Pod Security Standard')
 print('data runner ok')
