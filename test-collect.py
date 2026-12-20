@@ -8,7 +8,7 @@ FAKE=textwrap.dedent('''\
     args=sys.argv[1:]
     def out(items):print(json.dumps({'items':items}));sys.exit(0)
     if 'version' in args:print(json.dumps({'serverVersion':{'gitVersion':'v1.33.1'}}));sys.exit(0)
-    if 'api-resources' in args:print('helmreleases.helm.toolkit.fluxcd.io\\napplications.argoproj.io\\napplicationsets.argoproj.io\\nkustomizations.kustomize.toolkit.fluxcd.io');sys.stderr.write('error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1: the server is currently unable to handle the request');sys.exit(1)
+    if 'api-resources' in args:print('routes.route.openshift.io\\nbuildconfigs.build.openshift.io\\nhelmreleases.helm.toolkit.fluxcd.io\\napplications.argoproj.io\\napplicationsets.argoproj.io\\nkustomizations.kustomize.toolkit.fluxcd.io');sys.stderr.write('error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1: the server is currently unable to handle the request');sys.exit(1)
     if 'api-versions' in args:sys.stderr.write('Unable to connect to the server: dial tcp 10.0.0.5:6443: i/o timeout');sys.exit(1)
     kind=args[args.index('get')+1]
     if kind=='roles':sys.stderr.write('Error from server (Forbidden): roles is forbidden: User "admin@vsphere.local" cannot list SECRET_TOKEN at https://10.0.0.5:6443');sys.exit(1)
@@ -17,6 +17,8 @@ FAKE=textwrap.dedent('''\
     if kind.startswith('applications'):out([{'apiVersion':'argoproj.io/v1alpha1','kind':'Application','metadata':{'name':'web','namespace':'argocd'},'spec':{'source':{'repoURL':'https://git.example.com/web','helm':{'values':'apiKey: ARGO_PLAINTEXT_KEY','valuesObject':{'k':'ARGO_OBJECT_KEY'},'parameters':[{'name':'pw','value':'ARGO_PARAM'}],'releaseName':'web'}},'sources':[{'plugin':{'env':[{'name':'TOKEN','value':'ARGO_PLUGIN_ENV'}]}},{'kustomize':{'patches':[{'patch':'ARGO_KUSTOMIZE_PW'}]}}]}}])
     if kind.startswith('applicationsets'):out([{'apiVersion':'argoproj.io/v1alpha1','kind':'ApplicationSet','metadata':{'name':'set','namespace':'argocd'},'spec':{'generators':[{'list':{'elements':[{'token':'APPSET_ELEMENT_PW'}]}}],'templatePatch':'APPSET_PATCH_PW','template':{'spec':{'project':'default'}}}}])
     if kind.startswith('kustomizations'):out([{'apiVersion':'kustomize.toolkit.fluxcd.io/v1','kind':'Kustomization','metadata':{'name':'apps','namespace':'flux'},'spec':{'path':'./apps','patches':[{'patch':'FLUX_PATCH_PW'}],'postBuild':{'substitute':{'DB_PASSWORD':'FLUX_SUBST_PW'}}}}])
+    if kind.startswith('routes.route'):out([{'apiVersion':'route.openshift.io/v1','kind':'Route','metadata':{'name':'web','namespace':'app'},'spec':{'host':'web.example.com','to':{'name':'web'},'tls':{'termination':'edge','key':'ROUTE_PRIVATE_KEY','certificate':'ROUTE_CERT','caCertificate':'ROUTE_CA','destinationCACertificate':'ROUTE_DEST_CA'}}}])
+    if kind.startswith('buildconfigs.build'):out([{'apiVersion':'build.openshift.io/v1','kind':'BuildConfig','metadata':{'name':'web','namespace':'app'},'spec':{'triggers':[{'type':'GitHub','github':{'secret':'BC_HOOK_SECRET'}},{'type':'Generic','generic':{'secret':'BC_GENERIC_SECRET','allowEnv':True}}],'source':{'dockerfile':'FROM x\\nENV TOKEN=BC_DOCKERFILE_TOKEN','git':{'uri':'https://builder:BC_GIT_PASSWORD@git.example.com/acme/web.git','httpsProxy':'http://u:BC_PROXY_PW@proxy:3128'}},'strategy':{'type':'Docker','dockerStrategy':{'env':[{'name':'T','value':'BC_ENV_VALUE'}]}},'output':{'to':{'kind':'ImageStreamTag','name':'web:latest'}}}}])
     if kind=='deployments':out([{'apiVersion':'apps/v1','kind':'Deployment','metadata':{'name':'web','namespace':'app'},'spec':{'selector':{'matchExpressions':[{'key':'tier','operator':'In','values':['web']}]},'template':{'spec':{'containers':[{'name':'web','image':'nginx','env':[{'name':'PW','value':'ENV_PW'}]}]}}}}])
     out([])
 ''')
@@ -28,7 +30,7 @@ class Collector(unittest.TestCase):
         return output.read_text(),json.loads(output.read_text())
     def test_no_secrets_or_raw_diagnostics_exported(self):
         raw,inv=self.run_collector()
-        for secret in ['HR_RENDER_PW','ARGO_KUSTOMIZE_PW','APPSET_ELEMENT_PW','APPSET_PATCH_PW','FLUX_PATCH_PW','HR_PLAINTEXT_PW','ARGO_PLAINTEXT_KEY','ARGO_OBJECT_KEY','ARGO_PARAM','ARGO_PLUGIN_ENV','FLUX_SUBST_PW','ENV_PW','SECRET_TOKEN','admin@vsphere.local','10.0.0.5']:
+        for secret in ['ROUTE_PRIVATE_KEY','ROUTE_CERT','ROUTE_CA','ROUTE_DEST_CA','BC_HOOK_SECRET','BC_GENERIC_SECRET','BC_DOCKERFILE_TOKEN','BC_GIT_PASSWORD','BC_PROXY_PW','BC_ENV_VALUE','HR_RENDER_PW','ARGO_KUSTOMIZE_PW','APPSET_ELEMENT_PW','APPSET_PATCH_PW','FLUX_PATCH_PW','HR_PLAINTEXT_PW','ARGO_PLAINTEXT_KEY','ARGO_OBJECT_KEY','ARGO_PARAM','ARGO_PLUGIN_ENV','FLUX_SUBST_PW','ENV_PW','SECRET_TOKEN','admin@vsphere.local','10.0.0.5']:
             self.assertNotIn(secret,raw,secret+' leaked into the inventory')
         reasons={e['resource']:e['reason'] for e in inv['collection']['errors']}
         self.assertEqual(reasons['roles'],'Forbidden');self.assertEqual(reasons['nodes'],'Unreachable')
@@ -40,6 +42,11 @@ class Collector(unittest.TestCase):
         self.assertEqual(by['Application']['spec']['source']['helm']['releaseName'],'web')
         self.assertEqual(by['Kustomization']['spec']['path'],'./apps')
         self.assertEqual(by['Deployment']['spec']['selector']['matchExpressions'][0]['values'],['web'],'selector values must survive')
+        self.assertEqual(by['Route']['spec']['tls'],{'termination':'edge','certificate':'[redacted]','caCertificate':'[redacted]','destinationCACertificate':'[redacted]'},'a Route keeps that it has its own certificate, not the certificate or key')
+        self.assertEqual(by['BuildConfig']['spec']['source']['git'],{'uri':'https://git.example.com/acme/web.git'})
+        self.assertEqual(by['BuildConfig']['spec']['triggers'],[{'type':'GitHub','github':{}},{'type':'Generic','generic':{'allowEnv':True}}])
+        self.assertEqual(by['BuildConfig']['spec']['output']['to']['name'],'web:latest')
+        self.assertEqual(inv['collection']['collectorVersion'],'0.5.0')
 class Browser(unittest.TestCase):
     def test_engine_applies_the_same_redaction(self):
         script='''const E=require('./dist/engine.js');const inv=E.normalize({items:[
@@ -49,9 +56,12 @@ class Browser(unittest.TestCase):
 {kind:'Kustomization',metadata:{name:'apps'},spec:{patches:[{patch:'FLUX_PATCH_PW'}],postBuild:{substitute:{P:'FLUX_SUBST_PW'}},path:'./apps'}},
 {kind:'ApplicationSet',metadata:{name:'gen'},spec:{generators:[{list:{elements:[{t:'APPSET_ELEMENT_PW'}]}}],templatePatch:'APPSET_PATCH_PW'}},
 {kind:'HelmRelease',metadata:{name:'r'},spec:{postRenderers:[{kustomize:{patches:[{patch:'HR_RENDER_PW'}]}}]}},
-{kind:'Application',metadata:{name:'k'},spec:{source:{kustomize:{patches:[{patch:'ARGO_KUSTOMIZE_PW'}]}}}}]});
+{kind:'Application',metadata:{name:'k'},spec:{source:{kustomize:{patches:[{patch:'ARGO_KUSTOMIZE_PW'}]}}}},
+{kind:'Route',metadata:{name:'web'},spec:{host:'web.example.com',tls:{termination:'reencrypt',key:'ROUTE_PRIVATE_KEY',certificate:'ROUTE_CERT',caCertificate:'ROUTE_CA',destinationCACertificate:'ROUTE_DEST_CA'}}},
+{kind:'BuildConfig',metadata:{name:'web'},spec:{triggers:[{type:'GitHub',github:{secret:'BC_HOOK_SECRET'}},{type:'Generic',generic:{secret:'BC_GENERIC_SECRET'}}],source:{dockerfile:'ENV T=BC_DOCKERFILE_TOKEN',git:{uri:'ssh://git:BC_GIT_PASSWORD@git.example.com/acme/web.git',httpProxy:'http://u:BC_PROXY_PW@p'}}}}]});
 process.stdout.write(JSON.stringify(inv.items));'''
         out=subprocess.run(['node','-e',script],cwd=ROOT,capture_output=True,text=True,check=True).stdout
-        for secret in ['HR_RENDER_PW','ARGO_KUSTOMIZE_PW','APPSET_ELEMENT_PW','APPSET_PATCH_PW','FLUX_PATCH_PW','HR_PLAINTEXT_PW','ARGO_PLAINTEXT_KEY','ARGO_OBJECT_KEY','TEMPLATE_KEY','FLUX_SUBST_PW','"env"']:self.assertNotIn(secret,out)
+        for secret in ['ROUTE_PRIVATE_KEY','ROUTE_CERT','ROUTE_CA','ROUTE_DEST_CA','BC_HOOK_SECRET','BC_GENERIC_SECRET','BC_DOCKERFILE_TOKEN','BC_GIT_PASSWORD','BC_PROXY_PW','HR_RENDER_PW','ARGO_KUSTOMIZE_PW','APPSET_ELEMENT_PW','APPSET_PATCH_PW','FLUX_PATCH_PW','HR_PLAINTEXT_PW','ARGO_PLAINTEXT_KEY','ARGO_OBJECT_KEY','TEMPLATE_KEY','FLUX_SUBST_PW','"env"']:self.assertNotIn(secret,out)
+        self.assertIn('web.example.com',out);self.assertIn('reencrypt',out);self.assertIn('ssh://git.example.com/acme/web.git',out)
         self.assertIn('postgres',out);self.assertIn('./apps',out)
 if __name__=='__main__':unittest.main()

@@ -45,7 +45,7 @@ describe('start-up', () => {
 
   it('loads every reused planning module from dist/', async () => {
     const core = loadCore(loadConfig({}).coreDir);
-    expect(Object.keys(core.modules)).toHaveLength(19);
+    expect(Object.keys(core.modules)).toHaveLength(20);
     const engine = core.modules.engine as { analyze: (raw: unknown) => { findings: unknown[] } };
     const demo = JSON.parse(fs.readFileSync(path.join(core.dir, 'demo.json'), 'utf8'));
     expect(engine.analyze(demo).findings.length).toBeGreaterThan(0);

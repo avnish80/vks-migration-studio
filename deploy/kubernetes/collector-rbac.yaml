@@ -83,6 +83,22 @@ rules:
   - { apiGroups: [keda.sh], resources: [scaledobjects], verbs: [get, list] }
   - { apiGroups: [autoscaling.k8s.io], resources: [verticalpodautoscalers], verbs: [get, list] }
   - { apiGroups: [projectcontour.io], resources: [httpproxies], verbs: [get, list] }
+  # OpenShift sources. A Route can hold its TLS key inline and a BuildConfig webhook secrets; the
+  # collector removes those from what it stores, but this login can read them.
+  - { apiGroups: [route.openshift.io], resources: [routes], verbs: [get, list] }
+  - { apiGroups: [apps.openshift.io], resources: [deploymentconfigs], verbs: [get, list] }
+  - { apiGroups: [image.openshift.io], resources: [imagestreams], verbs: [get, list] }
+  - { apiGroups: [build.openshift.io], resources: [buildconfigs], verbs: [get, list] }
+  - { apiGroups: [security.openshift.io], resources: [securitycontextconstraints], verbs: [get, list] }
+  - { apiGroups: [operators.coreos.com], resources: [subscriptions], verbs: [get, list] }
+  - { apiGroups: [config.openshift.io], resources: [clusterversions], verbs: [get, list] }
+  - { apiGroups: [k8s.ovn.org], resources: [egressfirewalls, egressips], verbs: [get, list] }
+  - { apiGroups: [network.openshift.io], resources: [egressnetworkpolicies], verbs: [get, list] }
+  # Amazon EKS sources.
+  - { apiGroups: [elbv2.k8s.aws], resources: [targetgroupbindings, ingressclassparams], verbs: [get, list] }
+  - { apiGroups: [vpcresources.k8s.aws], resources: [securitygrouppolicies], verbs: [get, list] }
+  - { apiGroups: [karpenter.sh], resources: [nodepools], verbs: [get, list] }
+  - { apiGroups: [karpenter.k8s.aws], resources: [ec2nodeclasses], verbs: [get, list] }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

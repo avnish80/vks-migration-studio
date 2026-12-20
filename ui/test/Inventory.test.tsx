@@ -10,7 +10,8 @@ function mockApi(routes: Record<string, (init?: RequestInit) => Reply>) {
     const key = `${init?.method ?? 'GET'} ${url}`;
     const handler = routes[key] ?? (url === '/api/version' ? () => ({ status: 200, body: { version: 't', coreModules: [] } })
       : key.startsWith('GET ') && url.endsWith('/groups') ? () => ({ status: 200, body: { ungrouped: 0, applications: 0, items: [] } })
-      : key.startsWith('GET ') && url.endsWith('/groups/suggestions') ? () => ({ status: 200, body: { items: [] } }) : undefined);
+      : key.startsWith('GET ') && url.endsWith('/groups/suggestions') ? () => ({ status: 200, body: { items: [] } })
+      : key.startsWith('GET ') && url.endsWith('/source-profile') ? () => ({ status: 200, body: { snapshotId: null } }) : undefined);
     const { status, body } = handler ? handler(init) : { status: 404, body: { message: `no mock for ${key}` } };
     return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   }));
@@ -205,6 +206,37 @@ describe('stateful data', () => {
     await waitFor(() => expect(saved).toMatchObject({ owner: 'db team', strategy: 'Application replication', targetClass: 'vsan' }));
     expect(JSON.parse(String(calls.find(c => c.init?.method === 'PUT')!.init!.body)).claimId).toBe('app/PersistentVolumeClaim/pg-data');
     expect(await screen.findByText('Plan incomplete')).toBeTruthy();
+  });
+
+  it('shows the source platform and what will not carry over, grouped with a count', async () => {
+    window.history.replaceState(null, '', '/estate?project=p1');
+    mockApi({
+      'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
+      'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/snapshots': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
+      'GET /api/projects/p1/workloads': () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [{ id: 'w1', resource: 'shop/Deployment/web', kind: 'Deployment', namespace: 'shop', name: 'web', state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null }] } }),
+      'GET /api/projects/p1/storage?copyMiBps=100': () => ({ status: 200, body: { sourceSnapshotId: 's', targetSnapshotId: null, copyMiBps: 100, vcenter: null, strategies: [], targetClasses: [], totals: {}, gaps: [], groups: [], rows: [] } }),
+      'GET /api/projects/p1/source-profile': () => ({ status: 200, body: { snapshotId: 's', collectedAt: '2026-12-20T00:00:00Z',
+        platform: { id: 'openshift', label: 'Red Hat OpenShift on AWS (ROSA or self-managed)', confidence: 'high', evidence: ['The cluster serves OpenShift APIs.', 'Nodes run on AWS.'], infrastructure: 'AWS', kubernetesVersion: 'v1.27.6+f67aeb3', platformVersion: '4.14' },
+        summary: { blockers: 3, reviews: 1, info: 0, findings: 4 },
+        groups: [
+          { key: 'ocp-route', severity: 'Blocker', area: 'Traffic', title: 'Route has no equivalent object on VKS', action: 'Replace with an Ingress.', count: 3, namespaces: ['shop'], resources: [{ resource: 'shop/Route/web', detail: 'host shop.example.com · TLS edge' }, { resource: 'shop/Route/api', detail: 'no TLS' }] },
+          { key: 'ocp-buildconfig', severity: 'Review', area: 'Builds', title: 'Image builds run on OpenShift', action: 'Move the build to your CI.', count: 1, namespaces: ['shop'], resources: [{ resource: 'shop/BuildConfig/web', detail: 'Source build' }] },
+        ],
+        byNamespace: { shop: { blockers: 3, reviews: 1, info: 0 } }, coverage: ['Secrets and ConfigMaps are not read.'], truncated: false } }),
+    });
+    render(<App />);
+    expect(await screen.findByText(/3 to replace, 1 to review/)).toBeTruthy();
+    expect(screen.getByText(/recognised with confidence · version 4\.14 · Kubernetes v1\.27\.6\+f67aeb3/)).toBeTruthy();
+    expect(screen.getByText('Route has no equivalent object on VKS')).toBeTruthy();
+    expect(screen.getByText('3 places')).toBeTruthy();
+    expect(screen.getByText('shop/Route/web')).toBeTruthy();
+    expect(screen.getByText('and 1 more')).toBeTruthy();
+    expect(screen.getByText('Secrets and ConfigMaps are not read.')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Area'), { target: { value: 'Builds' } });
+    expect(screen.queryByText('Route has no equivalent object on VKS')).toBeNull();
+    expect(screen.getByText('Image builds run on OpenShift')).toBeTruthy();
   });
 
   it('writes the adoption runbook for a volume decided as zero-copy, or says why not', async () => {

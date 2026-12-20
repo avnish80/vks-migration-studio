@@ -117,3 +117,12 @@ export interface AdoptionRunbook {
   settings?: { sourceContext: string | null; targetContext: string | null; supervisorContext: string | null; supervisorNamespace: string | null; snapshotClass: string; targetNamespace: string; targetClaim: string };
   stages?: { stage: string; title: string; detail: string; command: string }[];
 }
+
+export interface SourceProfile {
+  snapshotId: string | null; collectedAt?: string;
+  platform?: { id: string; label: string; confidence: 'high' | 'medium' | 'low'; evidence: string[]; infrastructure: string | null; kubernetesVersion: string | null; platformVersion: string | null };
+  summary?: { blockers: number; reviews: number; info: number; findings: number };
+  groups?: { key: string; severity: 'Blocker' | 'Review' | 'Info'; area: string; title: string; action: string; count: number; namespaces: string[]; resources: { resource: string | null; detail: string }[] }[];
+  byNamespace?: Record<string, { blockers: number; reviews: number; info: number }>;
+  coverage?: string[]; truncated?: boolean;
+}

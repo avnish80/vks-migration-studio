@@ -376,6 +376,43 @@ describe('migration 002', () => {
   });
 });
 
+describe('source profile', () => {
+  const dep = (namespace: string, name: string, image = 'quay.io/acme/' + name + ':1') => ({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name, namespace }, spec: { selector: { matchLabels: { app: name } }, template: { metadata: { labels: { app: name } }, spec: { containers: [{ name, image }] } } } });
+
+  it('names the source platform and lists what will not carry over, without storing inline keys', async () => {
+    await setup();
+    const pid = await project();
+    expect((await call('GET', `/api/projects/${pid}/source-profile`)).json()).toEqual({ snapshotId: null });
+    const openshift = { kind: 'List', sourceVersion: 'v1.27.6+f67aeb3', collection: { apiVersions: ['v1', 'route.openshift.io/v1'] }, items: [
+      { apiVersion: 'v1', kind: 'Namespace', metadata: { name: 'shop' } }, dep('shop', 'web'), dep('openshift-monitoring', 'prometheus'),
+      { apiVersion: 'route.openshift.io/v1', kind: 'Route', metadata: { name: 'web', namespace: 'shop' }, spec: { host: 'shop.example.com', to: { kind: 'Service', name: 'web' }, tls: { termination: 'edge', key: 'ROUTE_PRIVATE_KEY', certificate: 'ROUTE_CERTIFICATE' } } },
+      { apiVersion: 'apps.openshift.io/v1', kind: 'DeploymentConfig', metadata: { name: 'legacy', namespace: 'shop' }, spec: { replicas: 1, template: { spec: { containers: [{ name: 'c', image: 'quay.io/acme/legacy:1' }] } } } },
+    ] };
+    const stored = await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: openshift });
+    expect(stored.statusCode, stored.body).toBe(201);
+    const res = await call('GET', `/api/projects/${pid}/source-profile`);
+    expect(res.statusCode, res.body).toBe(200);
+    const profile = res.json();
+    expect(profile).toMatchObject({ snapshotId: stored.json().id, platform: { id: 'openshift', confidence: 'high' }, summary: { blockers: 2 } });
+    const route = profile.groups.find((g: { key: string }) => g.key === 'ocp-route');
+    expect(route).toMatchObject({ severity: 'Blocker', count: 1, namespaces: ['shop'] });
+    expect(route.resources[0]).toEqual({ resource: 'shop/Route/web', detail: 'host shop.example.com · TLS edge · its own certificate' });
+    expect(profile.groups.map((g: { key: string }) => g.key)).toContain('ocp-deploymentconfig');
+    expect(res.body).not.toContain('ROUTE_PRIVATE_KEY');
+    expect(res.body).not.toContain('ROUTE_CERTIFICATE');
+    // OpenShift's own namespaces are platform add-ons, not applications.
+    const items = (await call('GET', `/api/projects/${pid}/workloads`)).json().items as { resource: string; platform: string | null }[];
+    expect(items.find(w => w.resource === 'openshift-monitoring/Deployment/prometheus')?.platform).toContain('OpenShift platform namespace');
+    expect(items.find(w => w.resource === 'shop/Deployment/web')?.platform).toBeNull();
+    expect((await call('GET', '/api/projects/nope/source-profile')).statusCode).toBe(404);
+
+    // A VKS source has nothing platform-specific to replace.
+    const vks = { kind: 'List', sourceVersion: 'v1.33.1+vmware.1', items: [{ apiVersion: 'v1', kind: 'Node', metadata: { name: 'n1', labels: { 'run.tanzu.vmware.com/tkr': 'v1.33.1' } }, spec: { providerID: 'vsphere://4210' } }, dep('shop', 'web')] };
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: vks });
+    expect((await call('GET', `/api/projects/${pid}/source-profile`)).json()).toMatchObject({ platform: { id: 'vks', confidence: 'high' }, summary: { findings: 0 }, groups: [] });
+  });
+});
+
 describe('platform add-ons', () => {
   const dep = (namespace: string, name: string, meta: object = {}) => ({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name, namespace, ...meta }, spec: { selector: { matchLabels: { app: name } }, template: { metadata: { labels: { app: name } }, spec: { containers: [{ name, image: 'example.net/' + name + ':1' }] } } } });
   const estate = { kind: 'List', items: [
