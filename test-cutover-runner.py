@@ -139,7 +139,7 @@ refused(w.run('capture'),'objects backup ended as PartiallyFailed (3 errors)','F
 w=World();w.change(lambda s:s['src'].update(nocreate='Backup'))
 refused(w.run('capture'),'could not be created on the source')
 w=World();w.change(lambda s:s['src'].update(forbidden=['deployments']))
-refused(w.run('capture'),'not allowed to read Deployments in shop. Create it again with scripts/velero-kubeconfig.sh')
+refused(w.run('capture'),'not allowed to read Deployments in shop. Bring its permissions up to date with: scripts/velero-kubeconfig.sh <context> source|target --refresh')
 w=World();refused(w.run('capture',request(source={'context':'src','clusterUid':'other','veleroNamespace':'velero'})),'reaches a different cluster')
 w=World();refused(w.run('capture',request(namespaces=['ghost'],workloads=[],claims=[])),'Namespace ghost does not exist on the source')
 
