@@ -212,6 +212,127 @@ describe('volume copies', () => {
     expect((await call('POST', '/api/groups/nope/copies/seed')).statusCode).toBe(404);
   });
 
+  it('cuts a group over step by step: capture, stopped, data, bring up, check, traffic', async () => {
+    const pid = await project();
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] })).json().id;
+    const view = async () => (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    const action = async () => { for (let i = 0; i < 200; i++) { const a = (await view()).lastAction; if (a.state !== 'Running') return a; await new Promise(r => setTimeout(r, 25)); } throw new Error('action did not finish'); };
+    const step = (name: string, body?: object) => call('POST', `/api/groups/${gid}/cutover/${name}`, body);
+    const statuses = async () => Object.fromEntries((await view()).cutover.steps.map((x: { key: string; status: string }) => [x.key, x.status]));
+    const request = (name: string) => JSON.parse(fs.readFileSync(path.join(dir, `cutover-${name}-request.json`), 'utf8'));
+
+    expect((await view()).cutover).toBeNull();
+    expect((await step('capture')).json().message).toContain('Begin a cutover');
+    // A cutover moves whole namespaces: the group must hold every application workload of its namespace.
+    let res = await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('workloads that are not in this group: app/StatefulSet/db');
+    await call('PUT', `/api/groups/${gid}`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] });
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'other' })).statusCode).toBe(400);
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(201);
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(409);
+    expect(await statuses()).toEqual({ capture: 'ready', frozen: 'blocked', data: 'blocked', bringup: 'blocked', check: 'blocked', complete: 'blocked' });
+    expect((await view()).cutover).toMatchObject({ state: 'Open', source: 'velero', next: 'capture', rollback: [], addresses: [] });
+
+    // Steps are taken in order, and need the Velero login on both clusters.
+    expect((await step('frozen')).json().message).toContain('Capture the objects first');
+    res = await step('capture');
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('scripts/velero-kubeconfig.sh lab-source source and scripts/velero-kubeconfig.sh lab-target target');
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app', 'lab-source-velero', 'lab-target-velero']));
+    scenario({ cutover: { capture: 'Refused' } });
+    expect((await step('capture')).statusCode).toBe(202);
+    expect(await action()).toMatchObject({ kind: 'cutover-capture', state: 'Refused', note: 'The target has no backup location for the source\'s backups.' });
+    expect((await statuses()).capture).toBe('ready');
+    scenario({});
+    await step('capture');
+    expect(await action()).toMatchObject({ kind: 'cutover-capture', state: 'Done' });
+    const captured = request('capture');
+    expect(captured).toMatchObject({ kind: 'CutoverRequest', attempt: 1, namespaces: ['app'], claims: [{ namespace: 'app', name: 'uploads' }],
+      source: { context: 'lab-source-velero', clusterUid: '11111111-1111-1111-1111-111111111111', veleroNamespace: 'velero' }, target: { context: 'lab-target-velero' },
+      workloads: [{ namespace: 'app', kind: 'Deployment', name: 'web' }, { namespace: 'app', kind: 'StatefulSet', name: 'db' }] });
+    expect(captured.name).toMatch(/^studio-cut-[0-9a-f]{8}-[0-9a-f]{4}-2$/);   // the refused try used the first name
+    let cutover = (await view()).cutover;
+    expect(cutover.steps[0]).toMatchObject({ key: 'capture', status: 'done', detail: `Backup ${captured.name}-objects, 17 objects` });
+    expect(cutover.next).toBe('frozen');
+
+    // The engine does not stop the application; it says what still runs.
+    scenario({ cutover: { frozen: 'Refused' } });
+    await step('frozen');
+    expect(await action()).toMatchObject({ kind: 'cutover-frozen', state: 'Refused', note: '2 Pods still run on the source: app/web-1, app/web-2.' });
+    scenario({});
+    await step('frozen');
+    expect(await action()).toMatchObject({ kind: 'cutover-frozen', state: 'Done' });
+    // The target is not brought up before the volumes have moved.
+    expect((await step('bringup')).json().message).toContain('Move the group\'s volumes first');
+    expect((await statuses()).data).toBe('blocked');
+    await call('PUT', `/api/projects/${pid}/storage`, { claimId: CLAIM, decision: { targetClass: 'vsan', strategy: 'Velero/Kopia backup and restore' } });
+    expect((await call('POST', `/api/groups/${gid}/velero`, { confirmGroup: 'shop', writersStopped: true })).statusCode).toBe(202);
+    expect(await action()).toMatchObject({ kind: 'velero', state: 'Done' });
+    expect(await statuses()).toMatchObject({ data: 'done', bringup: 'ready', check: 'blocked' });
+    expect((await step('check')).json().message).toContain('Bring the target up first');
+    expect((await step('deployed', { confirmGroup: 'shop' })).json().message).toContain('the engine brings the target up');
+
+    // A restore that did not complete has touched the target: it can be tried again or rolled back, not abandoned.
+    scenario({ cutover: { bringup: 'Failed' } });
+    await step('bringup');
+    expect(await action()).toMatchObject({ kind: 'cutover-bringup', state: 'Failed' });
+    cutover = (await view()).cutover;
+    expect(cutover.steps.find((x: { key: string }) => x.key === 'bringup').status).toBe('ready');
+    expect(cutover.rollback).toEqual([`kubectl --context lab-target -n app delete deployments,statefulsets,daemonsets,cronjobs -l velero.io/restore-name=${captured.name}-up-1`,
+      'kubectl --context lab-source -n app scale deployment/web --replicas=2', 'kubectl --context lab-source -n app scale statefulset/db --replicas=2']);
+    expect((await step('abandon', { confirmGroup: 'shop' })).json().message).toContain('Roll back instead');
+    scenario({});
+    await step('bringup');
+    expect(await action()).toMatchObject({ kind: 'cutover-bringup', state: 'Done' });
+    expect(request('bringup')).toMatchObject({ name: captured.name, attempt: 2 });
+    cutover = (await view()).cutover;
+    expect(cutover.steps.find((x: { key: string }) => x.key === 'bringup')).toMatchObject({ status: 'done', detail: `Restore ${captured.name}-up-2, 1 warnings` });
+    expect(cutover.rollback).toHaveLength(4);   // both restores, then the source's replicas
+    expect((await step('capture')).json().message).toContain('already been brought up');
+
+    // Traffic is the operator's to switch, after the target is ready.
+    expect((await step('complete', { confirmGroup: 'shop', trafficSwitched: true })).json().message).toContain('Check the target');
+    scenario({ cutover: { check: 'Refused' } });
+    await step('check');
+    expect(await action()).toMatchObject({ kind: 'cutover-check', state: 'Refused', note: 'Not ready yet on the target: app/Deployment/web (0 of 1 ready).' });
+    scenario({});
+    await step('check');
+    expect(await action()).toMatchObject({ kind: 'cutover-check', state: 'Done' });
+    cutover = (await view()).cutover;
+    expect(cutover.addresses).toEqual([{ namespace: 'app', kind: 'Service', name: 'web', hosts: [], addresses: ['192.0.2.50'], ports: [443] }]);
+    expect(cutover.next).toBe('complete');
+    expect((await step('complete', { confirmGroup: 'shop' })).statusCode).toBe(400);
+    expect((await step('complete', { confirmGroup: 'x', trafficSwitched: true })).statusCode).toBe(400);
+    expect((await step('complete', { confirmGroup: 'shop', trafficSwitched: true })).statusCode).toBe(200);
+    cutover = (await view()).cutover;
+    expect(cutover).toMatchObject({ state: 'Completed', next: null });
+    expect(cutover.steps.at(-1)).toMatchObject({ key: 'complete', status: 'done' });
+    expect((await step('check')).statusCode).toBe(409);
+
+    // Deployed by the operator (GitOps): nothing is captured or restored by the engine, which only checks; a rollback is recorded.
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' })).statusCode).toBe(201);
+    expect((await view()).cutover.steps.map((x: { key: string }) => x.key)).toEqual(['frozen', 'data', 'bringup', 'check', 'complete']);
+    expect((await step('capture')).json().message).toContain('only captured when the target is brought up with Velero');
+    expect((await step('deployed', { confirmGroup: 'shop' })).json().message).toContain('Stop the application on the source');
+    expect((await step('abandon', { confirmGroup: 'shop' })).statusCode).toBe(200);
+    expect((await view()).cutover.state).toBe('Abandoned');
+    await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' });
+    await step('frozen');
+    expect(await action()).toMatchObject({ kind: 'cutover-frozen', state: 'Done' });
+    expect((await step('bringup')).json().message).toContain('you deploy the application on the target yourself');
+    expect((await step('deployed', { confirmGroup: 'nope' })).statusCode).toBe(400);
+    expect((await step('deployed', { confirmGroup: 'shop' })).statusCode).toBe(200);
+    await step('check');
+    expect(await action()).toMatchObject({ kind: 'cutover-check', state: 'Done' });
+    expect((await step('rollback', { confirmGroup: 'shop' })).statusCode).toBe(400);
+    expect((await step('rollback', { confirmGroup: 'shop', sourceRestarted: true })).statusCode).toBe(200);
+    expect((await view()).cutover.state).toBe('RolledBack');
+    const audit = (await call('GET', '/api/audit?limit=100')).json().items.map((a: { action: string }) => a.action);
+    for (const a of ['group.cutover.started', 'group.cutover.capture', 'group.cutover.frozen', 'group.cutover.bringup', 'group.cutover.check', 'group.cutover.completed', 'group.cutover.deployed', 'group.cutover.abandoned', 'group.cutover.rolled-back']) expect(audit, a).toContain(a);
+    expect((await call('POST', '/api/groups/nope/cutover', { source: 'velero' })).statusCode).toBe(404);
+  });
+
   it('moves a group with Velero once every claim has the Velero decision and both logins exist', async () => {
     const pid = await project();
     const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] })).json().id;

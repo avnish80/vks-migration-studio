@@ -9,6 +9,7 @@ import { CopyError, dataContext } from '../copy.js';
 import { lastActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
 import type { JobRunner } from '../jobs.js';
 import { requestGroupVelero, veleroLogins } from '../groupVelero.js';
+import { confirmCutover, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
 import { PilotError } from '../pilot.js';
 import { groupPilotStep, pilotMembers, type PilotStep } from '../groupPilots.js';
 import { listContexts } from '../kube.js';
@@ -107,6 +108,8 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const velero = await veleroLogins(db, config, p.id);
     const pilots = new Map<string, Awaited<ReturnType<typeof pilotMembers>>>();
     for (const g of rows) pilots.set(g.id, await pilotMembers(db, g));
+    const cutovers = new Map<string, Awaited<ReturnType<typeof cutoverView>>>();
+    for (const g of rows) cutovers.set(g.id, await cutoverView(db, core, g));
     const grouped = new Set(memberRows.map(m => m.resource_id));
     const applications = workloads.filter(w => w.state !== 'NotInLatestSnapshot' && effectivePlatform(w.platform, w.platform_override) === null);
     return {
@@ -141,6 +144,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
             byMethod: count(methodOf), copies: count(v => copyState.get(v.id) ?? 'No copy'),
             items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyState.get(v.id) ?? null })),
           },
+          cutover: cutovers.get(g.id) ?? null,
           logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
             const cluster = clusters[side];
             const context = cluster ? dataContext(cluster, ns) : null;
@@ -249,12 +253,42 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     catch (e) { return fail(reply, e); }
   });
 
+  /** Begin the group's cutover, choosing how the target is brought up. */
+  app.post<{ Params: { gid: string }; Body: { source: 'velero' | 'gitops' | 'manual' } }>('/api/groups/:gid/cutover', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['source'], properties: { source: { type: 'string', enum: ['velero', 'gitops', 'manual'] } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    try { return reply.code(201).send({ id: await startCutover(db, core, g, request.body.source) }); }
+    catch (e) { return fail(reply, e); }
+  });
+
+  /** The cutover steps that need a cluster. Each checks that the steps before it are done. */
+  for (const step of ['capture', 'frozen', 'bringup', 'check'] as const) {
+    app.post<{ Params: { gid: string } }>(`/api/groups/:gid/cutover/${step}`, async (request, reply) => {
+      const g = await group(request.params.gid); if (!g) return noGroup(reply);
+      try { return reply.code(202).send({ id: await requestCutoverStep(db, core, config, copyJobs, g, step as CutoverStep) }); }
+      catch (e) { return fail(reply, e); }
+    });
+  }
+
+  /** The operator's own cutover steps: deployed the target themselves, switched traffic, rolled back, or gave up. */
+  for (const what of ['deployed', 'complete', 'rollback', 'abandon'] as const) {
+    app.post<{ Params: { gid: string }; Body: { confirmGroup?: string; trafficSwitched?: boolean; sourceRestarted?: boolean } }>(`/api/groups/:gid/cutover/${what}`, {
+      schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, trafficSwitched: { type: 'boolean' }, sourceRestarted: { type: 'boolean' } } } },
+    }, async (request, reply) => {
+      const g = await group(request.params.gid); if (!g) return noGroup(reply);
+      try { await confirmCutover(db, core, g, what, request.body ?? {}); return { ok: true }; }
+      catch (e) { return fail(reply, e); }
+    });
+  }
+
   /** Removes the group only: its workloads, decisions and copies stay as they are. */
   app.delete<{ Params: { gid: string } }>('/api/groups/:gid', async (request, reply) => {
     const g = await db.selectFrom('groups').selectAll().where('id', '=', request.params.gid).executeTakeFirst();
     if (!g) return reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
     await db.transaction().execute(async trx => {
       await trx.deleteFrom('group_actions').where('group_id', '=', g.id).execute();
+      await trx.deleteFrom('cutovers').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('group_members').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('groups').where('id', '=', g.id).execute();
     });

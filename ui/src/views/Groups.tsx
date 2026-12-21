@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatTime } from '../time';
+import { GroupCutover } from './GroupCutover';
 import { api, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
 
 const METHOD_LABEL: Record<string, string> = { 'app-replication': 'application replication', 'fcd-adoption': 'zero-copy', 'vmotion-adoption': 'vMotion + adoption', 'rsync-copy': 'direct copy', 'velero-kopia': 'Velero' };
@@ -7,7 +8,7 @@ const scopeText = (g: { scope: string; namespace: string | null; namespaces: str
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
 
-const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', velero: 'Move with Velero', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
+const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
 const PILOT_BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
 const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', planned: 'planned', blocked: 'plan has blockers', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed', restored: 'restored on the target', failed: 'failed' };
 
@@ -227,6 +228,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               </div>
             </section>
           )}
+          {editing && <GroupCutover group={editing} busy={busy} run={run} />}
           <div className="actions">
             <button className="btn" type="submit" disabled={busy || !draft.name.trim() || outside.length > 0}>{draft.id ? 'Save group' : 'Create group'}</button>
             <button className="btn outline" type="button" onClick={() => setDraft(undefined)}>Cancel</button>

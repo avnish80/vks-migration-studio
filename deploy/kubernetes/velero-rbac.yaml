@@ -7,10 +7,13 @@
 #   - In the Velero namespace: read backup locations, backups and their data movements. On the source
 #     it can create Backups; on the target it can create Restores and ConfigMaps (the StorageClass
 #     mapping of one restore). A Backup can include any namespace of the cluster, and a Restore can
-#     create objects in any namespace: this is Velero's own reach. The engine only ever backs up and
-#     restores PersistentVolumeClaims and their volumes, for the namespaces of the group you confirm.
+#     create objects in any namespace: this is Velero's own reach. The engine backs up and restores
+#     claims and their volumes for a volume move, and, for a cutover you begin, the objects of the
+#     group's namespaces (which include their Secrets: Velero stores them in your S3 bucket; the
+#     engine never reads them).
 #   - Cluster-wide, read-only: namespaces, claims, volumes, Pods (to see what uses a claim), storage
-#     and snapshot classes. It cannot read Secrets or ConfigMaps outside the Velero namespace.
+#     and snapshot classes; and, for a group's cutover, workloads, Services, Ingresses and HTTPProxies.
+#     It cannot read Secrets or ConfigMaps outside the Velero namespace.
 #
 # The token does not expire. Revoke with:
 #   kubectl delete clusterrolebinding,clusterrole vks-migration-studio-velero
@@ -38,6 +41,12 @@ metadata: { name: vks-migration-studio-velero }
 rules:
   - { apiGroups: [""], resources: [namespaces, persistentvolumeclaims, persistentvolumes, pods], verbs: [get, list] }
   - { apiGroups: [storage.k8s.io], resources: [storageclasses], verbs: [get, list] }
+  # For a group's cutover: whether its workloads run (source) and are ready (target), and where traffic enters the target.
+  - { apiGroups: [apps], resources: [deployments, statefulsets, daemonsets], verbs: [get, list] }
+  - { apiGroups: [batch], resources: [cronjobs], verbs: [get, list] }
+  - { apiGroups: [""], resources: [services], verbs: [get, list] }
+  - { apiGroups: [networking.k8s.io], resources: [ingresses], verbs: [get, list] }
+  - { apiGroups: [projectcontour.io], resources: [httpproxies], verbs: [get, list] }
   - { apiGroups: [snapshot.storage.k8s.io], resources: [volumesnapshotclasses], verbs: [get, list] }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
