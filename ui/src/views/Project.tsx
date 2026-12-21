@@ -6,10 +6,17 @@ import { formatTime } from '../time';
 import { StatefulData } from './StatefulData';
 import { Groups } from './Groups';
 import { SourceProfileCard } from './SourceProfile';
+import { Overview } from './Overview';
+import { GroupPage } from './GroupPage';
+
+const TABS = [['overview', 'Overview'], ['applications', 'Applications'], ['groups', 'Groups'], ['data', 'Data'], ['platform', 'Source platform']] as const;
+type Tab = typeof TABS[number][0];
 
 const STATE_LABEL: Record<string, string> = { Assessed: 'Assessed', Blocked: 'Blocked', NotInLatestSnapshot: 'Not in latest inventory' };
 
-export function ProjectView({ id }: { id: string }) {
+export function ProjectView({ id, tab: asked, groupId }: { id: string; tab?: string | null; groupId?: string | null }) {
+  const tab: Tab = TABS.find(t => t[0] === asked)?.[0] ?? 'overview';
+  const go = (to: Tab, group?: string) => navigate(`/estate?project=${encodeURIComponent(id)}${group ? `&group=${encodeURIComponent(group)}` : to === 'overview' ? '' : `&tab=${to}`}`);
   const [project, setProject] = useState<Project>();
   const [clusters, setClusters] = useState<Cluster[]>([]);
   const [workloads, setWorkloads] = useState<WorkloadList>();
@@ -92,6 +99,16 @@ export function ProjectView({ id }: { id: string }) {
 
   const counts = apps.reduce((a, w) => ({ blocked: a.blocked + (w.state === 'Blocked' ? 1 : 0), review: a.review + (w.state !== 'Blocked' && w.reviews ? 1 : 0) }), { blocked: 0, review: 0 });
 
+  if (groupId && workloads) return (
+    <>
+      {error && <div className="alert error" role="alert">{error}</div>}
+      <GroupPage projectId={id} projectName={project.name} snapshotId={workloads.snapshotId ?? null} groupId={groupId} applications={apps} onBack={() => go('groups')} />
+      {selected && <WorkloadPanel projectId={id} workloadId={selected} workload={workloads.items.find(w => w.id === selected)} onClassified={() => void load()} onClose={() => setSelected(undefined)} />}
+    </>
+  );
+  const empty = !!workloads && workloads.items.length === 0;
+  const setup = empty || tab === 'applications';
+
   return (
     <>
       <p className="crumb"><a href="/estate" onClick={e => { e.preventDefault(); navigate('/estate'); }}>Estate</a> /</p>
@@ -99,7 +116,13 @@ export function ProjectView({ id }: { id: string }) {
       {error && <div className="alert error" role="alert">{error}</div>}
       {notice && <div className="alert info" role="status">{notice}</div>}
 
-      <section className="grid2">
+      {workloads && !empty && (
+        <div className="tabs" role="tablist" aria-label="Project">
+          {TABS.map(([key, label]) => <button key={key} type="button" role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''} onClick={() => go(key)}>{label}</button>)}
+        </div>
+      )}
+
+      {setup && <section className="grid2">
         {(['source', 'target'] as const).map(side => {
           const chosen = side === 'source' ? project.sourceClusterId : project.targetClusterId;
           const options = clusters.filter(c => c.role === side);
@@ -120,7 +143,7 @@ export function ProjectView({ id }: { id: string }) {
             </div>
           );
         })}
-      </section>
+      </section>}
 
       {active.map(j => <div key={j.id} className="alert info" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {j.progress ?? 'Waiting to start…'}</div>)}
       {jobs.filter(j => j.state === 'Paused').map(j => (
@@ -140,13 +163,13 @@ export function ProjectView({ id }: { id: string }) {
         </div>
       )}
 
-      {workloads && workloads.items.length > 0 && (<>
+      {workloads && !empty && tab === 'overview' && <Overview projectId={id} snapshotId={workloads.snapshotId ?? null} applications={apps.length} onOpenGroup={g => go('groups', g)} onGroups={() => go('groups')} />}
+      {workloads && !empty && tab === 'applications' && (<>
         <div className="tiles">
           <div className="tile"><div className="k">Applications</div><div className="v">{apps.length}</div></div>
           <div className="tile"><div className="k">Blocked</div><div className="v text-danger">{counts.blocked}</div></div>
           <div className="tile"><div className="k">Need review</div><div className="v">{counts.review}</div></div>
           <div className="tile"><div className="k">Platform add-ons</div><div className="v">{platform.length}</div></div>
-          <div className="tile"><div className="k">Estate-wide findings</div><div className="v">{workloads.estateFindings}</div></div>
         </div>
         <div className="segmented" role="tablist" aria-label="Workload type">
           <button role="tab" aria-selected={view === 'apps'} className={view === 'apps' ? 'on' : ''} onClick={() => setView('apps')}>Applications ({apps.length})</button>
@@ -154,13 +177,15 @@ export function ProjectView({ id }: { id: string }) {
         </div>
         {view === 'platform' && <p className="hint">Services that come with the cluster or its platform: VKS system components, Carvel packages, mesh, certificates, identity and backup. They are usually installed on the target from its own packages rather than migrated. The counts above leave them out.</p>}
         <Workloads key={view} items={view === 'apps' ? apps : platform} platform={view === 'platform'} onOpen={setSelected} />
-        <EstateFindings key={workloads.snapshotId ?? 'none'} projectId={id} />
+      </>)}
+      {workloads && !empty && tab === 'groups' && <Groups projectId={id} snapshotId={workloads.snapshotId ?? null} applications={apps} onOpen={g => go('groups', g)} />}
+      {workloads && !empty && tab === 'data' && <StatefulData projectId={id} snapshotId={workloads.snapshotId ?? null} />}
+      {workloads && !empty && tab === 'platform' && (<>
         <SourceProfileCard projectId={id} snapshotId={workloads.snapshotId ?? null} />
-        <Groups projectId={id} snapshotId={workloads.snapshotId ?? null} applications={apps} />
-        <StatefulData projectId={id} snapshotId={workloads.snapshotId ?? null} />
+        <EstateFindings key={workloads.snapshotId ?? 'none'} projectId={id} />
       </>)}
 
-      {snapshots.length > 0 && <Snapshots key={snapshots[0]?.id} projectId={id} items={snapshots} />}
+      {setup && snapshots.length > 0 && <Snapshots key={snapshots[0]?.id} projectId={id} items={snapshots} />}
       {selected && <WorkloadPanel projectId={id} workloadId={selected} workload={workloads?.items.find(w => w.id === selected)} onClassified={() => void load()} onClose={() => setSelected(undefined)} />}
     </>
   );

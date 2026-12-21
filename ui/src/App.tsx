@@ -95,7 +95,7 @@ function Shell({ version, onSignOut }: { version: string; onSignOut: () => void 
           ))}
         </nav>
         <main className="content">
-          {route === '/estate' && <Estate projectId={params.get('project')} />}
+          {route === '/estate' && <Estate projectId={params.get('project')} tab={params.get('tab')} groupId={params.get('group')} />}
           {route === '/audit' && <Audit />}
           {route === '/clusters' && <Clusters />}
           {route === '/runs' && <Runs runId={params.get('run')} />}

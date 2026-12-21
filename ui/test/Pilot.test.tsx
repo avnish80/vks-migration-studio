@@ -86,7 +86,7 @@ describe('run page, refreshed confirmation', () => {
 
 describe('pilot section', () => {
   it('plans with a digest-pinned image and starts the run after acknowledging prerequisites', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     let plan: unknown = null;
     const calls = mockApi({
       'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: 't', createdAt: '', updatedAt: '' } }),
@@ -117,7 +117,7 @@ describe('pilot section', () => {
   });
 
   it('says when a plan is older than the latest inventory', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     const plan = { id: 'pl', workloadId: 'w1', workload: 'app/Deployment/web', revision: 'f'.repeat(64), createdAt: '2026-10-18T11:40:22Z', blockers: [{ resource: 'app/Service/web-lb', reason: 'old blocker' }], prerequisites: [], settings: {}, manifests: { items: [] }, stale: 'This plan was made before the latest change to the target inventory. Change the plan to refresh it.' };
     mockApi({
       'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: 't', createdAt: '', updatedAt: '' } }),
