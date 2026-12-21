@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.5` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.5`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.6` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.6`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.5
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.6
 docker exec vks-studio cat /data/token
 ```
 
@@ -71,7 +71,7 @@ Reach it through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 <jump-host>`), not b
 
 ### Source platform (what will not carry over)
 
-After a source inventory is collected or imported, the estate page shows a **Source platform** card: which platform the cluster is, the evidence for that, and what the platform provides that VKS does not have or does differently. It is read-only: nothing is converted or changed, and the list is a planning aid, not a guarantee that everything else works.
+After a source inventory is collected or imported, the project's **Source platform** tab shows a card: which platform the cluster is, the evidence for that, and what the platform provides that VKS does not have or does differently. It is read-only: nothing is converted or changed, and the list is a planning aid, not a guarantee that everything else works.
 
 | Source | What is reported |
 |---|---|
@@ -90,10 +90,27 @@ Limits to know about:
 - A Route's inline TLS key is never stored, and its certificates are replaced by a marker; a BuildConfig's webhook secrets, inline Dockerfile and Git credentials are removed. This applies to collected and imported inventories alike.
 - A DeploymentConfig is reported here but is not yet listed as a workload, so it cannot be piloted until it is rewritten as a Deployment.
 
+### Finding your way around a project
+
+A project page has five tabs:
+
+- **Overview**: one row per application group, with its stage (Plan, Pilot, Data, Cutover, Done) and
+  what happens next. A next action that starts with **You:** waits on you (stopping the application,
+  switching traffic), not on the engine.
+- **Applications**: the source and target clusters, inventory collection and import, and every
+  workload with its findings.
+- **Groups**: create, suggest and list groups.
+- **Data**: every volume with its recommended method and your decision.
+- **Source platform**: what the source platform provides that VKS does not, and estate-wide findings.
+
+**Open** on a group goes to the group's own page. Its stages run across the top and the one that is
+next is open; choose another stage to see it. The pilot stage is advice, not a gate: a group can be
+cut over without a pilot. **Edit group** shows the group's name, scope and members.
+
 ### Application groups
 
 Workloads that belong together can be put in a group, so that they are planned and (in later
-releases) piloted, copied and cut over together. Under **Application groups** on the project page:
+releases) piloted, copied and cut over together. On the project's **Groups** tab:
 
 - A group is either kept to **one namespace** or may span **several namespaces**; you can switch a
   group later. A workload belongs to one group.
@@ -242,13 +259,13 @@ What to know:
 - **Not restored:** claims and volumes (moved separately), Pods, ReplicaSets, Jobs, events, and anything cluster-scoped (CRDs, ClusterRoles, StorageClasses). Operators and CRDs an application needs must be on the target first.
 - The "stopped" check must be less than 30 minutes old when the target is brought up; check again if it is older.
 - **Rollback.** Once anything was restored on the target, the cutover shows the commands to remove the restored workloads there and to scale the source back to the replica counts recorded at capture. You run them; the engine deletes nothing. Data written on the target after it came up is not on the source.
-- The Velero login needs to read workloads, Services and Ingresses for this. Logins created before 1.5.0-alpha.5 lack that: run `scripts/velero-kubeconfig.sh <context> source --refresh` and `scripts/velero-kubeconfig.sh <context> target --refresh`. This applies the rules again and writes no file; the token stays the same, so the engine's kubeconfig does not change.
+- The Velero login needs to read workloads, Services and Ingresses for this. Logins created before 1.5.0-alpha.6 lack that: run `scripts/velero-kubeconfig.sh <context> source --refresh` and `scripts/velero-kubeconfig.sh <context> target --refresh`. This applies the rules again and writes no file; the token stays the same, so the engine's kubeconfig does not change.
 
 ### Adopt a VKS volume without copying (assisted)
 
 For a volume of a VKS cluster whose target cluster is in the **same Supervisor namespace**. The disk stays where it is: a static PersistentVolume in the target cluster points at the Supervisor claim the source volume already uses. The Studio writes a script for the claim; **you run it, and the Studio changes nothing on any cluster**. It follows the validated VKS-to-VKS procedure (scenario 1), which its authors describe as a proof of concept: rehearse it with a disposable volume first, and keep an independent backup.
 
-1. Under **Stateful data**, open the claim, choose the method **vSphere volume adoption (FCD)** and **Save decision**.
+1. On the **Data** tab, open the claim, choose the method **vSphere volume adoption (FCD)** and **Save decision**.
 2. In **Adopt the disk (zero-copy)**, optionally fill in the Supervisor's kubeconfig context and the Supervisor namespace, then **Write the runbook** and download `adopt-<namespace>-<claim>.sh`.
 3. On a machine whose kubeconfig has the source cluster, the target cluster and the Supervisor, run the stages in order and read what each prints:
 

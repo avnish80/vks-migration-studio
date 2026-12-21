@@ -3,8 +3,8 @@ import { api, type Project } from '../api';
 import { addUnsavedGuard, navigate } from '../router';
 import { ProjectView } from './Project';
 
-export function Estate({ projectId }: { projectId: string | null }) {
-  if (projectId) return <ProjectView key={projectId} id={projectId} />;
+export function Estate({ projectId, tab, groupId }: { projectId: string | null; tab?: string | null; groupId?: string | null }) {
+  if (projectId) return <ProjectView key={projectId} id={projectId} tab={tab} groupId={groupId} />;
   return <ProjectList />;
 }
 

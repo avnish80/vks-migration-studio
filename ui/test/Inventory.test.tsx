@@ -58,7 +58,7 @@ describe('project page', () => {
   };
 
   it('starts a collection and shows its progress', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     let jobs: unknown[] = [];
     const calls = mockApi({
       ...base,
@@ -75,7 +75,7 @@ describe('project page', () => {
   });
 
   it('shows a collection paused on an expired login and resumes it', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     let jobs: unknown[] = [{ id: 'j9', type: 'collect', state: 'Paused', progress: null, result: null, error: 'Paused: the login for context lab-source was rejected (expired or revoked).', updatedAt: '' }];
     const calls = mockApi({
       ...base,
@@ -92,7 +92,7 @@ describe('project page', () => {
   });
 
   it('reports a collection that fails immediately', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     let jobs: unknown[] = [];
     mockApi({
       ...base,
@@ -106,7 +106,7 @@ describe('project page', () => {
   });
 
   it('lists workloads, filters them and opens findings', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     mockApi({
       ...base,
       'GET /api/projects/p1/jobs': () => ({ status: 200, body: { items: [] } }),
@@ -127,7 +127,7 @@ describe('project page', () => {
   });
 
   it('keeps platform add-ons apart from applications, and lets the operator reclassify', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     let manager: string | null = null;
     const list = () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [
       { id: 'w1', resource: 'shop/Deployment/web', kind: 'Deployment', namespace: 'shop', name: 'web', state: 'Assessed', blockers: 0, reviews: 1, updatedAt: '', platform: null, platformDetected: null, platformOverride: null },
@@ -179,7 +179,7 @@ describe('audit export', () => {
 
 describe('stateful data', () => {
   it('shows each volume with its recommended method and records a decision', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=data');
     const row = { id: 'app/PersistentVolumeClaim/pg-data', kind: 'PersistentVolumeClaim', namespace: 'app', name: 'pg-data', request: '100Gi', gib: 100, accessModes: ['ReadWriteOnce'], volumeMode: 'Filesystem',
       sourceClass: 'vsan', driver: 'csi.vsphere.vmware.com', consumers: ['app/Deployment/pg'], application: { name: 'PostgreSQL', how: 'replication', evidence: 'image postgres:16' },
       method: 'app-replication', label: 'Application replication', strategy: 'Application replication', downtime: 'Minimal', reasons: ['PostgreSQL (image postgres:16): use replication.'], cautions: [], prerequisites: ['A replica on the target'], alternatives: ['fcd-adoption'],
@@ -209,7 +209,7 @@ describe('stateful data', () => {
   });
 
   it('shows the source platform and what will not carry over, grouped with a count', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=platform');
     mockApi({
       'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
       'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),
@@ -240,7 +240,7 @@ describe('stateful data', () => {
   });
 
   it('writes the adoption runbook for a volume decided as zero-copy, or says why not', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=data');
     const row = { id: 'app/PersistentVolumeClaim/data', kind: 'PersistentVolumeClaim', namespace: 'app', name: 'data', request: '5Gi', gib: 5, accessModes: ['ReadWriteOnce'], volumeMode: 'Filesystem',
       sourceClass: 'vsan', driver: 'csi.vsphere.vmware.com', consumers: ['app/Deployment/web'], application: null,
       method: 'fcd-adoption', label: 'Zero-copy adoption', strategy: 'vSphere volume adoption (FCD)', downtime: 'Minutes', reasons: ['VKS volume backed by a vSphere disk.'], cautions: [], prerequisites: [], alternatives: ['rsync-copy'],
@@ -279,7 +279,7 @@ describe('stateful data', () => {
   });
 
   it('creates a suggested group, and keeps a one-namespace group to its namespace', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=groups');
     const w = (namespace: string, name: string) => ({ id: `${namespace}-${name}`, resource: `${namespace}/Deployment/${name}`, kind: 'Deployment', namespace, name, state: 'Assessed', blockers: 0, reviews: 0, updatedAt: '', platform: null, platformDetected: null, platformOverride: null });
     const member = (resource: string) => { const [namespace, kind, name] = resource.split('/'); return { resource, namespace, kind, name, present: true, workloadId: null, state: 'Assessed', blockers: 0, reviews: 0, plan: null, run: null }; };
     let groups: Record<string, unknown>[] = [];
@@ -303,9 +303,12 @@ describe('stateful data', () => {
     expect(await screen.findByText('One namespace: shop')).toBeTruthy();
     expect(sent[0]).toEqual({ method: 'POST', body: { name: 'shop', scope: 'namespace', namespace: 'shop', members: ['shop/Deployment/web'] } });
 
-    fireEvent.click(screen.getByLabelText('Edit group shop'));
+    // A group is worked on from its own page; its definition is behind Edit group.
+    fireEvent.click(screen.getByLabelText('Open group shop'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit group' }));
+    expect(window.location.search).toBe('?project=p1&group=g1');
     // One namespace: only that namespace's workloads are offered.
-    expect(screen.getByLabelText(/^shop\/cart Deployment/)).toBeTruthy();
+    expect(await screen.findByLabelText(/^shop\/cart Deployment/)).toBeTruthy();
     expect(screen.queryByLabelText(/^shop-db\/pg Deployment/)).toBeNull();
     fireEvent.click(screen.getByLabelText('Several namespaces'));
     fireEvent.click(screen.getByLabelText(/^shop-db\/pg Deployment/));
@@ -320,7 +323,7 @@ describe('stateful data', () => {
   });
 
   it('prepares a copy, runs it, and asks for the claim before the final copy', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=data');
     const row = { id: 'app/PersistentVolumeClaim/uploads', kind: 'PersistentVolumeClaim', namespace: 'app', name: 'uploads', request: '20Gi', gib: 20, accessModes: ['ReadWriteOnce'], volumeMode: 'Filesystem',
       sourceClass: 'nfs', driver: 'nfs.csi.k8s.io', consumers: [], application: null, method: 'rsync-copy', label: 'Direct copy', strategy: 'Rsync volume copy', downtime: 'Short', reasons: ['File volume.'], cautions: [], prerequisites: [], alternatives: [],
       targetClass: { name: 'vsan', provisioner: 'csi.vsphere.vmware.com', why: 'default' }, copyHours: 0.1, decision: { strategy: 'Rsync volume copy', targetClass: 'vsan' }, status: 'Plan incomplete', missing: [], blockers: [], unknowns: [] };

@@ -18,7 +18,15 @@ interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; names
  * Application groups: workloads planned and migrated together, kept to one namespace or spanning
  * several. Planning only: a group changes nothing on a cluster.
  */
-export function Groups({ projectId, snapshotId, applications }: { projectId: string; snapshotId: string | null; applications: Workload[] }) {
+export type GroupPageStage = 'pilot' | 'data' | 'cutover' | 'edit';
+
+/**
+ * With `page`, this is one group's working area on its own page: only the part for the chosen stage
+ * is shown, and the list of groups is left to the caller. Without it, the list of groups with their
+ * editor.
+ */
+export function Groups({ projectId, snapshotId, applications, page, onOpen, onClose }: { projectId: string; snapshotId: string | null; applications: Workload[];
+  page?: { groupId: string; stage: GroupPageStage }; onOpen?: (groupId: string) => void; onClose?: () => void }) {
   const [list, setList] = useState<GroupList>();
   const [suggestions, setSuggestions] = useState<GroupSuggestion[]>([]);
   const [draft, setDraft] = useState<Draft>();
@@ -63,15 +71,24 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
     return d.id ? api(`/api/groups/${d.id}`, { method: 'PUT', body }) : api(`/api/projects/${projectId}/groups`, { method: 'POST', body });
   };
 
+  // On a group's own page the form always holds that group; it is filled once, so typing is not overwritten by a refresh.
+  const pageGroup = page ? list?.items.find(g => g.id === page.groupId) : undefined, pageGroupId = pageGroup?.id;
+  useEffect(() => {
+    if (pageGroup) setDraft({ id: pageGroup.id, name: pageGroup.name, scope: pageGroup.scope, namespace: pageGroup.namespace ?? pageGroup.namespaces[0] ?? '', members: new Set(pageGroup.members.map(m => m.resource)) });
+  }, [pageGroupId]);
+
   if (!list) return error ? <p className="hint">Application groups unavailable: {error}</p> : null;
   if (applications.length === 0 && list.items.length === 0) return null;
+  if (page && !pageGroup) return <p className="hint">This group no longer exists.</p>;
   const namespaces = [...new Set(applications.map(w => w.namespace))].sort();
   const owner = new Map<string, AppGroup>();
   for (const g of list.items) for (const m of g.members) owner.set(m.resource, g);
   const edit = (g?: AppGroup) => setDraft(g
     ? { id: g.id, name: g.name, scope: g.scope, namespace: g.namespace ?? g.namespaces[0] ?? namespaces[0] ?? '', members: new Set(g.members.map(m => m.resource)) }
     : { name: '', scope: 'namespace', namespace: namespaces[0] ?? '', members: new Set() });
-  const editing = draft?.id ? list.items.find(g => g.id === draft.id) : undefined;
+  const paged = page ? list.items.find(g => g.id === page.groupId) : undefined;
+  const editing = paged ?? (draft?.id ? list.items.find(g => g.id === draft.id) : undefined);
+  const show = (part: GroupPageStage) => !page || page.stage === part;
   // In a one-namespace group only that namespace's workloads can be chosen; members outside it stay listed so they can be removed.
   const choices = draft ? applications.filter(w => draft.scope === 'multi' || w.namespace === draft.namespace || draft.members.has(w.resource)) : [];
   const outside = draft && draft.scope === 'namespace' ? [...draft.members].filter(m => m.split('/')[0] !== draft.namespace) : [];
@@ -79,9 +96,9 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
 
   return (
     <details className="card" open>
-      <summary><strong>Application groups</strong> <span className="hint">{list.items.length} group{list.items.length === 1 ? '' : 's'} · {list.ungrouped} of {list.applications} applications not in a group · actions run only when you start them</span></summary>
+      {page ? <summary><strong>{{ pilot: 'Pilot', data: 'Data', cutover: 'Cutover', edit: 'Edit group' }[page.stage]}</strong></summary> : <summary><strong>Application groups</strong> <span className="hint">{list.items.length} group{list.items.length === 1 ? '' : 's'} · {list.ungrouped} of {list.applications} applications not in a group · actions run only when you start them</span></summary>}
       {error && <div className="alert error" role="alert">{error}</div>}
-      {list.items.length > 0 && (
+      {!page && list.items.length > 0 && (
         <table className="spaced">
           <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Pilots</th><th>Volumes</th><th>Copies</th><th></th></tr></thead>
           <tbody>
@@ -93,15 +110,16 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
                 <td>{Object.keys(g.pilots ?? {}).length === 0 ? '—' : counts(g.pilots ?? {}, k => k === 'No plan' ? 'not planned' : k)}</td>
                 <td>{g.volumes.count === 0 ? '—' : <>{g.volumes.count} · {g.volumes.gib} GiB<div className="hint">{g.volumes.decided} of {g.volumes.count} decided · {counts(g.volumes.byMethod, k => METHOD_LABEL[k] ?? k)}</div></>}</td>
                 <td>{g.volumes.count === 0 ? '—' : counts(g.volumes.copies, k => k === 'No copy' ? 'not started' : k)}</td>
-                <td><button className="link" type="button" aria-label={`Edit group ${g.name}`} onClick={() => edit(g)}>Edit</button></td>
+                <td>{onOpen ? <button className="link" type="button" aria-label={`Open group ${g.name}`} onClick={() => onOpen(g.id)}>Open</button>
+                  : <button className="link" type="button" aria-label={`Edit group ${g.name}`} onClick={() => edit(g)}>Edit</button>}</td>
               </tr>
             ))}
           </tbody>
         </table>
       )}
-      {!draft && <div className="actions"><button className="btn" type="button" onClick={() => edit()}>New group</button></div>}
+      {!page && !draft && <div className="actions"><button className="btn" type="button" onClick={() => edit()}>New group</button></div>}
 
-      {!draft && suggestions.length > 0 && (
+      {!page && !draft && suggestions.length > 0 && (
         <>
           <h3>Suggested groups</h3>
           <p className="hint">From the part-of label, Helm releases and namespaces of the applications that are not in a group yet. Create one as it is, then edit it.</p>
@@ -121,8 +139,9 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
       )}
 
       {draft && (
-        <form onSubmit={e => { e.preventDefault(); void run(() => save(draft), () => setDraft(undefined)); }}>
-          <h3>{draft.id ? `Edit group ${editing?.name ?? ''}` : 'New group'}</h3>
+        <form onSubmit={e => { e.preventDefault(); void run(() => save(draft), () => { if (!page) setDraft(undefined); }); }}>
+          {!page && <h3>{draft.id ? `Edit group ${editing?.name ?? ''}` : 'New group'}</h3>}
+          {show('edit') && (<>
           <label htmlFor="group-name">Name</label>
           <input id="group-name" value={draft.name} maxLength={80} onChange={e => setDraft({ ...draft, name: e.target.value })} />
           <fieldset>
@@ -150,7 +169,8 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               <label key={m.resource} className="check"><input type="checkbox" checked onChange={() => toggle(m.resource)} /> {m.namespace}/{m.name} <span className="text-danger">no longer in the inventory</span></label>
             ))}
           </fieldset>
-          {editing && editing.volumes.items.length > 0 && (
+          </>)}
+          {editing && editing.volumes.items.length > 0 && show('data') && (
             <>
               <h3>Volumes of this group</h3>
               <ul className="plain">{editing.volumes.items.map(v => <li key={v.id}>{v.namespace}/{v.name} <span className="hint">{v.gib ?? '?'} GiB · {METHOD_LABEL[v.method] ?? v.method}{v.suggested ? ' (suggested)' : ''}{v.decided ? ' · decided' : ' · no decision'}{v.copy ? ` · copy: ${v.copy}` : ''}</span></li>)}</ul>
@@ -166,7 +186,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
           )}
-          {editing && editing.members.some(m => m.present) && editing.cutover?.state !== 'Open' && (
+          {editing && show('pilot') && editing.members.some(m => m.present) && editing.cutover?.state !== 'Open' && (
             <section aria-label="Pilots for this group">
               <h3>Pilots for this group</h3>
               <p className="hint">Takes the same pilot step for every workload that is ready for it; the others are listed with the reason. Each workload keeps its own plan, run and evidence, and its own choices (image digests, smoke test) are made on the workload. The pilot login named for each namespace is used when the engine has it.</p>
@@ -188,7 +208,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               </div>
             </section>
           )}
-          {editing && editing.volumes.items.some(v => v.method === 'rsync-copy') && (
+          {editing && show('data') && editing.volumes.items.some(v => v.method === 'rsync-copy') && (
             <section aria-label="Copies for this group">
               <h3>Copies for this group</h3>
               <p className="hint">For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
@@ -212,7 +232,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               </div>
             </section>
           )}
-          {editing && editing.volumes.items.some(v => v.method === 'velero-kopia') && editing.cutover?.state !== 'Open' && (
+          {editing && show('data') && editing.volumes.items.some(v => v.method === 'velero-kopia') && editing.cutover?.state !== 'Open' && (
             <section aria-label="Move with Velero">
               <h3>Move this group's volumes with Velero</h3>
               <p className="hint">For groups whose volumes all have the decision Velero/Kopia backup and restore. One shot: with the applications stopped, the source backs up every claim in the group's namespaces and moves the data to S3; the target then restores the claims (not the workloads) with the StorageClass you chose. Velero works by namespace, so every claim in those namespaces must be part of the group. Needs Velero with data movement on both clusters, the read-only backup location on the target (scripts/velero-source-location.sh, once), and a Velero login on each cluster.</p>
@@ -228,12 +248,12 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               </div>
             </section>
           )}
-          {editing && <GroupCutover group={editing} busy={busy} run={run} />}
-          <div className="actions">
+          {editing && show('cutover') && <GroupCutover group={editing} busy={busy} run={run} />}
+          {show('edit') && <div className="actions">
             <button className="btn" type="submit" disabled={busy || !draft.name.trim() || outside.length > 0}>{draft.id ? 'Save group' : 'Create group'}</button>
-            <button className="btn outline" type="button" onClick={() => setDraft(undefined)}>Cancel</button>
-            {draft.id && <button className="btn outline" type="button" disabled={busy} onClick={() => { if (window.confirm('Delete this group? Its workloads, decisions and copies stay as they are.')) void run(() => api(`/api/groups/${draft.id}`, { method: 'DELETE' }), () => setDraft(undefined)); }}>Delete group</button>}
-          </div>
+            {!page && <button className="btn outline" type="button" onClick={() => setDraft(undefined)}>Cancel</button>}
+            {draft.id && <button className="btn outline" type="button" disabled={busy} onClick={() => { if (window.confirm('Delete this group? Its workloads, decisions and copies stay as they are.')) void run(() => api(`/api/groups/${draft.id}`, { method: 'DELETE' }), () => { setDraft(undefined); onClose?.(); }); }}>Delete group</button>}
+          </div>}
         </form>
       )}
     </details>
