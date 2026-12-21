@@ -127,7 +127,7 @@ describe('project page', () => {
   });
 
   it('keeps platform add-ons apart from applications, and lets the operator reclassify', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1&tab=data');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=applications');
     let manager: string | null = null;
     const list = () => ({ status: 200, body: { snapshotId: 's', findingsBySeverity: {}, estateFindings: 0, items: [
       { id: 'w1', resource: 'shop/Deployment/web', kind: 'Deployment', namespace: 'shop', name: 'web', state: 'Assessed', blockers: 0, reviews: 1, updatedAt: '', platform: null, platformDetected: null, platformOverride: null },
@@ -179,7 +179,7 @@ describe('audit export', () => {
 
 describe('stateful data', () => {
   it('shows each volume with its recommended method and records a decision', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1&tab=platform');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=data');
     const row = { id: 'app/PersistentVolumeClaim/pg-data', kind: 'PersistentVolumeClaim', namespace: 'app', name: 'pg-data', request: '100Gi', gib: 100, accessModes: ['ReadWriteOnce'], volumeMode: 'Filesystem',
       sourceClass: 'vsan', driver: 'csi.vsphere.vmware.com', consumers: ['app/Deployment/pg'], application: { name: 'PostgreSQL', how: 'replication', evidence: 'image postgres:16' },
       method: 'app-replication', label: 'Application replication', strategy: 'Application replication', downtime: 'Minimal', reasons: ['PostgreSQL (image postgres:16): use replication.'], cautions: [], prerequisites: ['A replica on the target'], alternatives: ['fcd-adoption'],
@@ -209,7 +209,7 @@ describe('stateful data', () => {
   });
 
   it('shows the source platform and what will not carry over, grouped with a count', async () => {
-    window.history.replaceState(null, '', '/estate?project=p1&tab=data');
+    window.history.replaceState(null, '', '/estate?project=p1&tab=platform');
     mockApi({
       'GET /api/projects/p1': () => ({ status: 200, body: { id: 'p1', name: 'P', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '', updatedAt: '' } }),
       'GET /api/clusters': () => ({ status: 200, body: { items: [] } }),

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { App } from '../src/App';
 import type { AppGroup, GroupCutoverView } from '../src/api';
@@ -12,7 +12,8 @@ const step = (key: string, status: 'done' | 'ready' | 'blocked' | 'not-needed') 
 const cutover = (over: Partial<GroupCutoverView>): GroupCutoverView => ({ id: 'c1', state: 'Open', source: 'velero', startedAt: '2026-12-21T00:00:00Z', closedAt: null, problem: null, next: null, steps: [], addresses: [], rollback: [], ...over });
 const states = (g: AppGroup) => stagesOf(g).map(s => `${s.key}:${s.state}`).join(' ');
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+beforeEach(() => { localStorage.setItem('vks-migration-studio.token', 'tok'); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear(); window.history.replaceState(null, '', '/'); });
 
 describe('group stages', () => {
   it('starts at the pilot, moves to data once pilots pass, and to cutover once the volumes are moved', () => {
