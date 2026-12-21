@@ -166,7 +166,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
           )}
-          {editing && editing.members.some(m => m.present) && (
+          {editing && editing.members.some(m => m.present) && editing.cutover?.state !== 'Open' && (
             <section aria-label="Pilots for this group">
               <h3>Pilots for this group</h3>
               <p className="hint">Takes the same pilot step for every workload that is ready for it; the others are listed with the reason. Each workload keeps its own plan, run and evidence, and its own choices (image digests, smoke test) are made on the workload. The pilot login named for each namespace is used when the engine has it.</p>
@@ -188,7 +188,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               </div>
             </section>
           )}
-          {editing && editing.volumes.items.length > 0 && (
+          {editing && editing.volumes.items.some(v => v.method === 'rsync-copy') && (
             <section aria-label="Copies for this group">
               <h3>Copies for this group</h3>
               <p className="hint">For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
@@ -212,7 +212,7 @@ export function Groups({ projectId, snapshotId, applications }: { projectId: str
               </div>
             </section>
           )}
-          {editing && editing.volumes.items.length > 0 && (
+          {editing && editing.volumes.items.some(v => v.method === 'velero-kopia') && editing.cutover?.state !== 'Open' && (
             <section aria-label="Move with Velero">
               <h3>Move this group's volumes with Velero</h3>
               <p className="hint">For groups whose volumes all have the decision Velero/Kopia backup and restore. One shot: with the applications stopped, the source backs up every claim in the group's namespaces and moves the data to S3; the target then restores the claims (not the workloads) with the StorageClass you chose. Velero works by namespace, so every claim in those namespaces must be part of the group. Needs Velero with data movement on both clusters, the read-only backup location on the target (scripts/velero-source-location.sh, once), and a Velero login on each cluster.</p>
