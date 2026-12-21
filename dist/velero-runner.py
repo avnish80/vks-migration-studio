@@ -38,7 +38,7 @@ def get(context,args,what=None):
     try:return json.loads(kubectl(context,['get']+args+['-o','json']))
     except Kubectl as e:
         what=what or ' '.join(a for a in args if not a.startswith('-'))
-        if 'Forbidden' in e.stderr or 'forbidden' in e.stderr:raise Refused('The Velero login is not allowed to read '+what+'. Create it again with scripts/velero-kubeconfig.sh.')
+        if 'Forbidden' in e.stderr or 'forbidden' in e.stderr:raise Refused('The Velero login is not allowed to read '+what+'. Bring its permissions up to date with: scripts/velero-kubeconfig.sh <context> source|target --refresh')
         if 'Error from server (NotFound)' in e.stderr:return None
         if "doesn't have a resource type" in e.stderr or 'the server could not find the requested resource' in e.stderr:raise Refused('The cluster has no '+what+': is Velero (data protection) installed there?')
         raise Refused('The cluster did not answer a request for '+what+'.')
