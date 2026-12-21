@@ -8,7 +8,7 @@ const group = (over: Record<string, unknown>): AppGroup => ({ id: 'g1', name: 's
   members: [{ resource: 'shop/Deployment/web', namespace: 'shop', kind: 'Deployment', name: 'web', present: true, workloadId: 'w1', state: 'Assessed', blockers: 0, reviews: 0 }],
   pilots: { 'No plan': 1 }, summary: { workloads: 1, missing: 0, blocked: 0, review: 0, states: {} }, volumes: { count: 0, gib: 0, decided: 0, byMethod: {}, copies: {}, items: [] }, logins: [], cutover: null, lastAction: null, ...over }) as unknown as AppGroup;
 const volumes = (copies: Record<string, number>) => ({ count: 2, gib: 30, decided: 2, byMethod: {}, copies, items: [] });
-const step = (key: string, status: string) => ({ key, title: key, status, blocked: null, detail: '', at: null });
+const step = (key: string, status: 'done' | 'ready' | 'blocked' | 'not-needed') => ({ key, title: key, status, blocked: null, detail: '', at: null });
 const cutover = (over: Partial<GroupCutoverView>): GroupCutoverView => ({ id: 'c1', state: 'Open', source: 'velero', startedAt: '2026-12-21T00:00:00Z', closedAt: null, problem: null, next: null, steps: [], addresses: [], rollback: [], ...over });
 const states = (g: AppGroup) => stagesOf(g).map(s => `${s.key}:${s.state}`).join(' ');
 
