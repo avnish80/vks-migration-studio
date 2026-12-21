@@ -26,6 +26,8 @@ const ocp={kind:'List',sourceVersion:'v1.27.6+f67aeb3',collection:{apiVersions:[
  {apiVersion:'image.openshift.io/v1',kind:'ImageStream',metadata:meta('cli','openshift'),spec:{}},
  {apiVersion:'operators.coreos.com/v1alpha1',kind:'Subscription',metadata:meta('amq-streams','shop'),spec:{name:'amq-streams',source:'redhat-operators',channel:'stable'}},
  {apiVersion:'messaging.knative.dev/v1',kind:'Subscription',metadata:meta('events','shop'),spec:{}},
+ {apiVersion:'operators.coreos.com/v1alpha1',kind:'Subscription',metadata:meta('postgres','openshift-operators'),spec:{name:'crunchy-postgres-operator',source:'certified-operators',channel:'v5'}},
+ {apiVersion:'operators.coreos.com/v1alpha1',kind:'Subscription',metadata:meta('odf','openshift-storage'),spec:{name:'odf-operator',source:'redhat-operators'}},
  {apiVersion:'v1',kind:'Service',metadata:meta('web','shop',{annotations:{'service.beta.openshift.io/serving-cert-secret-name':'web-tls'}}),spec:{ports:[{port:443}]}},
  {apiVersion:'k8s.ovn.org/v1',kind:'EgressFirewall',metadata:meta('default','shop'),spec:{egress:[{type:'Allow'},{type:'Deny'}]}},
  {apiVersion:'k8s.ovn.org/v1',kind:'EgressIP',metadata:meta('shop-egress'),spec:{egressIPs:['10.0.0.50']}},
@@ -51,7 +53,8 @@ assert.equal(dc.detail,'redeploys when an ImageStream tag changes · strategy Re
 assert.equal(one(p,'ocp-internal-registry').resource,'shop/DeploymentConfig/legacy');   // the platform's own images are not reported
 assert.equal(one(p,'ocp-buildconfig').detail,'Source build · output ImageStreamTag web:latest');
 assert.equal(one(p,'ocp-imagestream').detail,'2 tags defined');
-assert.equal(one(p,'ocp-operator').detail,'amq-streams from redhat-operators · channel stable');
+assert.deepEqual(by(p,'ocp-operator').map(f=>[f.resource,f.detail]),[['openshift-operators/Subscription/postgres','crunchy-postgres-operator from certified-operators · channel v5'],['shop/Subscription/amq-streams','amq-streams from redhat-operators · channel stable']]);   // cluster-wide operators count too
+assert.deepEqual([one(p,'ocp-platform-operator').resource,one(p,'ocp-platform-operator').detail],['openshift-storage/Subscription/odf','odf-operator (OpenShift Data Foundation storage)']);
 assert.equal(one(p,'ocp-serving-cert').detail,'Secret web-tls');
 assert.equal(one(p,'ocp-namespace-selector').detail,'pool=shop');
 assert.equal(one(p,'ocp-egress-firewall').detail,'2 rules');
@@ -63,7 +66,7 @@ assert.match(by(p,'ocp-scc-grant').find(f=>f.name==='special').action,/Work out 
 assert.equal(one(p,'ocp-custom-scc').detail,'privileged containers · host network · capabilities NET_ADMIN · runAsUser RunAsAny');
 assert.equal(one(p,'ocp-random-uid').detail,'2 workloads set no runAsUser');   // worker and the DeploymentConfig; web sets one
 assert.equal(by(p,'aws-irsa').length,0);
-assert.deepEqual(p.summary,{blockers:6,reviews:11,info:1,findings:18});
+assert.deepEqual(p.summary,{blockers:6,reviews:13,info:1,findings:20});
 assert.equal(p.findings[0].severity,'Blocker');assert.equal(p.findings.at(-1).severity,'Info');
 const g=p.groups.find(x=>x.key==='ocp-route');
 assert.deepEqual({count:g.count,ns:g.namespaces,n:g.resources.length,title:g.title},{count:3,ns:['shop'],n:3,title:'Route has no equivalent object on VKS'});
@@ -75,6 +78,9 @@ assert.ok(P.profile({...ocp,collection:{...ocp.collection,queriedResources:['nam
 assert.ok(!P.profile({...ocp,collection:{apiVersions:ocp.collection.apiVersions}}).coverage.some(c=>/collected without OpenShift/.test(c)));
 // OpenShift recognised from its namespaces alone, with less confidence.
 assert.deepEqual((x=>[x.id,x.confidence])(P.detect({items:[nsObj('openshift-apiserver'),nsObj('app')]})),['openshift','medium']);
+const metal=P.detect({collection:{apiVersions:['config.openshift.io/v1']},items:[node('w0','baremetalhost:///openshift-machine-api/w0/1')]});
+assert.deepEqual([metal.label,metal.infrastructure],['Red Hat OpenShift on bare metal','bare metal']);
+assert.ok(metal.evidence.includes('Nodes are bare-metal hosts (no hypervisor or cloud under the cluster).'));
 
 // ---- Amazon EKS ----
 const eks={kind:'List',sourceVersion:'v1.29.3-eks-adc7111',collection:{apiVersions:['v1','elbv2.k8s.aws/v1beta1'],queriedResources:['namespaces','targetgroupbindings.elbv2.k8s.aws']},items:[

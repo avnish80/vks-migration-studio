@@ -22,6 +22,12 @@ const STOCK_SCC=new Set(['anyuid','hostaccess','hostmount-anyuid','hostnetwork',
 // What an SCC grant amounts to in Pod Security Admission terms on VKS.
 const SCC_LEVEL={anyuid:'baseline (the Pod may run as root)',nonroot:'restricted, with the image\'s own non-root user','nonroot-v2':'restricted, with the image\'s own non-root user',hostnetwork:'privileged (host network)','hostnetwork-v2':'privileged (host network)',
  hostaccess:'privileged (host access)','hostmount-anyuid':'privileged (host paths)',privileged:'privileged'};
+// OLM packages that provide the platform itself rather than something an application team installed.
+const PLATFORM_OPERATORS=[[/^(odf|ocs|mcg)-operator$/,'OpenShift Data Foundation storage'],[/^local-storage-operator$/,'local disks as volumes'],[/^lvms-operator$/,'LVM storage'],[/^metallb-operator$/,'load balancer addresses'],
+ [/^sriov-network-operator$/,'SR-IOV networks'],[/^nfd$/,'node feature labels'],[/^gpu-operator(-certified)?$/,'NVIDIA GPUs'],[/^kubevirt-hyperconverged$/,'virtual machines (OpenShift Virtualization)'],
+ [/^openshift-gitops-operator$/,'Argo CD'],[/^openshift-pipelines-operator(-rh)?$/,'Tekton pipelines'],[/^servicemeshoperator\d*$/,'service mesh'],[/^kiali(-ossm)?$/,'service mesh console'],[/^jaeger-product$/,'tracing'],
+ [/^cluster-logging$/,'log collection'],[/^(elasticsearch-operator|loki-operator)$/,'log storage'],[/^redhat-oadp-operator$/,'backup (Velero)'],[/^(kubernetes-nmstate-operator|performance-addon-operator|ptp-operator)$/,'node configuration'],
+ [/^(cert-manager|openshift-cert-manager-operator)$/,'certificates'],[/^(advanced-cluster-management|multicluster-engine|rhacs-operator|compliance-operator|file-integrity-operator)$/,'fleet management and security']];
 const list=v=>Array.isArray(v)?v:[];
 const group=r=>String(r.apiVersion||'').includes('/')?String(r.apiVersion).split('/')[0]:'';
 const ns=r=>r.metadata.namespace||'';
@@ -65,8 +71,8 @@ function detect(inv){
   id='aks';confidence='high';say('Nodes are Azure VMs with kubernetes.azure.com labels.');
  }
  if(id==='kubernetes')say('Nothing in the inventory marks a managed platform: treated as plain Kubernetes.');
- const infra=provider('aws')?'AWS':provider('vsphere')?'vSphere':provider('azure')?'Azure':provider('gce')?'Google Cloud':null;
- if(infra)say(`Nodes run on ${infra}.`);
+ const infra=provider('aws')?'AWS':provider('vsphere')?'vSphere':provider('azure')?'Azure':provider('gce')?'Google Cloud':(provider('baremetalhost')||provider('metal3'))?'bare metal':null;
+ if(infra)say(infra==='bare metal'?'Nodes are bare-metal hosts (no hypervisor or cloud under the cluster).':`Nodes run on ${infra}.`);
  if(!nodes.length)say('No nodes were in the inventory, so the infrastructure under the cluster is not known.');
  let label=PLATFORMS[id];
  if(id==='openshift'&&infra==='AWS')label+=' on AWS (ROSA or self-managed)';
@@ -155,11 +161,6 @@ function openshift(apps,all,add){
    add(r,'Review','Images','ocp-imagestream','ImageStream tags are resolved by OpenShift',`${plural(list(r.spec?.tags).length,'tag')} defined`,
     'Reference the image directly by registry, repository and digest in the workload; ImageStreams do not exist on VKS.');
   }
-  if(r.kind==='Subscription'&&g==='operators.coreos.com'){
-   const s=r.spec||{};
-   add(r,'Review','Operators','ocp-operator','Operator installed by OLM',`${s.name||r.metadata.name} from ${s.source||'an unknown catalog'}${s.channel?` · channel ${s.channel}`:''}`,
-    'Install the operator on VKS from its upstream Helm chart or manifests (or a VKS add-on where one exists) before moving the custom resources it manages. Red Hat-only operators need an alternative.');
-  }
   if(r.kind==='Service'){
    const cert=a['service.beta.openshift.io/serving-cert-secret-name']||a['service.alpha.openshift.io/serving-cert-secret-name'];
    if(cert)add(r,'Blocker','Security','ocp-serving-cert','Service certificate issued by OpenShift\'s service CA',`Secret ${cert}`,
@@ -174,6 +175,16 @@ function openshift(apps,all,add){
    if(internal.length)add(r,'Blocker','Images','ocp-internal-registry','Image is in the OpenShift internal registry',internal.slice(0,3).join(', ')+(internal.length>3?` and ${internal.length-3} more`:''),
     'The target cannot pull from the source cluster\'s internal registry. Copy the image to Harbor and reference it there.');
   }
+ }
+ // Operators are reported wherever their Subscription lives: OLM installs cluster-wide ones in
+ // openshift-operators, and the applications depend on them all the same.
+ for(const r of all){
+  if(!(r.kind==='Subscription'&&group(r)==='operators.coreos.com'))continue;
+  const s=r.spec||{},pkg=String(s.name||r.metadata.name),known=PLATFORM_OPERATORS.find(x=>x[0].test(pkg));
+  if(known)add(r,'Review','Operators','ocp-platform-operator','OpenShift platform operator',`${pkg} (${known[1]})`,
+   'This provides a platform capability, not an application. Check how VKS or VCF provides the same capability, and whether any workload depends on it.');
+  else add(r,'Review','Operators','ocp-operator','Operator installed by OLM',`${pkg} from ${s.source||'an unknown catalog'}${s.channel?` · channel ${s.channel}`:''}`,
+   'Install the operator on VKS from its upstream Helm chart or manifests (or a VKS add-on where one exists) before moving the custom resources it manages. Red Hat-only operators need an alternative.');
  }
  // EgressIP is cluster-scoped.
  for(const r of all)if(r.kind==='EgressIP'&&group(r)==='k8s.ovn.org')add(r,'Review','Network','ocp-egress-ip','Fixed egress IP is an OpenShift network feature',list(r.spec?.egressIPs).join(', ')||'addresses not listed',
