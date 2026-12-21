@@ -18,6 +18,22 @@ if (script.endsWith('velero-runner.py')) {
     claims: request.claims.map(c => ({ ...c, uid: 's-' + c.name, ...(want === 'Passed' ? { targetUid: 't-' + c.name, outcome: 'restored' } : want === 'Failed' ? { outcome: 'missing' } : {}) })) }));
   process.exit(want === 'Passed' ? 0 : 1);
 }
+if (script.endsWith('cutover-runner.py')) {
+  // Test double for the cutover runner: scenario.cutover maps a step to 'Refused' or 'Failed'; anything else passes.
+  const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };
+  const sc = fs.existsSync(path.join(dir, 'scenario.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'), 'utf8')) : {};
+  const request = JSON.parse(fs.readFileSync(o('--request'), 'utf8'));
+  fs.writeFileSync(path.join(dir, 'cutover-' + mode + '-request.json'), JSON.stringify(request));
+  const bad = (sc.cutover || {})[mode], want = bad === 'Refused' || bad === 'Failed' ? bad : 'Passed', ok = want === 'Passed';
+  const restore = request.name + '-up-' + request.attempt;
+  const reasons = { capture: 'The target has no backup location for the source\'s backups.', frozen: '2 Pods still run on the source: app/web-1, app/web-2.', bringup: 'The restore of the objects ended as PartiallyFailed (2 errors).', check: 'Not ready yet on the target: app/Deployment/web (0 of 1 ready).' };
+  const receipt = { kind: 'CutoverResult', command: mode, status: want, ...(ok ? {} : { reason: reasons[mode] }),
+    ...(mode === 'capture' && ok ? { backup: request.name + '-objects', items: 17, replicas: request.workloads.filter(w => w.kind !== 'CronJob' && w.kind !== 'DaemonSet').map(w => ({ ...w, replicas: 2 })) } : {}),
+    ...(mode === 'bringup' && (ok || want === 'Failed') ? { restore, restoreWarnings: 1 } : {}),
+    ...(mode === 'check' && ok ? { workloads: request.workloads.map(w => ({ ...w, desired: 2, ready: 2, expected: true })), targetClaims: request.claims.map(c => ({ ...c, phase: 'Bound' })), addresses: [{ namespace: request.namespaces[0], kind: 'Service', name: 'web', hosts: [], addresses: ['192.0.2.50'], ports: [443] }] } : {}) };
+  fs.writeFileSync(o('--out'), JSON.stringify(receipt));
+  process.exit(ok ? 0 : 1);
+}
 if (script.endsWith('data-runner.py')) {
   // Test double for the volume copy runner: the receipt follows scenario.json's "copy" (a list plays one entry per call).
   const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };

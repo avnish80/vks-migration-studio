@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.2` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.2`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.3` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.3`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.2
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.3
 docker exec vks-studio cat /data/token
 ```
 
@@ -218,6 +218,31 @@ Progress and the result per claim are shown on the group. `STUDIO_VELERO_NAMESPA
 `velero`) and `STUDIO_VELERO_SOURCE_LOCATION` (when the source has several backup locations) adjust
 it. The backup is kept for seven days and then expires. This method has unit tests but no
 end-to-end test in CI; treat the first move on a new platform as a rehearsal.
+
+### Cut over a group
+
+The real move of an application group, after its pilots and data preparation. In the group's editor, **Cut over this group** takes the steps in order and will not run one before the steps it depends on:
+
+| Step | Who | What happens |
+|---|---|---|
+| Capture the objects | engine | While the application still runs, one Velero backup of the namespaces' objects: workloads, Services, configuration, Secrets. No volume data |
+| Application stopped | **you**, then engine | You scale the application to zero on the source. The engine only checks that no Pod runs in the group's namespaces, and lists the ones that do |
+| Volumes moved | engine | The group's final copy or Velero volume move, as before. Not needed for a group without volumes |
+| Bring up on the target | engine | One Velero restore of the captured objects. Nothing that exists on the target is overwritten |
+| Target ready | engine | Every workload ready, every claim Bound; lists the load balancer addresses, Ingress hosts and HTTPProxy names traffic can now use |
+| Traffic switched | **you** | You change DNS or the load balancer and say so. The cutover is then complete |
+
+Choose how the application gets onto the target when you begin: **Velero restores the objects** (above), or **GitOps** / **I deploy it myself**, where the engine captures and restores nothing: you sync or apply, say so, and the engine checks the result.
+
+What to know:
+
+- **Whole namespaces.** Velero works by namespace, so the group must hold every application workload of its namespaces; the cutover says which are missing.
+- **The engine does not stop the source and does not switch traffic.** On the source it creates one Backup object; it never scales, labels or deletes anything there.
+- **Secrets** are in the objects backup, which Velero writes to the source's own S3 location. The engine never reads a Secret or ConfigMap. Anyone who can read that bucket can read them, as with any Velero backup; the backup expires after seven days.
+- **Not restored:** claims and volumes (moved separately), Pods, ReplicaSets, Jobs, events, and anything cluster-scoped (CRDs, ClusterRoles, StorageClasses). Operators and CRDs an application needs must be on the target first.
+- The "stopped" check must be less than 30 minutes old when the target is brought up; check again if it is older.
+- **Rollback.** Once anything was restored on the target, the cutover shows the commands to remove the restored workloads there and to scale the source back to the replica counts recorded at capture. You run them; the engine deletes nothing. Data written on the target after it came up is not on the source.
+- The Velero login needs to read workloads, Services and Ingresses for this. Logins created before 1.5.0-alpha.3 lack that: run `scripts/velero-kubeconfig.sh <context> source|target` again on both clusters (the token stays the same, so the engine's kubeconfig does not change).
 
 ### Adopt a VKS volume without copying (assisted)
 

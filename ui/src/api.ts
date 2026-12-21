@@ -93,6 +93,7 @@ export interface AppGroup {
   summary: { workloads: number; missing: number; blocked: number; review: number; states: Record<string, number> };
   volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null }[] };
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
+  cutover?: GroupCutoverView | null;
   lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused' | 'Failed'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
 }
 export interface GroupList { ungrouped: number; applications: number; items: AppGroup[]; veleroLogins?: { side: string; context: string; present: boolean; command: string }[] }
@@ -125,4 +126,11 @@ export interface SourceProfile {
   groups?: { key: string; severity: 'Blocker' | 'Review' | 'Info'; area: string; title: string; action: string; count: number; namespaces: string[]; resources: { resource: string | null; detail: string }[] }[];
   byNamespace?: Record<string, { blockers: number; reviews: number; info: number }>;
   coverage?: string[]; truncated?: boolean;
+}
+
+export interface GroupCutoverView {
+  id: string; state: 'Open' | 'Completed' | 'RolledBack' | 'Abandoned'; source: 'velero' | 'gitops' | 'manual'; startedAt: string; closedAt: string | null; problem: string | null; next: string | null;
+  steps: { key: string; title: string; status: 'done' | 'ready' | 'blocked' | 'not-needed'; blocked: string | null; detail: string | null; at: string | null }[];
+  addresses: { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[] }[];
+  rollback: string[];
 }

@@ -275,6 +275,24 @@ const copyVerification: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions, '009_copy_verification': copyVerification };
+const cutovers: Migration = {
+  async up(db: Kysely<any>) {
+    // One record per cutover of an application group: how the target is brought up, and what each step found.
+    await db.schema.createTable('cutovers')
+      .addColumn('id', 'text', c => c.primaryKey())
+      .addColumn('group_id', 'text', c => c.notNull())
+      .addColumn('project_id', 'text', c => c.notNull().references('projects.id'))
+      .addColumn('source', 'text', c => c.notNull())
+      .addColumn('state', 'text', c => c.notNull())
+      .addColumn('facts', 'text', c => c.notNull())
+      .addColumn('created_at', 'text', c => c.notNull())
+      .addColumn('updated_at', 'text', c => c.notNull())
+      .addColumn('closed_at', 'text')
+      .execute();
+    await db.schema.createIndex('cutovers_group').on('cutovers').columns(['group_id', 'created_at']).execute();
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions, '009_copy_verification': copyVerification, '010_cutovers': cutovers };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };

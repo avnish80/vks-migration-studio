@@ -10,6 +10,7 @@ import { collectHandler } from '../src/collect.js';
 import { copyHandler } from '../src/copy.js';
 import { groupFinalHandler } from '../src/groupCopies.js';
 import { groupVeleroHandler } from '../src/groupVelero.js';
+import { groupCutoverHandler } from '../src/groupCutover.js';
 import { pilotHandler } from '../src/pilot.js';
 
 export const TOKEN = 't'.repeat(43);
@@ -22,7 +23,7 @@ export async function makeApp(options: { uiDir?: string; allowedHosts?: string }
   await migrate(db);
   const core = loadCore(config.coreDir);
   const jobs = new JobRunner(db, { collect: collectHandler(db, core, config), pilot: pilotHandler(db, config, { cleanupPollMs: 10, cleanupWaitMs: 400 }) }, 60_000);
-  const copyJobs: JobRunner = new JobRunner(db, { copy: copyHandler(db, config), 'group-final': groupFinalHandler(db, core, config, () => copyJobs), 'group-velero': groupVeleroHandler(db, core, config) }, 60_000, 2);
+  const copyJobs: JobRunner = new JobRunner(db, { copy: copyHandler(db, config), 'group-final': groupFinalHandler(db, core, config, () => copyJobs), 'group-velero': groupVeleroHandler(db, core, config), 'group-cutover': groupCutoverHandler(db, core, config) }, 60_000, 2);
   const app = await buildApp({ config, db, core, token: TOKEN, jobs, copyJobs });
   return { app, db, dataDir, jobs, copyJobs, config, core };
 }
