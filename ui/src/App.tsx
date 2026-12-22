@@ -80,7 +80,7 @@ function Shell({ version, onSignOut }: { version: string; onSignOut: () => void 
         <ZonePicker />
         <button className="link" onClick={() => { if (!hasUnsaved() || window.confirm('You have unsaved changes on this page. Sign out without saving?')) onSignOut(); }}>Sign out</button>
       </header>
-      <div className="strip" role="note"><strong>Pre-release.</strong> Pilot and planning only. The production gate is closed and no production traffic is moved.</div>
+      <div className="strip" role="note"><strong>Pre-release.</strong> Proven in a lab only. The engine never stops your application on the source and never switches traffic: you do both.</div>
       <div className="body">
         <nav className="nav" aria-label="Main">
           {NAV.map(g => (

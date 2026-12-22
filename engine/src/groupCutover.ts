@@ -9,6 +9,7 @@ import { CopyError, runPython } from './copy.js';
 import { groupClaims, saveAction, type ActionKind } from './groupCopies.js';
 import { veleroContext, veleroLogins } from './groupVelero.js';
 import { JobFailure, type JobHandler, type JobRunner } from './jobs.js';
+import { CLOSED } from './pilot.js';
 import { effectivePlatform } from './platform.js';
 
 /*
@@ -87,6 +88,11 @@ export async function startCutover(db: DB, core: Core, group: Group, source: Cut
   if (await open(db, group.id)) throw new CopyError(409, 'This group already has a cutover in progress.');
   await scope(db, core, group);
   await clusters(db, group.project_id);
+  // A pilot left on the target has the same names as the objects the cutover brings up there.
+  const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).execute()).map(m => m.resource_id);
+  const piloted = members.length ? await db.selectFrom('runs').innerJoin('workloads', 'workloads.id', 'runs.workload_id').select(['workloads.resource_id as resource', 'runs.state as state'])
+    .where('workloads.project_id', '=', group.project_id).where('workloads.resource_id', 'in', members).where('runs.state', 'not in', [...CLOSED, 'Validating', 'Validated']).execute() : [];
+  if (piloted.length) throw new CopyError(409, `A pilot of ${piloted.slice(0, 5).map(p => `${p.resource} (${p.state === 'CleanupPending' || p.state === 'Cleaning' ? 'clean-up still finishing' : 'not cleaned up'})`).join(', ')} is still on the target. Clean the pilot up and wait until it is gone; the cutover brings up objects with the same names.`);
   const id = crypto.randomUUID(), now = new Date().toISOString();
   await db.insertInto('cutovers').values({ id, group_id: group.id, project_id: group.project_id, source, state: 'Open', facts: '{}', created_at: now, updated_at: now, closed_at: null }).execute();
   await record(db, 'group.cutover.started', `project/${group.project_id}`, { group: group.id, name: group.name, cutover: id, source });
