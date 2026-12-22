@@ -1,3 +1,4 @@
+import { followDeploy } from './pilotProgress.js';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -292,6 +293,8 @@ async function deployReceipt(db: DB, config: Config, runId: string): Promise<Rec
 }
 
 export interface PilotOptions {
+  /** How often a running deploy is looked at for the progress shown to the operator (default 4 s). */
+  progressPollMs?: number;
   /** After a clean-up whose deletions are still in progress, re-inspect this often… */
   cleanupPollMs: number;
   /** …for at most this long, before handing back to a manual inspection. */
@@ -344,7 +347,11 @@ export function pilotHandler(db: DB, config: Config, options: PilotOptions = DEF
           args.push('--inspection', write('inspection.json', i?.report), '--confirm-run', confirmRun ?? '', '--ack-external-state');
         }
         await progress({ validate: 'Validating against the target (read-only checks and a server-side dry run)', deploy: 'Deploying the pilot and waiting for it to become ready', observe: 'Re-checking the pilot and repeating the smoke test', inspect: 'Inspecting the pilot objects on the target', cleanup: 'Deleting the pilot objects with UID preconditions' }[step]);
-        await runRunner(config, args, ((planDoc.settings as { rolloutSeconds?: number })?.rolloutSeconds ?? 180) * 1000 + 15 * 60_000);
+        const rolloutSeconds = (planDoc.settings as { rolloutSeconds?: number })?.rolloutSeconds ?? 180;
+        // While the deploy waits on the rollout, show what the target is doing (read-only looks).
+        const unfollow = step === 'deploy' ? followDeploy(config, context, output, rolloutSeconds, progress, options.progressPollMs) : null;
+        try { await runRunner(config, args, rolloutSeconds * 1000 + 15 * 60_000); }
+        finally { await unfollow?.(); }
         let report: Record<string, unknown>;
         try { report = JSON.parse(fs.readFileSync(output, 'utf8')); } catch { throw new JobFailure('The pilot runner wrote no readable receipt. Inspect the target before anything else.'); }
         const status = String(report.status ?? 'Unknown');
