@@ -87,7 +87,7 @@ function RunView({ id }: { id: string }) {
         <span className={`badge large run-${run.state}`}>{run.state}</span>
       </header>
       {error && <div className="alert error" role="alert">{error}</div>}
-      {busy && <div className="alert info" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {run.job?.progress ?? 'Working…'}</div>}
+      {busy && <div className="alert info" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> <Progress text={run.job?.progress ?? 'Working…'} /></div>}
       {!busy && (STATE_HELP[run.state] || run.detail) && (
         <div className={`alert ${['NeedsRecovery', 'NeedsReview', 'ValidationFailed'].includes(run.state) ? 'error' : 'info'}`} role="status">
           <div>{STATE_HELP[run.state]}{run.detail && <p className="hint">{run.detail}</p>}</div>
@@ -110,7 +110,7 @@ function RunView({ id }: { id: string }) {
 
       <h3>Steps</h3>
       {run.steps.length === 0 && <p className="hint">No steps recorded yet.</p>}
-      <ol className="steps">{run.steps.map(s => <StepItem key={s.id} step={s} />)}</ol>
+      <ol className="steps">{collapse(run.steps).map(({ step, repeats, since }) => <StepItem key={step.id} step={step} repeats={repeats} since={since} />)}</ol>
     </>
   );
 }
@@ -143,7 +143,27 @@ function ConfirmCleanup({ runLabel, onConfirm, onCancel }: { runLabel: string; o
   );
 }
 
-function StepItem({ step }: { step: RunStep }) {
+/** The first line is what the step is doing; the rest is what the target shows meanwhile. */
+function Progress({ text }: { text: string }) {
+  const [head, ...rest] = text.split('\n');
+  return <div>{head}{rest.length > 0 && <ul className="plain hint">{rest.map((l, i) => <li key={i}>{l}</li>)}</ul>}</div>;
+}
+
+/**
+ * Inspections repeated one after another (a clean-up re-inspects until the deletions finish) are
+ * shown as the latest one, with how many there were; every one is still kept as evidence.
+ */
+export function collapse(steps: RunStep[]): { step: RunStep; repeats: number; since: string }[] {
+  const out: { step: RunStep; repeats: number; since: string }[] = [];
+  for (const step of steps) {
+    const last = out[out.length - 1];
+    if (last && step.step === 'inspect' && last.step.step === 'inspect') { last.step = step; last.repeats += 1; }
+    else out.push({ step, repeats: 1, since: step.observedAt });
+  }
+  return out;
+}
+
+function StepItem({ step, repeats = 1, since }: { step: RunStep; repeats?: number; since?: string }) {
   const s = step.summary as {
     error?: string; smoke?: { status: string; detail: string }; rollout?: { status: string; detail: string };
     created?: { kind: string; name: string; uid: string }[]; uncertain?: string[];
@@ -153,7 +173,7 @@ function StepItem({ step }: { step: RunStep }) {
   const wait = step.step === 'cleanup' && step.status === 'Pending';   // deletion requested, still finishing
   return (
     <li className={ok ? 'ok' : wait ? 'wait' : 'bad'}>
-      <div><strong>{step.step}</strong> <span className={`badge ${ok ? 'state-Assessed' : wait ? 'step-wait' : 'state-Blocked'}`}>{wait ? 'Deleting' : step.status}</span> <span className="hint">{formatTime(step.observedAt)}</span></div>
+      <div><strong>{step.step}</strong> <span className={`badge ${ok ? 'state-Assessed' : wait ? 'step-wait' : 'state-Blocked'}`}>{wait ? 'Deleting' : step.status}</span> <span className="hint">{formatTime(step.observedAt)}{repeats > 1 && since ? ` · latest of ${repeats} inspections since ${formatTime(since)}` : ''}</span></div>
       {s.error && <p className="text-danger">{s.error}</p>}
       {s.rollout && s.rollout.status !== 'NotRun' && <p className="hint">Rollout: {s.rollout.status} — {s.rollout.detail}</p>}
       {s.smoke && s.smoke.status !== 'NotRun' && <p className="hint">Smoke test: {s.smoke.status} — {s.smoke.detail}</p>}
