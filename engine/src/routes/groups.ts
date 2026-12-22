@@ -114,6 +114,9 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
 
     const actions = await lastActions(db, p.id);
     const history = await recentActions(db, p.id);
+    // A pilot that passed still counts after it was cleaned up and its run closed.
+    const passed = new Set((await db.selectFrom('evidence').innerJoin('runs', 'runs.id', 'evidence.run_id').innerJoin('workloads', 'workloads.id', 'runs.workload_id')
+      .select('workloads.resource_id as resource').where('workloads.project_id', '=', p.id).where('evidence.kind', '=', 'deploy:Passed').execute()).map(r => r.resource));
     const velero = await veleroLogins(db, config, p.id);
     const pilots = new Map<string, Awaited<ReturnType<typeof pilotMembers>>>();
     for (const g of rows) pilots.set(g.id, await pilotMembers(db, g));
@@ -147,6 +150,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
             blocked: members.filter(m => m.blockers > 0).length, review: members.filter(m => m.blockers === 0 && m.reviews > 0).length,
             states: members.reduce<Record<string, number>>((acc, m) => { const k = m.state ?? 'Not in the inventory'; acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
           },
+          pilotsPassed: members.filter(m => m.present && passed.has(m.resource)).length,
           pilots: members.filter(m => m.present).reduce<Record<string, number>>((acc, m) => { const k = m.run?.state ?? (m.plan ? (m.plan.blockers ? 'Plan blocked' : 'Planned') : 'No plan'); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
           volumes: {
             count: mine.length, gib: Math.round(mine.reduce((n, v) => n + (v.gib ?? 0), 0) * 10) / 10, decided: mine.filter(v => decided.has(v.id)).length,

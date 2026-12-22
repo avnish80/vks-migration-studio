@@ -61,6 +61,10 @@ def validate_request(r):
 def listed(context,resource,ns,what=None):return (get(context,[resource,'-n',ns],what) or {}).get('items',[])
 def objects_backup(r):return r['name']+'-objects'
 
+# What a service mesh writes into every namespace for its own cluster (Istio's root certificate and
+# revocation list carry this label) belongs to the source cluster and is left out of the capture.
+NOT_MESH_ISSUED={'matchExpressions':[{'key':'istio.io/config','operator':'NotIn','values':['true']}]}
+
 def capture(r,receipt,progress_file):
     """One backup of the namespaces' objects, taken while the application runs so that it is restored running."""
     src=r['source'];sns=src.get('veleroNamespace','velero');name=objects_backup(r)
@@ -79,7 +83,7 @@ def capture(r,receipt,progress_file):
     stopped=sorted(c['namespace']+'/'+c['kind']+'/'+c['name'] for c in census if not c['replicas'])
     receipt['checks'].append({'name':'workloads running','ok':True,'detail':str(len(census))+' Deployments and StatefulSets'+('; scaled to zero now, and will be restored so: '+', '.join(stopped[:5]) if stopped else '')})
     backup={'apiVersion':'velero.io/v1','kind':'Backup','metadata':{'name':name,'namespace':sns,'labels':{LABEL:r['cutoverId']}},
-        'spec':{'includedNamespaces':r['namespaces'],'excludedResources':EXCLUDED,'includeClusterResources':False,'snapshotVolumes':False,'snapshotMoveData':False,'defaultVolumesToFsBackup':False,
+        'spec':{'includedNamespaces':r['namespaces'],'excludedResources':EXCLUDED,'labelSelector':NOT_MESH_ISSUED,'includeClusterResources':False,'snapshotVolumes':False,'snapshotMoveData':False,'defaultVolumesToFsBackup':False,
                 'storageLocation':receipt['sourceLocation'],'ttl':r.get('ttl','168h0m0s')}}
     if get(src['context'],['backups.velero.io','-n',sns,name]) is not None:raise Refused('The objects backup '+name+' already exists on the source. Capture again under a new attempt.')
     try:kubectl(src['context'],['create','-f','-'],json.dumps(backup))
@@ -152,6 +156,9 @@ def check(r,receipt):
             claims.append({'namespace':ns,'name':p['metadata']['name'],'phase':p.get('status',{}).get('phase')})
             if p.get('status',{}).get('phase')!='Bound':waiting.append(ns+'/claim '+p['metadata']['name']+' ('+str(p.get('status',{}).get('phase'))+')')
         for s in listed(dst['context'],'services',ns,'Services in '+ns):
+            if s.get('spec',{}).get('type') in ('ClusterIP','NodePort') and s.get('spec',{}).get('clusterIP') not in (None,'','None'):
+                # Reachable inside the cluster only: listed so that the operator sees what exists, never waited for.
+                addresses.append({'namespace':ns,'kind':'Service','name':s['metadata']['name'],'hosts':[],'addresses':[],'internal':s['spec'].get('type'),'ports':[p.get('port') for p in s['spec'].get('ports',[])]})
             if s.get('spec',{}).get('type')=='LoadBalancer':
                 where=[i.get('ip') or i.get('hostname') for i in (s.get('status',{}).get('loadBalancer',{}).get('ingress') or [])]
                 addresses.append({'namespace':ns,'kind':'Service','name':s['metadata']['name'],'hosts':[],'addresses':[w for w in where if w],'ports':[p.get('port') for p in s['spec'].get('ports',[])]})

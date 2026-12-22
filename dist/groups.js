@@ -16,8 +16,8 @@ const namespaceOf=id=>String(id).split('/')[0];
 
 /**
  * Proposed groups for the workloads in `allowed` (resource ids; omit to consider every workload).
- * Order of evidence: the app.kubernetes.io/part-of label (may span namespaces), then the Helm
- * release, then everything left in a namespace. Each workload is proposed once.
+ * Order of evidence: the app.kubernetes.io/part-of label (may span namespaces), then a Helm release
+ * that has its namespace to itself, then everything left in a namespace as one group. Each workload is proposed once.
  */
 function suggest(raw,allowed){
  // A Job made by a CronJob is part of that CronJob, not a member of its own. Workloads owned by anything else
@@ -35,10 +35,19 @@ function suggest(raw,allowed){
  const bucket=(key)=>{const groups=new Map();for(const w of workloads){if(taken.has(w.id))continue;const k=key(w);if(k){if(!groups.has(k))groups.set(k,[]);groups.get(k).push(w);}}return [...groups.entries()].sort((a,b)=>a[0].localeCompare(b[0]));};
  for(const [k,members] of bucket(w=>label(w.r,'app.kubernetes.io/part-of')))add(k,members,'Label app.kubernetes.io/part-of='+k);
  // A Helm release lives in one namespace: the release name alone is not unique across namespaces.
- for(const [k,members] of bucket(w=>{const rel=annotation(w.r,'meta.helm.sh/release-name')||(label(w.r,'app.kubernetes.io/managed-by')==='Helm'?label(w.r,'app.kubernetes.io/instance'):null);return rel?w.ns+'\u0000'+rel:null;})){
+ const release=w=>annotation(w.r,'meta.helm.sh/release-name')||(label(w.r,'app.kubernetes.io/managed-by')==='Helm'?label(w.r,'app.kubernetes.io/instance'):null);
+ // A release is proposed as a group only when it has its namespace to itself. Where releases share a
+ // namespace (an operator beside what it manages), or sit beside loose workloads, the namespace is
+ // proposed whole: it is what a cutover moves.
+ const shared=new Map();
+ for(const w of workloads){if(taken.has(w.id))continue;if(!shared.has(w.ns))shared.set(w.ns,new Set());shared.get(w.ns).add(release(w)||'\u0000');}
+ for(const [k,members] of bucket(w=>{const rel=release(w);return rel&&shared.get(w.ns).size===1?w.ns+'\u0000'+rel:null;})){
   const [ns,rel]=k.split('\u0000');add(rel===ns?rel:ns+'-'+rel,members,'Helm release '+rel+' in namespace '+ns);
  }
- for(const [ns,members] of bucket(w=>w.ns))add(ns,members,'Everything else in namespace '+ns);
+ for(const [ns,members] of bucket(w=>w.ns)){
+  const releases=[...new Set(members.map(release).filter(Boolean))].sort();
+  add(ns,members,releases.length?'Namespace '+ns+', whole: Helm release'+(releases.length>1?'s ':' ')+releases.join(', ')+(releases.length>1?' share it':' and other workloads share it'):'Everything else in namespace '+ns);
+ }
  // Names must be unique within a project.
  const seen=new Map();
  for(const g of out){const n=(seen.get(g.name)||0)+1;seen.set(g.name,n);if(n>1)g.name=g.name+'-'+n;}

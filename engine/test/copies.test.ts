@@ -242,6 +242,9 @@ describe('volume copies', () => {
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(201);
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(409);
     expect(await statuses()).toEqual({ capture: 'ready', frozen: 'blocked', data: 'blocked', bringup: 'blocked', check: 'blocked', complete: 'blocked' });
+    // The commands to stop the source are shown until it is checked as stopped; the engine never runs them.
+    expect((await view()).cutover.stop).toEqual(['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app scale statefulset/db --replicas=0', 'kubectl --context lab-source -n app get pods --watch   # until none is left']);
+    expect((await view()).pilotsPassed).toBe(0);
     expect((await view()).cutover).toMatchObject({ state: 'Open', source: 'velero', next: 'capture', rollback: [], addresses: [] });
 
     // Steps are taken in order, and need the Velero login on both clusters.

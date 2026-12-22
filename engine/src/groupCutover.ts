@@ -135,10 +135,21 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
     step('frozen', !!f.frozen, gate('frozen', source, f, data), f.frozen ? 'No Pod ran in the group\'s namespaces on the source.' : 'You stop the application on the source; the engine checks that no Pod runs there.', f.frozen?.at),
     { key: 'data' as StepKey, title: TITLES.data as string, status: !data.needed ? 'not-needed' : data.done ? 'done' : 'blocked', blocked: data.done ? null : 'Stop the application and check that it is stopped; then the volumes are moved from here.', detail: data.needed ? `${data.moved} of ${claims.length} volumes moved` : 'This group has no volumes.', at: null },
     step('bringup', !!f.bringup, gate(source === 'velero' ? 'bringup' : 'deployed', source, f, data), f.bringup ? (f.bringup.restore ? `Restore ${f.bringup.restore}${f.bringup.warnings ? `, ${f.bringup.warnings} warnings` : ''}` : 'You deployed the application on the target.') : source === 'velero' ? 'One Velero restore of the captured objects. Nothing that exists on the target is overwritten.' : source === 'gitops' ? 'You sync the application to the target with your GitOps tool, then say so here.' : 'You deploy the application on the target, then say so here.', f.bringup?.at),
-    step('check', !!f.check && !!f.bringup && f.check.at >= f.bringup.at, gate('check', source, f, data), f.check ? `${f.check.workloads} workloads ready, ${f.check.claims} claims Bound` : 'Every workload ready on the target and every claim Bound.', f.check?.at),
+    step('check', !!f.check && !!f.bringup && f.check.at >= f.bringup.at, gate('check', source, f, data), f.check ? `${f.check.workloads} workload${f.check.workloads === 1 ? '' : 's'} ready${f.check.claims ? `, ${f.check.claims} claim${f.check.claims === 1 ? '' : 's'} Bound` : ''}` : 'Every workload ready on the target and every claim Bound.', f.check?.at),
     step('complete', row.state === 'Completed', gate('complete', source, f, data), row.state === 'Completed' ? 'You switched traffic to the target.' : 'You point DNS or the load balancer at the target, then say so here. The engine does not switch traffic.', row.state === 'Completed' ? row.closed_at ?? undefined : undefined),
   ];
   let rollback: string[] = [];
+  // Stopping the source is the operator's step: these are the commands for it, never run by the engine.
+  // An operator-managed workload must be stopped through its operator, which would scale it back up.
+  let stop: string[] = [];
+  if (isOpen && !f.frozen) {
+    try {
+      const c = await clusters(db, group.project_id);
+      const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).orderBy('resource_id').execute()).map(m => m.resource_id.split('/'));
+      stop = members.filter(([, kind]) => kind === 'Deployment' || kind === 'StatefulSet').map(([ns, kind, ...name]) => `kubectl --context ${c.source.context} -n ${ns} scale ${String(kind).toLowerCase()}/${name.join('/')} --replicas=0`);
+      if (stop.length) stop.push(...namespaces.map(ns => `kubectl --context ${c.source.context} -n ${ns} get pods --watch   # until none is left`));
+    } catch { stop = []; }
+  }
   const restores = f.restores ?? [];
   if (f.bringup || restores.length) {
     try {
@@ -150,7 +161,7 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
       ];
     } catch { rollback = []; }
   }
-  return { id: row.id, state: row.state, source, startedAt: row.created_at, closedAt: row.closed_at, problem: isOpen ? scopeProblem : null, steps, addresses: f.check?.addresses ?? [], rollback,
+  return { id: row.id, state: row.state, source, startedAt: row.created_at, closedAt: row.closed_at, problem: isOpen ? scopeProblem : null, steps, addresses: f.check?.addresses ?? [], rollback, stop,
     next: isOpen ? steps.find(s => s.status === 'ready')?.key ?? null : null };
 }
 

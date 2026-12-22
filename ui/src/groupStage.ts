@@ -13,7 +13,8 @@ const PILOT_TROUBLE = ['ValidationFailed', 'NeedsRecovery', 'NeedsReview', 'Plan
  */
 export function stagesOf(g: AppGroup): Stage[] {
   const pilots = g.pilots ?? {}, piloted = Object.keys(pilots);
-  const pilotDone = piloted.length > 0 && piloted.every(k => PILOT_PASSED.includes(k));
+  const present = g.members.filter(m => m.present).length;
+  const pilotDone = (piloted.length > 0 && piloted.every(k => PILOT_PASSED.includes(k))) || (present > 0 && (g.pilotsPassed ?? 0) >= present);
   const pilotBusy = piloted.some(k => PILOT_BUSY.includes(k) && !PILOT_PASSED.includes(k));
   const moved = g.volumes.copies['Copied'] ?? 0;
   const dataDone = g.volumes.count === 0 || moved >= g.volumes.count;
@@ -23,7 +24,7 @@ export function stagesOf(g: AppGroup): Stage[] {
   const step = g.cutover?.steps.filter(s => s.status === 'done' || s.status === 'not-needed').length ?? 0;
   return [
     { key: 'plan', label: 'Plan', state: 'done', note: g.summary.blocked ? `${g.summary.blocked} blocked` : g.summary.review ? `${g.summary.review} to review` : 'Assessed' },
-    { key: 'pilot', label: 'Pilot', state: state('pilot', pilotDone), note: pilotDone ? 'Passed' : pilotBusy ? 'Running' : piloted.some(k => PILOT_TROUBLE.includes(k)) ? 'Needs attention' : piloted.some(k => PILOT_PASSED.includes(k)) ? 'Partly passed' : 'Not run' },
+    { key: 'pilot', label: 'Pilot', state: state('pilot', pilotDone), note: pilotDone ? 'Passed' : pilotBusy ? 'Running' : piloted.some(k => PILOT_TROUBLE.includes(k)) ? 'Needs attention' : piloted.some(k => PILOT_PASSED.includes(k)) || (g.pilotsPassed ?? 0) > 0 ? 'Partly passed' : 'Not run' },
     { key: 'data', label: 'Data', state: state('data', dataDone), note: g.volumes.count === 0 ? 'No volumes' : `${moved} of ${g.volumes.count} moved` },
     { key: 'cutover', label: 'Cutover', state: state('cutover', finished), note: finished ? 'Completed' : cut === 'Open' ? `Step ${Math.min(step + 1, g.cutover?.steps.length ?? 1)} of ${g.cutover?.steps.length ?? 0}` : cut === 'RolledBack' ? 'Rolled back' : 'Not begun' },
     { key: 'done', label: 'Done', state: finished ? 'done' : 'later', note: '' },

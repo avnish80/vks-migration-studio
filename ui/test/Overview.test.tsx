@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { App } from '../src/App';
 import type { AppGroup, GroupCutoverView } from '../src/api';
 import { currentStage, nextAction, stagesOf } from '../src/groupStage';
-import { deleteQuestion } from '../src/views/Groups';
+import { deleteQuestion, nothingDone, showLast } from '../src/views/Groups';
 
 const group = (over: Record<string, unknown>): AppGroup => ({ id: 'g1', name: 'shop', scope: 'namespace', namespace: 'shop', namespaces: ['shop'],
   members: [{ resource: 'shop/Deployment/web', namespace: 'shop', kind: 'Deployment', name: 'web', present: true, workloadId: 'w1', state: 'Assessed', blockers: 0, reviews: 0 }],
@@ -103,6 +103,18 @@ describe('landing page and putting groups away', () => {
     expect(screen.getByText('Next: choose the clusters and collect an inventory.')).toBeTruthy();
     fireEvent.click(screen.getByRole('link', { name: 'Payments' }));
     expect(window.location.search).toBe('?project=p1');
+  });
+
+  it('keeps a pilot that passed counting after its clean-up, and shows a last action only with its own stage', () => {
+    const cleaned = group({ pilots: { Planned: 1 }, pilotsPassed: 1, volumes: volumes({ 'No copy': 2 }) });
+    expect(stagesOf(cleaned)[1]).toMatchObject({ state: 'done', note: 'Passed' });
+    expect(nothingDone({ state: 'Done', items: [{ outcome: 'skipped' }] })).toBe(true);
+    expect(nothingDone({ state: 'Done', items: [{ outcome: 'skipped' }, { outcome: 'started' }] })).toBe(false);
+    expect(showLast('cutover-frozen', 'cutover')).toBe(false);   // the cutover reports at its own steps
+    expect(showLast('cutover-frozen', 'pilot')).toBe(false);
+    expect(showLast('pilot-cleanup', 'pilot')).toBe(true);
+    expect(showLast('velero', 'data')).toBe(true);
+    expect(showLast('cutover-frozen', undefined)).toBe(true);
   });
 
   it('says what deleting a group removes, and points to archiving when there is a cutover on record', () => {

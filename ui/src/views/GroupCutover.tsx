@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { api, type AppGroup } from '../api';
 
 const SOURCES: { value: 'velero' | 'gitops' | 'manual'; label: string; hint: string }[] = [
@@ -9,6 +9,11 @@ const SOURCES: { value: 'velero' | 'gitops' | 'manual'; label: string; hint: str
 const STATE: Record<string, string> = { Open: 'in progress', Completed: 'completed', RolledBack: 'rolled back', Abandoned: 'abandoned' };
 const RUN: Record<string, string> = { capture: 'Capture the objects', frozen: 'Check that it is stopped', bringup: 'Bring up on the target', check: 'Check the target' };
 interface Ask { title: string; text: string; yes: string; work: () => Promise<unknown> }
+
+/** After a completed cutover, beginning another one is kept out of the way. */
+function Again({ closed, children }: { closed: boolean; children: ReactNode }) {
+  return closed ? <details><summary>Cut over this group again</summary>{children}</details> : <>{children}</>;
+}
 
 /**
  * Cutover of a group: the real move, as one sequence. Each step is run, and reports, where it is
@@ -39,17 +44,17 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
       {c && !open && c.rollback.length > 0 && (
         <details>
           <summary>Rollback commands of the last cutover, for reference</summary>
-          <p className="hint">The engine runs none of these. Whatever was written on the target since it came up is not on the source.</p>
+          <p className="hint">The engine runs none of these. They remove what runs on the target; Services, ConfigMaps, Secrets and volumes stay there. Whatever was written on the target since it came up is not on the source.</p>
           <pre className="mono">{c.rollback.join('\n')}</pre>
         </details>
       )}
       {!open && (
-        <>
+        <Again closed={c?.state === 'Completed'}>
           <fieldset><legend>How the application gets onto the target</legend>
             {SOURCES.map(s => <label key={s.value} className="check"><input type="radio" name="cutover-source" checked={source === s.value} onChange={() => setSource(s.value)} /> {s.label} <span className="hint">{s.hint}</span></label>)}
           </fieldset>
           <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => void run(() => post('/cutover', { source }))}>Begin cutover</button></div>
-        </>
+        </Again>
       )}
       {c && open && (
         <>
@@ -64,7 +69,17 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
                   {s.at && <span className="hint"> {new Date(s.at).toLocaleString()}</span>}
                   <p className="hint">{s.status !== 'done' && s.blocked && !(s.key === 'data' && move && step('frozen')?.status === 'done') ? s.blocked : s.detail}</p>
                   {act?.state === 'Running' && <p role="status">Running… {act.note}</p>}
-                  {act && (act.state === 'Refused' || act.state === 'Failed') && s.status !== 'done' && <div className="alert warn" role="status">{act.state === 'Refused' ? 'Not started: ' : 'Failed: '}{act.note}</div>}
+                  {act && (act.state === 'Refused' || act.state === 'Failed') && s.status !== 'done' && <div className="alert warn" role="status">{act.state === 'Refused' ? 'Refused, nothing was changed: ' : 'Failed: '}{act.note}</div>}
+                  {s.key === 'frozen' && s.status !== 'done' && (c.stop?.length ?? 0) > 0 && (
+                    <details open={isNext}>
+                      <summary>Commands to stop it on the source</summary>
+                      <p className="hint">You run these; the engine does not. Stop a workload that an operator manages through its operator instead, or it is started again.</p>
+                      <pre className="mono">{(c.stop ?? []).join('\n')}</pre>
+                    </details>
+                  )}
+                  {s.key === 'bringup' && isNext && c.source !== 'velero' && (
+                    <p className="hint">Deploy from your own manifests or Git, not from a plain <span className="mono">kubectl get -o yaml</span> of the source: that carries the source's resourceVersion, uid and cluster IP, and an apply over an existing object is refused. Secrets and ConfigMaps are yours to carry; the engine never reads them.</p>
+                  )}
                   {RUN[s.key] && (isNext || again) && !(s.key === 'bringup' && c.source !== 'velero') && (
                     <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => void run(() => post(`/cutover/${s.key}`))}>{again ? `${RUN[s.key]} again` : RUN[s.key]}</button></div>
                   )}
@@ -80,7 +95,7 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
                   {s.key === 'check' && s.status === 'done' && c.addresses.length > 0 && (
                     <>
                       <p>Where traffic can go on the target:</p>
-                      <ul className="plain">{c.addresses.map((a, i) => <li key={i}><span className="mono">{a.namespace}/{a.kind}/{a.name}</span> <span className="hint">{[a.hosts.join(', '), a.addresses.join(', ') || 'no address yet', a.ports.length ? `ports ${a.ports.join(', ')}` : ''].filter(Boolean).join(' · ')}</span></li>)}</ul>
+                      <ul className="plain">{c.addresses.map((a, i) => <li key={i}><span className="mono">{a.namespace}/{a.kind}/{a.name}</span> <span className="hint">{[a.hosts.join(', '), a.addresses.join(', ') || (a.internal ? `${a.internal}: inside the cluster only` : 'no address yet'), a.ports.length ? `ports ${a.ports.join(', ')}` : ''].filter(Boolean).join(' · ')}</span></li>)}</ul>
                     </>
                   )}
                 </li>
@@ -91,7 +106,7 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
           {c.rollback.length > 0 ? (
             <details>
               <summary>Roll back</summary>
-              <p className="hint">The engine does not delete anything on the target or start anything on the source. Run these yourself, in this order; the volumes restored on the target stay there. Whatever was written on the target since it came up is not on the source.</p>
+              <p className="hint">The engine does not delete anything on the target or start anything on the source. Run these yourself, in this order. They remove what runs; Services, ConfigMaps, Secrets and the volumes restored on the target stay there until you delete them. Whatever was written on the target since it came up is not on the source.</p>
               <pre className="mono">{c.rollback.join('\n')}</pre>
               <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ title: 'Record the rollback', text: 'Say this once you have removed the application from the target and started it on the source again. The cutover is then closed as rolled back.', yes: 'I rolled it back', work: () => post('/cutover/rollback', { confirmGroup: group.name, sourceRestarted: true }) })}>Record the rollback</button></div>
             </details>
