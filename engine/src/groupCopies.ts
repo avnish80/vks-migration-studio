@@ -141,6 +141,21 @@ export async function recoverGroupActions(db: DB): Promise<void> {
   }
 }
 
+/** The most recent actions of each group, newest first, without their per-claim detail. */
+export async function recentActions(db: DB, projectId: string, perGroup = 8) {
+  const rows = await db.selectFrom('group_actions').selectAll().where('project_id', '=', projectId).orderBy('created_at', 'desc').limit(500).execute();
+  const recent = new Map<string, { id: string; kind: string; state: string; at: string; note: string | null }[]>();
+  for (const r of rows) {
+    const list = recent.get(r.group_id) ?? [];
+    if (list.length >= perGroup) continue;
+    let note: string | null = null;
+    try { note = (JSON.parse(r.result) as { note?: string | null }).note ?? null; } catch { /* an unreadable result has no note */ }
+    list.push({ id: r.id, kind: r.kind, state: r.state, at: r.created_at, note });
+    recent.set(r.group_id, list);
+  }
+  return recent;
+}
+
 export async function lastActions(db: DB, projectId: string) {
   const rows = await db.selectFrom('group_actions').selectAll().where('project_id', '=', projectId).orderBy('created_at', 'desc').limit(500).execute();
   const latest = new Map<string, { id: string; kind: string; state: string; at: string; finishedAt: string | null; items: ActionItem[]; note: string | null }>();

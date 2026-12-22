@@ -23,7 +23,7 @@ beforeEach(() => {
 });
 afterEach(async () => { await app?.close(); process.env = saved; });
 
-const call = (method: 'GET' | 'POST' | 'PUT' | 'PATCH', url: string, payload?: unknown) => app.inject({ method, url, headers: auth, ...(payload === undefined ? {} : { payload: payload as object }) });
+const call = (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, payload?: unknown) => app.inject({ method, url, headers: auth, ...(payload === undefined ? {} : { payload: payload as object }) });
 const scenario = (s: Record<string, unknown>) => fs.writeFileSync(path.join(dir, 'scenario.json'), JSON.stringify(s));
 const lastRequest = () => JSON.parse(fs.readFileSync(path.join(dir, 'copy-request.json'), 'utf8'));
 const CLAIM = 'app/PersistentVolumeClaim/uploads';
@@ -318,6 +318,13 @@ describe('volume copies', () => {
     expect((await step('abandon', { confirmGroup: 'shop' })).statusCode).toBe(200);
     expect((await view()).cutover.state).toBe('Abandoned');
     await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' });
+    // A group with an open cutover can be neither deleted nor archived.
+    const refusedDelete = await call('DELETE', `/api/groups/${gid}`);
+    expect(refusedDelete.statusCode).toBe(409);
+    expect(refusedDelete.json().message).toContain('A cutover of this group is open.');
+    expect((await call('POST', `/api/groups/${gid}/archive`)).statusCode).toBe(409);
+    expect((await view()).history.length).toBeGreaterThan(1);
+    expect((await view()).history[0]).toHaveProperty('kind');
     await step('frozen');
     expect(await action()).toMatchObject({ kind: 'cutover-frozen', state: 'Done' });
     expect((await step('bringup')).json().message).toContain('you deploy the application on the target yourself');

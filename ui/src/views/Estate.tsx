@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, type Project } from '../api';
 import { addUnsavedGuard, navigate } from '../router';
 import { ProjectView } from './Project';
+import { formatTime } from '../time';
 
 export function Estate({ projectId, tab, groupId }: { projectId: string | null; tab?: string | null; groupId?: string | null }) {
   if (projectId) return <ProjectView key={projectId} id={projectId} tab={tab} groupId={groupId} />;
@@ -15,37 +16,73 @@ function ProjectList() {
   const load = () => api<{ items: Project[] }>('/api/projects').then(r => setProjects(r.items), e => setError(e.message));
   useEffect(() => { void load(); }, []);
 
+  const all = projects ?? [];
+  const sum = (pick: (s: NonNullable<Project['summary']>) => number) => all.reduce((n, p) => n + (p.summary ? pick(p.summary) : 0), 0);
+  const open = (p: Project) => navigate(`/estate?project=${encodeURIComponent(p.id)}`);
   return (
     <>
       <header>
-        <div><h1>Estate</h1><p className="lede">Migration projects. Open one to see its clusters, inventory and workloads.</p></div>
+        <div><h1>Estate</h1><p className="lede">Move Kubernetes applications to VKS a group at a time: assess, pilot, move the data, cut over.</p></div>
         {!creating && <button className="btn" onClick={() => setCreating(true)}>New project</button>}
       </header>
       {error && <div className="alert error" role="alert">{error}</div>}
-      {projects && (
-        <div className="tiles" aria-label="Summary">
-          <div className="tile"><div className="k">Projects</div><div className="v">{projects.length}</div></div>
-        </div>
-      )}
       {creating && <NewProject onDone={created => { setCreating(false); if (created) void load(); }} />}
       {projects && projects.length === 0 && !creating && (
-        <div className="card empty">
-          <h3>No migration projects yet</h3>
-          <p>A project groups one source cluster, one VKS target and the workloads you move between them.</p>
-          <button className="btn outline" onClick={() => setCreating(true)}>Create your first project</button>
-        </div>
+        <>
+          <ol className="journey" aria-label="How a migration runs">
+            {JOURNEY.map(([title, text], i) => <li key={title}><span className="journey-n" aria-hidden="true">{i + 1}</span><strong>{title}</strong><span className="hint">{text}</span></li>)}
+          </ol>
+          <div className="card empty">
+            <h3>No migration projects yet</h3>
+            <p>A project groups one source cluster, one VKS target and the workloads you move between them.</p>
+            <button className="btn outline" onClick={() => setCreating(true)}>Create your first project</button>
+          </div>
+        </>
       )}
       {projects && projects.length > 0 && (
-        <table>
-          <thead><tr><th>Project</th><th>Description</th><th>Created</th></tr></thead>
-          <tbody>{projects.map(p => (
-            <tr key={p.id} className="clickable" onClick={() => navigate(`/estate?project=${encodeURIComponent(p.id)}`)}><td><a href={`/estate?project=${encodeURIComponent(p.id)}`} onClick={e => { e.preventDefault(); navigate(`/estate?project=${encodeURIComponent(p.id)}`); }}>{p.name}</a></td><td>{p.description || <span className="hint">—</span>}</td><td>{new Date(p.createdAt).toLocaleDateString()}</td></tr>
-          ))}</tbody>
-        </table>
+        <>
+          <div className="tiles" aria-label="Summary">
+            <div className="tile"><div className="k">Projects</div><div className="v">{projects.length}</div></div>
+            <div className="tile"><div className="k">Application groups</div><div className="v">{sum(s => s.groups)}</div></div>
+            <div className="tile"><div className="k">Groups cut over</div><div className="v">{sum(s => s.cutOver)}</div></div>
+            <div className="tile"><div className="k">Cutovers in progress</div><div className="v">{sum(s => s.cutoversOpen)}</div></div>
+          </div>
+          <div className="project-cards">
+            {projects.map(p => {
+              const s = p.summary, share = s && s.groups > 0 ? Math.round((s.cutOver / s.groups) * 100) : 0;
+              return (
+                <article key={p.id} className="card project-card clickable" onClick={() => open(p)}>
+                  <h3><a href={`/estate?project=${encodeURIComponent(p.id)}`} onClick={e => { e.preventDefault(); e.stopPropagation(); open(p); }}>{p.name}</a></h3>
+                  {p.description && <p className="hint">{p.description}</p>}
+                  <div className="route">
+                    <span className={s?.source ? 'mono' : 'hint'}>{s?.source ?? 'No source cluster'}</span>
+                    <span className="route-arrow" aria-label="to">→</span>
+                    <span className={s?.target ? 'mono' : 'hint'}>{s?.target ?? 'No VKS target'}</span>
+                  </div>
+                  {s && s.groups > 0 ? (
+                    <>
+                      <div className="meter" role="img" aria-label={`${s.cutOver} of ${s.groups} groups cut over`}><span style={{ width: `${share}%` }} /></div>
+                      <p className="hint">{s.cutOver} of {s.groups} group{s.groups === 1 ? '' : 's'} cut over{s.cutoversOpen ? ` · ${s.cutoversOpen} cutover${s.cutoversOpen === 1 ? '' : 's'} in progress` : ''}{s.archived ? ` · ${s.archived} archived` : ''}</p>
+                    </>
+                  ) : <p className="hint">{s?.inventoryAt ? 'Inventory collected. Next: put the applications into groups.' : 'Next: choose the clusters and collect an inventory.'}</p>}
+                  <p className="hint">{s?.inventoryAt ? `Source inventory ${formatTime(s.inventoryAt)}${s.resources ? ` · ${s.resources} objects` : ''}` : `Created ${new Date(p.createdAt).toLocaleDateString()}`}</p>
+                </article>
+              );
+            })}
+          </div>
+        </>
       )}
     </>
   );
 }
+
+const JOURNEY = [
+  ['Assess', 'Collect the source inventory and see what will not carry over.'],
+  ['Group', 'Put the workloads that move together into a group.'],
+  ['Pilot', 'Run one replica on the target and smoke-test it.'],
+  ['Move data', 'Copy the volumes, or move them with Velero.'],
+  ['Cut over', 'Stop the source, bring up the target, switch traffic.'],
+] as const;
 
 function NewProject({ onDone }: { onDone: (created: boolean) => void }) {
   const [name, setName] = useState('');

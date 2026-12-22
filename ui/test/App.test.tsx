@@ -53,7 +53,7 @@ describe('estate', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Create your first project' }));
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Payments' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
-    expect(await screen.findByRole('cell', { name: 'Payments' })).toBeTruthy();
+    expect(await screen.findByRole('link', { name: 'Payments' })).toBeTruthy();
     const post = calls.find(c => c.init?.method === 'POST')!;
     expect(JSON.parse(String(post.init!.body))).toEqual({ name: 'Payments' });
   });
