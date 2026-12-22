@@ -38,7 +38,7 @@ export function StageStrip({ group, selected, onSelect }: { group: AppGroup; sel
 export function Overview({ projectId, snapshotId, applications, onOpenGroup, onGroups }: { projectId: string; snapshotId: string | null; applications: number; onOpenGroup: (id: string) => void; onGroups: () => void }) {
   const { list, failed } = useGroups(projectId, snapshotId);
   if (!list) return failed ? <p className="hint">The groups could not be read.</p> : null;
-  const groups = list.items;
+  const groups = list.items.filter(g => !g.archivedAt), archived = list.items.length - groups.length;
   const volumes = groups.reduce((n, g) => n + g.volumes.count, 0), moved = groups.reduce((n, g) => n + (g.volumes.copies['Copied'] ?? 0), 0);
   const next = new Map(groups.map(g => [g.id, nextAction(g)]));
   const mine = [...next.values()].filter(n => n.mine).length;
@@ -46,7 +46,7 @@ export function Overview({ projectId, snapshotId, applications, onOpenGroup, onG
     <section aria-label="Overview">
       <div className="tiles">
         <div className="tile"><div className="k">Applications in a group</div><div className="v">{applications - list.ungrouped} of {applications}</div></div>
-        <div className="tile"><div className="k">Groups cut over</div><div className="v">{groups.filter(g => g.cutover?.state === 'Completed').length} of {groups.length}</div></div>
+        <div className="tile"><div className="k">Groups cut over</div><div className="v">{list.items.filter(g => g.cutover?.state === 'Completed').length} of {list.items.length}</div></div>
         <div className="tile"><div className="k">Volumes moved</div><div className="v">{moved} of {volumes}</div></div>
         <div className="tile"><div className="k">Waiting on you</div><div className={`v${mine ? ' text-warn' : ''}`}>{mine}</div></div>
       </div>
@@ -54,7 +54,8 @@ export function Overview({ projectId, snapshotId, applications, onOpenGroup, onG
         <h3>Groups</h3>
         {list.ungrouped > 0 && <span className="hint">{list.ungrouped} application{list.ungrouped === 1 ? ' is' : 's are'} not in a group yet · <button className="link" type="button" onClick={onGroups}>create groups</button></span>}
       </div>
-      {groups.length === 0 && (
+      {archived > 0 && <p className="hint">{archived} archived group{archived === 1 ? ' is' : 's are'} not listed here · <button className="link" type="button" onClick={onGroups}>see Groups</button></p>}
+      {list.items.length === 0 && (
         <div className="card empty">
           <p>No groups yet. A group is the set of workloads you pilot, move and cut over together.</p>
           <button className="btn outline" type="button" onClick={onGroups}>Create groups</button>

@@ -243,3 +243,21 @@ button.stage.on { background: var(--nav-active-bg); }
 .split { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
 .split-main { flex: 999 1 560px; min-width: 0; }
 .split-side { flex: 1 1 280px; min-width: 0; }
+
+/* Landing page: how a migration runs, and a card per project. */
+.journey { list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; padding: 0; margin: 16px 0; }
+.journey li { display: flex; flex-direction: column; gap: 4px; background: var(--surface); border: 1px solid var(--border-soft); border-top: 3px solid var(--action); border-radius: var(--radius); padding: 12px 14px; }
+.journey-n { font-size: 12px; color: var(--muted); }
+.project-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin-top: 16px; }
+.project-card { margin: 0; cursor: pointer; border-left: 4px solid var(--action); }
+.project-card:hover { border-color: var(--action-hover); background: var(--nav-bg); }
+.project-card h3 { margin: 0 0 4px; }
+.project-card h3 a { text-decoration: none; }
+.project-card p { margin: 6px 0 0; }
+.route { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+.route > span { overflow-wrap: anywhere; min-width: 0; }
+.route-arrow { color: var(--muted); }
+.meter { height: 6px; border-radius: 3px; background: var(--border-soft); overflow: hidden; }
+.meter span { display: block; height: 100%; background: var(--success); }
+.archived-list { margin-top: 16px; }
+.activity li { margin-bottom: 6px; }

@@ -293,6 +293,13 @@ const cutovers: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions, '009_copy_verification': copyVerification, '010_cutovers': cutovers };
+const groupArchive: Migration = {
+  async up(db) {
+    // A group whose work is finished can be put away without losing its record.
+    await db.schema.alterTable('groups').addColumn('archived_at', 'text').execute();
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions, '009_copy_verification': copyVerification, '010_cutovers': cutovers, '011_group_archive': groupArchive };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };

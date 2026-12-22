@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { App } from '../src/App';
 import type { AppGroup, GroupCutoverView } from '../src/api';
 import { currentStage, nextAction, stagesOf } from '../src/groupStage';
+import { deleteQuestion } from '../src/views/Groups';
 
 const group = (over: Record<string, unknown>): AppGroup => ({ id: 'g1', name: 'shop', scope: 'namespace', namespace: 'shop', namespaces: ['shop'],
   members: [{ resource: 'shop/Deployment/web', namespace: 'shop', kind: 'Deployment', name: 'web', present: true, workloadId: 'w1', state: 'Assessed', blockers: 0, reviews: 0 }],
@@ -81,5 +82,34 @@ describe('project overview', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'P' }));
     expect(window.location.search).toBe('?project=p1&tab=groups');
+  });
+});
+
+describe('landing page and putting groups away', () => {
+  it('shows each project with its clusters and how far it is', async () => {
+    window.history.replaceState(null, '', '/estate');
+    const projects = [{ id: 'p1', name: 'Payments', description: '', sourceClusterId: 'a', targetClusterId: 'b', createdAt: '2026-12-01T00:00:00Z', updatedAt: '',
+      summary: { source: 'old-cluster', target: 'vks-prod', groups: 4, archived: 1, cutOver: 1, cutoversOpen: 2, inventoryAt: '2026-12-20T00:00:00Z', resources: 656 } },
+      { id: 'p2', name: 'Fresh', description: '', sourceClusterId: null, targetClusterId: null, createdAt: '2026-12-01T00:00:00Z', updatedAt: '' }];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(url === '/api/projects' ? { items: projects } : { version: 't', coreModules: [] }), { status: 200, headers: { 'content-type': 'application/json' } })));
+    render(<App />);
+    expect(await screen.findByRole('link', { name: 'Payments' })).toBeTruthy();
+    expect(screen.getByText('old-cluster')).toBeTruthy();
+    expect(screen.getByText('vks-prod')).toBeTruthy();
+    expect(screen.getByRole('img', { name: '1 of 4 groups cut over' })).toBeTruthy();
+    expect(screen.getByText(/2 cutovers in progress · 1 archived/)).toBeTruthy();
+    // A project from an older engine, or one just created, still shows.
+    expect(screen.getByText('No source cluster')).toBeTruthy();
+    expect(screen.getByText('Next: choose the clusters and collect an inventory.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('link', { name: 'Payments' }));
+    expect(window.location.search).toBe('?project=p1');
+  });
+
+  it('says what deleting a group removes, and points to archiving when there is a cutover on record', () => {
+    expect(deleteQuestion(group({}))).not.toContain('Archive');
+    const text = deleteQuestion(group({ cutover: cutover({ state: 'Completed' }) }));
+    expect(text).toContain('cutover on record (completed)');
+    expect(text).toContain('Archive the group instead');
+    expect(text).toContain('nothing changes on a cluster');
   });
 });

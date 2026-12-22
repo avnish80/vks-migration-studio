@@ -8,7 +8,7 @@ export interface Database {
   snapshots: { id: string; project_id: string; side: 'source' | 'target'; origin: 'collected' | 'imported' | 'demo'; cluster_id: string | null; blob_hash: string; analysis_hash: string | null; resource_count: number; collected_at: string; stored_at: string; coverage: string };
   workloads: { id: string; project_id: string; resource_id: string; kind: string | null; namespace: string | null; name: string | null; snapshot_id: string | null; blockers: Generated<number>; reviews: Generated<number>; state: string; wave_id: string | null; updated_at: string; platform: string | null; platform_override: string | null };
   storage_decisions: { project_id: string; claim_id: string; decision: string; updated_at: string };
-  groups: { id: string; project_id: string; name: string; scope: string; namespace: string | null; created_at: string; updated_at: string };
+  groups: { id: string; project_id: string; name: string; scope: string; namespace: string | null; archived_at: string | null; created_at: string; updated_at: string };
   group_members: { group_id: string; project_id: string; resource_id: string };
   cutovers: { id: string; group_id: string; project_id: string; source: string; state: string; facts: string; created_at: string; updated_at: string; closed_at: string | null };
   group_actions: { id: string; group_id: string; project_id: string; kind: string; state: string; result: string; created_at: string; finished_at: string | null };

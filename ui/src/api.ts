@@ -58,7 +58,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return body as T;
 }
 
-export interface Project { id: string; name: string; description: string; sourceClusterId: string | null; targetClusterId: string | null; createdAt: string; updatedAt: string }
+export interface ProjectSummary { source: string | null; target: string | null; groups: number; archived: number; cutOver: number; cutoversOpen: number; inventoryAt: string | null; resources: number | null }
+export interface Project { id: string; name: string; description: string; sourceClusterId: string | null; targetClusterId: string | null; createdAt: string; updatedAt: string; summary?: ProjectSummary }
 export type Side = 'source' | 'target';
 export interface KubeContext { name: string; cluster: string; server: string; namespace: string; current: boolean; registered: boolean }
 export interface Cluster { id: string; contextName: string; name: string; role: Side; clusterUid: string | null; pilotContextName: string | null; lastSeenAt: string | null; lastError: string | null; createdAt: string }
@@ -94,6 +95,8 @@ export interface AppGroup {
   volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null }[] };
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   cutover?: GroupCutoverView | null;
+  archivedAt?: string | null;
+  history?: { id: string; kind: string; state: string; at: string; note: string | null }[];
   lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused' | 'Failed'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
 }
 export interface GroupList { ungrouped: number; applications: number; items: AppGroup[]; veleroLogins?: { side: string; context: string; present: boolean; command: string }[] }

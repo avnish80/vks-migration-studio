@@ -19,6 +19,8 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
   const group = list.items.find(g => g.id === groupId);
   if (!group) return <div className="card empty"><p>This group no longer exists.</p><button className="btn outline" type="button" onClick={onBack}>Back to the project</button></div>;
   const stage = chosen ?? currentStage(group), last = group.lastAction;
+  // Older engines report only the last action.
+  const activity = group.history?.length ? group.history : last ? [{ id: last.id, kind: last.kind, state: last.state, at: last.at, note: last.note }] : [];
   return (
     <>
       <p className="crumbs"><button className="link" type="button" onClick={onBack}>{projectName}</button> <span className="hint">/ Groups /</span> {group.name}</p>
@@ -29,6 +31,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
         </div>
         <button className="btn outline" type="button" aria-pressed={stage === 'edit'} onClick={() => setChosen(stage === 'edit' ? undefined : 'edit')}>{stage === 'edit' ? 'Done editing' : 'Edit group'}</button>
       </div>
+      {group.archivedAt && <div className="alert info" role="status">This group was archived on {new Date(group.archivedAt).toLocaleDateString()}. Its record is kept; restore it from Edit group to work on it again.</div>}
       <div className="card"><StageStrip group={group} selected={stage} onSelect={setChosen} /></div>
       <div className="split">
         <div className="split-main"><Groups projectId={projectId} snapshotId={snapshotId} applications={applications} page={{ groupId, stage }} onClose={onBack} /></div>
@@ -39,8 +42,9 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
             {group.volumes.items.length > 0 && <><h4>Volumes</h4><ul className="plain">{group.volumes.items.map(v => <li key={v.id}><span className="mono">{v.namespace}/{v.name}</span> <span className="hint">{v.gib ?? '?'} GiB{v.copy ? ` · ${v.copy}` : ''}</span></li>)}</ul></>}
           </div>
           <div className="card">
-            <h3>Last action</h3>
-            {last ? <><p><strong>{ACTION[last.kind] ?? last.kind}</strong> · {RESULT[last.state] ?? last.state}</p><p className="hint">{new Date(last.at).toLocaleString()}{last.note ? ` · ${last.note}` : ''}</p></> : <p className="hint">Nothing has been run for this group yet.</p>}
+            <h3>Activity</h3>
+            {activity.length === 0 && <p className="hint">Nothing has been run for this group yet.</p>}
+            <ul className="plain activity">{activity.map(a => <li key={a.id}><strong>{ACTION[a.kind] ?? a.kind}</strong> · {RESULT[a.state] ?? a.state}<div className="hint">{new Date(a.at).toLocaleString()}{a.note ? ` · ${a.note}` : ''}</div></li>)}</ul>
           </div>
         </aside>
       </div>

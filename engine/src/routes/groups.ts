@@ -6,7 +6,7 @@ import type { DB } from '../db/index.js';
 import { getBlob } from '../blobs.js';
 import { record } from '../audit.js';
 import { CopyError, dataContext } from '../copy.js';
-import { lastActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
+import { lastActions, recentActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
 import type { JobRunner } from '../jobs.js';
 import { requestGroupVelero, veleroLogins } from '../groupVelero.js';
 import { confirmCutover, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
@@ -34,6 +34,14 @@ const bodySchema = { type: 'object', additionalProperties: false, required: ['na
   namespace: { anyOf: [{ type: 'string', minLength: 1, maxLength: 63 }, { type: 'null' }] },
   members: { type: 'array', maxItems: 5000, items: { type: 'string', minLength: 1, maxLength: 600 } },
 } } as const;
+
+/** Why a group cannot be deleted or archived right now, or null. */
+async function inProgress(db: DB, groupId: string): Promise<string | null> {
+  const open = await db.selectFrom('cutovers').select('id').where('group_id', '=', groupId).where('state', '=', 'Open').executeTakeFirst();
+  if (open) return 'A cutover of this group is open.';
+  const running = await db.selectFrom('group_actions').select('id').where('group_id', '=', groupId).where('state', '=', 'Running').executeTakeFirst();
+  return running ? 'An action of this group is still running.' : null;
+}
 
 class GroupError extends Error { constructor(public status: number, message: string) { super(message); } }
 const fail = (reply: FastifyReply, e: unknown) => {
@@ -105,6 +113,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     } catch { /* kubeconfig unreadable: logins are shown as unknown */ }
 
     const actions = await lastActions(db, p.id);
+    const history = await recentActions(db, p.id);
     const velero = await veleroLogins(db, config, p.id);
     const pilots = new Map<string, Awaited<ReturnType<typeof pilotMembers>>>();
     for (const g of rows) pilots.set(g.id, await pilotMembers(db, g));
@@ -131,7 +140,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
         const copyNamespaces = [...new Set(mine.filter(v => methodOf(v) === 'rsync-copy').map(v => v.namespace))].sort();
         const count = (pick: (v: MoverRow) => string) => mine.reduce<Record<string, number>>((acc, v) => { const k = pick(v); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {});
         return {
-          id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at, lastAction: actions.get(g.id) ?? null,
+          id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at, archivedAt: g.archived_at, lastAction: actions.get(g.id) ?? null, history: history.get(g.id) ?? [],
           members,
           summary: {
             workloads: members.length, missing: members.filter(m => !m.present).length,
@@ -286,6 +295,8 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
   app.delete<{ Params: { gid: string } }>('/api/groups/:gid', async (request, reply) => {
     const g = await db.selectFrom('groups').selectAll().where('id', '=', request.params.gid).executeTakeFirst();
     if (!g) return reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
+    const busy = await inProgress(db, g.id);
+    if (busy) return reply.code(409).send({ error: 'Conflict', message: `${busy} Deleting the group now would lose track of it. Finish, roll back or abandon it first.` });
     await db.transaction().execute(async trx => {
       await trx.deleteFrom('group_actions').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('cutovers').where('group_id', '=', g.id).execute();
@@ -295,4 +306,21 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     await record(db, 'group.deleted', `project/${g.project_id}`, { group: g.id, name: g.name });
     return reply.code(204).send();
   });
+
+  // Archiving puts a finished group away: it keeps its record (cutover, rollback commands, history)
+  // and its members, and changes nothing on a cluster.
+  for (const verb of ['archive', 'unarchive'] as const) {
+    app.post<{ Params: { gid: string } }>(`/api/groups/:gid/${verb}`, async (request, reply) => {
+      const g = await db.selectFrom('groups').selectAll().where('id', '=', request.params.gid).executeTakeFirst();
+      if (!g) return reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
+      if (verb === 'archive') {
+        const busy = await inProgress(db, g.id);
+        if (busy) return reply.code(409).send({ error: 'Conflict', message: `${busy} Finish, roll back or abandon it before archiving the group.` });
+      }
+      const now = new Date().toISOString();
+      await db.updateTable('groups').set({ archived_at: verb === 'archive' ? (g.archived_at ?? now) : null, updated_at: now }).where('id', '=', g.id).execute();
+      await record(db, verb === 'archive' ? 'group.archived' : 'group.unarchived', `project/${g.project_id}`, { group: g.id, name: g.name });
+      return { id: g.id, archivedAt: verb === 'archive' ? (g.archived_at ?? now) : null };
+    });
+  }
 }

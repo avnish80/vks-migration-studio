@@ -18,6 +18,12 @@ interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; names
  * Application groups: workloads planned and migrated together, kept to one namespace or spanning
  * several. Planning only: a group changes nothing on a cluster.
  */
+/** What deleting a group removes, said before it is removed. Nothing on a cluster is touched. */
+export function deleteQuestion(g: AppGroup | undefined): string {
+  const record = g?.cutover ? ` This group has a cutover on record (${g.cutover.state === 'Completed' ? 'completed' : g.cutover.state === 'RolledBack' ? 'rolled back' : g.cutover.state.toLowerCase()}): its steps and rollback commands are removed too. Archive the group instead to keep them.` : '';
+  return `Delete this group? Its history is removed from the Studio.${record} Its workloads, plans, decisions and copies stay, and nothing changes on a cluster.`;
+}
+
 export type GroupPageStage = 'pilot' | 'data' | 'cutover' | 'edit';
 
 /**
@@ -102,7 +108,7 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
         <table className="spaced">
           <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Pilots</th><th>Volumes</th><th>Copies</th><th></th></tr></thead>
           <tbody>
-            {list.items.map(g => (
+            {list.items.filter(g => !g.archivedAt).map(g => (
               <tr key={g.id}>
                 <td><strong>{g.name}</strong></td>
                 <td>{scopeText(g)}</td>
@@ -118,6 +124,17 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
         </table>
       )}
       {!page && !draft && <div className="actions"><button className="btn" type="button" onClick={() => edit()}>New group</button></div>}
+      {!page && !draft && list.items.some(g => g.archivedAt) && (
+        <details className="archived-list">
+          <summary>Archived groups ({list.items.filter(g => g.archivedAt).length})</summary>
+          <p className="hint">Finished groups put away with their record. Their workloads stay in them.</p>
+          <ul className="plain">{list.items.filter(g => g.archivedAt).map(g => (
+            <li key={g.id}><strong>{g.name}</strong> <span className="hint">{scopeText(g)} · archived {new Date(g.archivedAt ?? '').toLocaleDateString()}</span>{' '}
+              {onOpen && <button className="link" type="button" aria-label={`Open archived group ${g.name}`} onClick={() => onOpen(g.id)}>Open</button>}{' '}
+              <button className="link" type="button" disabled={busy} aria-label={`Restore group ${g.name}`} onClick={() => void run(() => api(`/api/groups/${g.id}/unarchive`, { method: 'POST' }))}>Restore</button></li>
+          ))}</ul>
+        </details>
+      )}
 
       {!page && !draft && suggestions.length > 0 && (
         <>
@@ -252,7 +269,9 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
           {show('edit') && <div className="actions">
             <button className="btn" type="submit" disabled={busy || !draft.name.trim() || outside.length > 0}>{draft.id ? 'Save group' : 'Create group'}</button>
             {!page && <button className="btn outline" type="button" onClick={() => setDraft(undefined)}>Cancel</button>}
-            {draft.id && <button className="btn outline" type="button" disabled={busy} onClick={() => { if (window.confirm('Delete this group? Its workloads, decisions and copies stay as they are.')) void run(() => api(`/api/groups/${draft.id}`, { method: 'DELETE' }), () => { setDraft(undefined); onClose?.(); }); }}>Delete group</button>}
+            {editing && !editing.archivedAt && <button className="btn outline" type="button" disabled={busy} title="Puts the group away and keeps its record" onClick={() => void run(() => api(`/api/groups/${editing.id}/archive`, { method: 'POST' }), () => { setDraft(undefined); onClose?.(); })}>Archive group</button>}
+            {editing?.archivedAt && <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/unarchive`, { method: 'POST' }))}>Restore group</button>}
+            {draft.id && <button className="btn outline" type="button" disabled={busy} onClick={() => { if (window.confirm(deleteQuestion(editing))) void run(() => api(`/api/groups/${draft.id}`, { method: 'DELETE' }), () => { setDraft(undefined); onClose?.(); }); }}>Delete group</button>}
           </div>}
         </form>
       )}

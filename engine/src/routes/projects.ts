@@ -20,7 +20,21 @@ const COLUMNS = ['id', 'name', 'description', 'source_cluster_id', 'target_clust
 export function projectRoutes(app: FastifyInstance, db: DB): void {
   app.get('/api/projects', async () => {
     const rows = await db.selectFrom('projects').select(COLUMNS).orderBy('created_at', 'desc').execute();
-    return { items: rows.map(view) };
+    // A short summary per project for the landing page: which clusters, how far along.
+    const clusters = new Map((await db.selectFrom('clusters').select(['id', 'name', 'context_name']).execute()).map(c => [c.id, c.name ?? c.context_name]));
+    const groups = await db.selectFrom('groups').select(['id', 'project_id', 'archived_at']).execute();
+    const cutovers = await db.selectFrom('cutovers').select(['group_id', 'project_id', 'state']).where('state', 'in', ['Open', 'Completed']).execute();
+    const inventories = await db.selectFrom('snapshots').select(['project_id', 'side', 'stored_at', 'resource_count']).orderBy('stored_at', 'desc').execute();
+    return { items: rows.map(p => {
+      const mine = groups.filter(g => g.project_id === p.id), cuts = cutovers.filter(c => c.project_id === p.id);
+      const source = inventories.find(i => i.project_id === p.id && i.side === 'source');
+      return { ...view(p), summary: {
+        source: p.source_cluster_id ? clusters.get(p.source_cluster_id) ?? null : null, target: p.target_cluster_id ? clusters.get(p.target_cluster_id) ?? null : null,
+        groups: mine.length, archived: mine.filter(g => g.archived_at).length,
+        cutOver: new Set(cuts.filter(c => c.state === 'Completed').map(c => c.group_id)).size, cutoversOpen: cuts.filter(c => c.state === 'Open').length,
+        inventoryAt: source?.stored_at ?? null, resources: source?.resource_count ?? null,
+      } };
+    }) };
   });
 
   app.post<{ Body: { name: string; description?: string } }>('/api/projects', { schema: { body: projectBody } }, async (request, reply) => {

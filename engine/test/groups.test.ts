@@ -95,6 +95,16 @@ describe('application groups', () => {
     await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: { kind: 'List', items: source.items.filter(i => !(i.kind === 'Deployment' && i.metadata.name === 'cart')) } });
     g = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
     expect(g.summary.missing).toBe(1);
+    // Archiving keeps the group and its record; the project list counts it.
+    expect((await call('POST', `/api/groups/${id}/archive`)).json().archivedAt).toBeTruthy();
+    g = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    expect(g.archivedAt).toBeTruthy();
+    expect(g.history).toEqual([]);
+    const listed = (await call('GET', '/api/projects')).json().items.find((x: { id: string }) => x.id === pid);
+    expect(listed.summary).toMatchObject({ groups: 1, archived: 1, cutOver: 0, cutoversOpen: 0, source: null, target: null });
+    expect(listed.summary.inventoryAt).toBeTruthy();
+    expect((await call('POST', `/api/groups/${id}/unarchive`)).json().archivedAt).toBeNull();
+    expect((await call('POST', '/api/groups/nope/archive')).statusCode).toBe(404);
     expect((await call('DELETE', `/api/groups/${id}`)).statusCode).toBe(204);
     expect((await call('DELETE', `/api/groups/${id}`)).statusCode).toBe(404);
     expect((await call('GET', `/api/projects/${pid}/groups`)).json().items).toHaveLength(0);
