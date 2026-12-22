@@ -229,6 +229,16 @@ describe('volume copies', () => {
     expect(res.json().message).toContain('workloads that are not in this group: app/StatefulSet/db');
     await call('PUT', `/api/groups/${gid}`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] });
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'other' })).statusCode).toBe(400);
+    // A pilot still on the target holds the names the cutover brings up: clean it up first.
+    const piloted = await db.selectFrom('workloads').select('id').where('project_id', '=', pid).where('resource_id', '=', 'app/Deployment/web').executeTakeFirstOrThrow();
+    const blob = await db.selectFrom('blobs').select('hash').executeTakeFirstOrThrow();
+    const at = new Date().toISOString();
+    await db.insertInto('plans').values({ id: 'pl-guard', workload_id: piloted.id, project_id: pid, input_hash: 'h', blob_hash: blob.hash, created_at: at } as never).execute();
+    await db.insertInto('runs').values({ id: 'run-guard', plan_id: 'pl-guard', workload_id: piloted.id, project_id: pid, run_label: 'run-guard', state: 'CleanupPending', created_at: at, updated_at: at } as never).execute();
+    res = await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain('A pilot of app/Deployment/web (clean-up still finishing) is still on the target');
+    await db.updateTable('runs').set({ state: 'Cleaned' }).where('id', '=', 'run-guard').execute();
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(201);
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(409);
     expect(await statuses()).toEqual({ capture: 'ready', frozen: 'blocked', data: 'blocked', bringup: 'blocked', check: 'blocked', complete: 'blocked' });
