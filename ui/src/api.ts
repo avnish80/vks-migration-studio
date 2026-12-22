@@ -96,6 +96,7 @@ export interface AppGroup {
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   cutover?: GroupCutoverView | null;
   archivedAt?: string | null;
+  pilotsPassed?: number;
   history?: { id: string; kind: string; state: string; at: string; note: string | null }[];
   lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused' | 'Failed'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
 }
@@ -133,7 +134,8 @@ export interface SourceProfile {
 
 export interface GroupCutoverView {
   id: string; state: 'Open' | 'Completed' | 'RolledBack' | 'Abandoned'; source: 'velero' | 'gitops' | 'manual'; startedAt: string; closedAt: string | null; problem: string | null; next: string | null;
+  stop?: string[];
   steps: { key: string; title: string; status: 'done' | 'ready' | 'blocked' | 'not-needed'; blocked: string | null; detail: string | null; at: string | null }[];
-  addresses: { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[] }[];
+  addresses: { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[]; internal?: string }[];
   rollback: string[];
 }

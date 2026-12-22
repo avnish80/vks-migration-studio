@@ -24,6 +24,15 @@ export function deleteQuestion(g: AppGroup | undefined): string {
   return `Delete this group? Its history is removed from the Studio.${record} Its workloads, plans, decisions and copies stay, and nothing changes on a cluster.`;
 }
 
+/** An action that finished without doing anything: every item was skipped. */
+export const nothingDone = (a: { state: string; items: { outcome: string }[] }) => a.state === 'Done' && a.items.length > 0 && a.items.every(i => i.outcome === 'skipped');
+/** On a group's page the last action is shown with the stage it belongs to; the cutover reports at its own steps. */
+export function showLast(kind: string, stage: GroupPageStage | undefined): boolean {
+  if (!stage) return true;
+  const of = kind.startsWith('cutover-') ? 'cutover' : kind.startsWith('pilot-') ? 'pilot' : 'data';
+  return stage !== 'cutover' && stage !== 'edit' && of === stage;
+}
+
 export type GroupPageStage = 'pilot' | 'data' | 'cutover' | 'edit';
 
 /**
@@ -197,9 +206,9 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
               )}
             </>
           )}
-          {editing && editing.lastAction && (
-            <div className={`alert stack ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' ? 'warn' : 'info'}`} role="status">
-              <p>Last action: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'not started'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
+          {editing && editing.lastAction && showLast(editing.lastAction.kind, page?.stage) && (
+            <div className={`alert stack ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' || nothingDone(editing.lastAction) ? 'warn' : 'info'}`} role="status">
+              <p>Last action: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : nothingDone(editing.lastAction) ? 'nothing was done' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'refused, nothing was changed'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
               <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
           )}

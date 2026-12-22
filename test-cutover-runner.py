@@ -93,6 +93,8 @@ b=w.load()['src']['backups']['velero/studio-cut-abc-objects']
 assert b['spec']['includedNamespaces']==['shop'] and b['spec']['includeClusterResources'] is False and b['spec']['storageLocation']=='main'
 assert b['spec']['snapshotVolumes'] is False and b['spec']['snapshotMoveData'] is False and b['spec']['defaultVolumesToFsBackup'] is False,'no volume data in the objects backup'
 for res in ('persistentvolumeclaims','persistentvolumes','pods','replicasets.apps','jobs.batch','events'):assert res in b['spec']['excludedResources'],res
+# What a mesh issues per cluster (Istio's root certificate and revocation list) is left on the source.
+assert b['spec']['labelSelector']=={'matchExpressions':[{'key':'istio.io/config','operator':'NotIn','values':['true']}]}
 assert 'includedResources' not in b['spec'] and b['metadata']['labels']=={'migration-studio.openai/cutover':'c-1'}
 assert w.created('src')==['Backup/studio-cut-abc-objects'] and w.created('dst')==[]
 refused(w.run('capture'),'already exists on the source')

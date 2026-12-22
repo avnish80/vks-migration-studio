@@ -66,7 +66,7 @@ export async function groupPilotStep(db: DB, core: Core, config: Config, jobs: J
         continue;
       }
       if (!m.run) { push('skipped', 'No pilot run.'); continue; }
-      if (!ACTIONS[m.run.state].includes(step)) { push('skipped', `Its run is ${m.run.state}.`); continue; }
+      if (!ACTIONS[m.run.state].includes(step)) { push('skipped', m.run.state === 'CleanupPending' ? 'Its clean-up was already requested and is still finishing. Inspect the pilots to confirm it is gone.' : `Its run is ${m.run.state}.`); continue; }
       const confirmWorkload = step === 'deploy' && m.plan ? (await getBlob<{ workload: string }>(db, m.plan.blob_hash)).workload : undefined;
       const confirmRun = step === 'cleanup' ? m.run.run_label : undefined;
       await requestStep(db, m.run.id, step, { confirmWorkload, confirmRun, acknowledgeExternalState: step === 'cleanup' ? true : undefined });

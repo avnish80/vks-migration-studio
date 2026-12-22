@@ -18,9 +18,14 @@ const s=G.suggest(inv);
 const by=n=>s.find(g=>g.name===n);
 // part-of spans namespaces; a Helm release stays in its namespace; the rest goes by namespace.
 assert.deepEqual(by('shop'),{name:'shop',scope:'multi',namespace:null,namespaces:['shop','shop-db'],members:['shop-db/StatefulSet/pg','shop/Deployment/web'],reason:'Label app.kubernetes.io/part-of=shop'});
-assert.deepEqual(by('tools-obs').members,['tools/Deployment/grafana','tools/StatefulSet/loki']);assert.equal(by('tools-obs').scope,'namespace');assert.equal(by('tools-obs').namespace,'tools');
+// A release that shares its namespace is not proposed apart: the namespace is, whole, since that is what a cutover moves.
+assert.equal(by('tools-obs'),undefined);
 assert.deepEqual(by('other-obs').members,['other/Deployment/obs-thing']);
-assert.deepEqual(by('tools').members,['tools/Deployment/adhoc','tools/StatefulSet/chi-0'],'a workload owned by an operator resource is a member');
+assert.deepEqual(by('tools').members,['tools/Deployment/adhoc','tools/Deployment/grafana','tools/StatefulSet/chi-0','tools/StatefulSet/loki'],'a workload owned by an operator resource is a member');
+assert.equal(by('tools').reason,'Namespace tools, whole: Helm release obs and other workloads share it');
+// Two releases in one namespace (an operator beside what it manages) are one proposal.
+const two=G.suggest({kind:'List',items:[w('Deployment','ch','operator',{},{'meta.helm.sh/release-name':'op'}),w('StatefulSet','ch','db',{},{'meta.helm.sh/release-name':'db'})]});
+assert.deepEqual(two.map(g=>[g.name,g.members.length,g.reason]),[['ch',2,'Namespace ch, whole: Helm releases db, op share it']]);
 assert.deepEqual(by('solo').members,['solo/CronJob/nightly','solo/Deployment/solo'],'a Job owned by a CronJob is not a member of its own; an instance label without Helm is not a release');
 // Every workload is proposed exactly once.
 const all=s.flatMap(g=>g.members);assert.equal(new Set(all).size,all.length);assert.equal(all.length,9);

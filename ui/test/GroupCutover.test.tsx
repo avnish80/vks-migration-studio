@@ -66,7 +66,7 @@ describe('group cutover', () => {
     expect((screen.getByRole('button', { name: 'Capture the objects' }) as HTMLButtonElement).disabled).toBe(true);
     unmount();
     render(<GroupCutover group={{ ...base, lastAction: { kind: 'cutover-capture', state: 'Refused', note: 'The Velero login is not allowed to read Deployments in shop.' }, cutover: cutover({ steps }) } as unknown as AppGroup} busy={false} run={run} />);
-    expect(screen.getByText(/Not started: The Velero login is not allowed to read Deployments in shop\./)).toBeTruthy();
+    expect(screen.getByText(/Refused, nothing was changed: The Velero login is not allowed to read Deployments in shop\./)).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Capture the objects' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
@@ -102,4 +102,17 @@ describe('group cutover', () => {
     expect(screen.queryByText('Record the rollback')).toBeNull();
     expect(screen.getByRole('button', { name: 'Begin cutover' })).toBeTruthy();
   });
+
+  it('gives the commands to stop the source at the step that needs them, and lists a Service that is reachable inside the cluster only', () => {
+    const steps = [step('frozen', 'Application stopped on the source', 'ready'), step('check', 'Target ready', 'blocked')];
+    const { unmount } = render(<GroupCutover group={{ ...base, cutover: cutover({ source: 'gitops', steps, stop: ['kubectl --context src -n shop scale deployment/web --replicas=0'] }) } as AppGroup} busy={false} run={run} />);
+    expect(screen.getByText('Commands to stop it on the source')).toBeTruthy();
+    expect(screen.getByText('kubectl --context src -n shop scale deployment/web --replicas=0')).toBeTruthy();
+    unmount();
+    const done = [step('frozen', 'Application stopped on the source', 'done'), step('check', 'Target ready', 'done')];
+    render(<GroupCutover group={{ ...base, cutover: cutover({ steps: done, stop: [], addresses: [{ namespace: 'shop', kind: 'Service', name: 'web', hosts: [], addresses: [], ports: [80], internal: 'ClusterIP' }] }) } as AppGroup} busy={false} run={run} />);
+    expect(screen.queryByText('Commands to stop it on the source')).toBeNull();
+    expect(screen.getByText('ClusterIP: inside the cluster only · ports 80')).toBeTruthy();
+  });
 });
+
