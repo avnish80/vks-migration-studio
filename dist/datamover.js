@@ -179,5 +179,42 @@ function recommend(sourceRaw,targetRaw,options={}){
   totals:Object.fromEntries(Object.keys(METHODS).map(m=>[m,{volumes:rows.filter(r=>r.method===m&&r.counted).length,gib:Math.round(total(m)*100)/100}]))};
 }
 
-root.MigrationDataMover={recommend,METHODS};if(typeof module!=='undefined')module.exports=root.MigrationDataMover;
+/**
+ * Ways to move one set of volumes (an application group), side by side: how long the copying takes,
+ * and how much of it falls inside the downtime. Planning figures only, from the volumes' sizes and
+ * the throughput the project assumes; a volume's size is what it was provisioned with, since an
+ * inventory does not say how full it is.
+ *
+ * rows: recommendation rows (from recommend) of the volumes; options.copyMiBps is the assumed
+ * throughput, options.parallel how many direct copies run at once. A method is offered for the set
+ * only when it fits every volume.
+ */
+function compare(rows,options={}){
+ const mibps=Number(options.copyMiBps)>0?Number(options.copyMiBps):100,parallel=Math.max(1,Math.floor(Number(options.parallel)||1));
+ const volumes=rows.filter(r=>r.kind==='PersistentVolumeClaim'),n=volumes.length;
+ const sized=volumes.every(v=>typeof v.gib==='number'),total=sized?volumes.reduce((a,v)=>a+v.gib,0):null;
+ // Minutes to pass `gib` once at the assumed throughput.
+ const pass=g=>g===null?null:Math.ceil(g*1024/mibps/60);
+ const once=pass(total),each=5,batches=Math.ceil(n/parallel);
+ const fits=m=>volumes.filter(v=>v.method===m||v.alternatives.includes(m)).length;
+ const out=[];
+ const add=(method,o)=>{const f=fits(method);out.push({method,label:METHODS[method].label,strategy:METHODS[method].strategy,fits:f,fitsAll:n>0&&f===n,aheadMinutes:null,downtimeMinutes:null,passes:0,...o});};
+ if(!n)return {copyMiBps:mibps,parallel,volumes:0,gib:0,methods:[],shortestDowntime:null,leastCopying:null};
+ add('fcd-adoption',{passes:0,aheadMinutes:0,downtimeMinutes:n*each,
+  notes:['No data is copied: each vSphere disk stays where it is and is registered with the target. The time is the same for any size.','Allow about '+each+' minutes of work per volume. There is no second copy of the data: back it up first.']});
+ add('rsync-copy',{passes:1,aheadMinutes:once,downtimeMinutes:batches*2,downtimePlus:'the changes since the first copy',
+  notes:['One pass, source to target. The first copy runs while the application runs; only the final pass, which sends what changed since, falls in the downtime.','Up to '+parallel+' cop'+(parallel===1?'y runs':'ies run')+' at once. Needs a data login per namespace on each cluster.']});
+ add('velero-kopia',{passes:3,aheadMinutes:0,downtimeMinutes:once===null?null:once*3,
+  notes:['Three passes, all inside the downtime: the source clones each volume from its snapshot at its full size, the clone is uploaded to S3, and the target downloads it.','Needs no connection between the clusters, only S3. On vSphere the clone alone can take as long as a copy.']});
+ add('vmotion-adoption',{passes:1,aheadMinutes:0,downtimeMinutes:once===null?null:once+n*each,
+  notes:['vMotion moves each disk\'s blocks to the target vCenter once, with the application stopped, then the disk is registered there.']});
+ add('app-replication',{passes:0,
+  notes:['The application copies its own data to replicas on the target while it runs. The time depends on the application; the downtime is the switch of writers.']});
+ const ranked=out.filter(m=>m.fitsAll&&m.downtimeMinutes!==null).sort((a,b)=>a.downtimeMinutes-b.downtimeMinutes);
+ // Two different bests: the shortest stop of the application, and the least data moved in all.
+ const work=m=>(m.aheadMinutes||0)+m.downtimeMinutes,least=[...ranked].sort((a,b)=>a.passes-b.passes||work(a)-work(b));
+ return {copyMiBps:mibps,parallel,volumes:n,gib:total===null?null:Math.round(total*100)/100,methods:out.filter(m=>m.fits>0),
+  shortestDowntime:ranked.length?ranked[0].method:null,leastCopying:least.length?least[0].method:null};
+}
+root.MigrationDataMover={recommend,compare,METHODS};if(typeof module!=='undefined')module.exports=root.MigrationDataMover;
 })(typeof window!=='undefined'?window:globalThis);

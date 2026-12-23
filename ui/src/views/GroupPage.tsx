@@ -3,6 +3,7 @@ import type { Workload } from '../api';
 import { currentStage } from '../groupStage';
 import { Groups, type GroupPageStage } from './Groups';
 import { StageStrip, useGroups } from './Overview';
+import { MethodAdviser } from './MethodAdviser';
 
 const ACTION: Record<string, string> = { prepare: 'Copies prepared', seed: 'First copy', final: 'Final copy', velero: 'Volumes moved with Velero', 'pilot-plan': 'Pilots planned', 'pilot-validate': 'Pilots validated', 'pilot-deploy': 'Pilots deployed',
   'pilot-inspect': 'Pilots inspected', 'pilot-cleanup': 'Pilots cleaned up', 'cutover-capture': 'Objects captured', 'cutover-frozen': 'Stopped check', 'cutover-bringup': 'Brought up on the target', 'cutover-check': 'Target check' };
@@ -34,7 +35,9 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
       {group.archivedAt && <div className="alert info" role="status">This group was archived on {new Date(group.archivedAt).toLocaleDateString()}. Its record is kept; restore it from Edit group to work on it again.</div>}
       <div className="card"><StageStrip group={group} selected={stage} onSelect={setChosen} /></div>
       <div className="split">
-        <div className="split-main"><Groups projectId={projectId} snapshotId={snapshotId} applications={applications} page={{ groupId, stage }} onClose={onBack} /></div>
+        <div className="split-main">
+          {stage === 'data' && <MethodAdviser groupId={groupId} refresh={JSON.stringify(group.volumes.byMethod)} />}
+          <Groups projectId={projectId} snapshotId={snapshotId} applications={applications} page={{ groupId, stage }} onClose={onBack} /></div>
         <aside className="split-side">
           <div className="card">
             <h3>In this group</h3>

@@ -121,4 +121,29 @@ assert.equal(fcd('app/PersistentVolumeClaim/uploads',guestSrc),'','a VKS source 
 assert(S.plan(guestSrc,target,{'app/PersistentVolumeClaim/uploads':{...d,targetClass:'vsan-default',strategy:'Cross-vCenter vMotion and adoption'}}).rows.find(x=>x.id==='app/PersistentVolumeClaim/uploads').unknowns.some(u=>u.includes('helper-VM interlock')));
 // Malformed input does not throw.
 assert.doesNotThrow(()=>D.recommend({kind:'List',items:[pvc('x','odd','lots','c'),{kind:'StatefulSet',metadata:{name:'s',namespace:'x'},spec:{volumeClaimTemplates:[{}]}}]},null));
+// Ways to move a set of volumes, side by side.
+{
+ const set=ids=>r.rows.filter(x=>ids.includes(x.id));
+ // Two vSphere volumes that fit adoption (20 + 50 GiB): 70 GiB at 100 MiB/s is 12 minutes a pass.
+ const c=D.compare(set(['app/PersistentVolumeClaim/uploads','app/PersistentVolumeClaim/data-chi-0']),{copyMiBps:100,parallel:2});
+ assert.equal(c.volumes,2);assert.equal(c.gib,70);
+ const m=k=>c.methods.find(x=>x.method===k);
+ assert.deepEqual([m('fcd-adoption').fitsAll,m('fcd-adoption').aheadMinutes,m('fcd-adoption').downtimeMinutes,m('fcd-adoption').passes],[true,0,10,0]);
+ // The direct copy does its pass ahead of the downtime; Velero does three passes inside it.
+ assert.deepEqual([m('rsync-copy').aheadMinutes,m('rsync-copy').downtimeMinutes,m('rsync-copy').downtimePlus],[12,2,'the changes since the first copy']);
+ assert.deepEqual([m('velero-kopia').aheadMinutes,m('velero-kopia').downtimeMinutes,m('velero-kopia').passes],[0,36,3]);
+ assert.equal(c.shortestDowntime,'rsync-copy','the shortest stop among the methods that fit every volume');
+ assert.equal(c.leastCopying,'fcd-adoption','no pass over the data at all');
+ // Application replication fits only the volume of the database: it is listed, not offered for the set.
+ assert.deepEqual([m('app-replication').fits,m('app-replication').fitsAll,m('app-replication').downtimeMinutes],[1,false,null]);
+ // Whether the clusters share a vCenter is unknown here, so vMotion is still listed: one pass, inside the downtime.
+ assert.deepEqual([m('vmotion-adoption').fitsAll,m('vmotion-adoption').downtimeMinutes],[true,22]);
+ // A slower link and one copy at a time.
+ const slow=D.compare(set(['app/PersistentVolumeClaim/uploads','app/PersistentVolumeClaim/data-chi-0']),{copyMiBps:10,parallel:1});
+ assert.deepEqual([slow.methods.find(x=>x.method==='rsync-copy').aheadMinutes,slow.methods.find(x=>x.method==='rsync-copy').downtimeMinutes,slow.methods.find(x=>x.method==='velero-kopia').downtimeMinutes],[120,4,360]);
+ // A block volume cannot be copied as files: the copy does not fit the set, and is not the fastest.
+ const mixed=D.compare(set(['app/PersistentVolumeClaim/files','app/PersistentVolumeClaim/raw']),{});
+ assert.equal(mixed.methods.find(x=>x.method==='rsync-copy').fitsAll,false);assert.equal(mixed.shortestDowntime,'velero-kopia');
+ assert.deepEqual(D.compare([],{}).methods,[]);
+}
 console.log('datamover ok');

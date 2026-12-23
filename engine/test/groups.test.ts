@@ -56,6 +56,15 @@ describe('application groups', () => {
     let decidedGroup = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
     expect(decidedGroup.volumes).toMatchObject({ decided: 2, byMethod: { 'velero-kopia': 1, 'Application backup/restore': 1 } });
     expect(decidedGroup.volumes.items.map((v: { name: string; method: string; suggested: boolean }) => [v.name, v.method, v.suggested]).sort()).toEqual([['pgdata', 'Application backup/restore', false], ['uploads', 'velero-kopia', false]]);
+    // Ways to move the group's volumes, side by side, with what was decided.
+    const ways = (await call('GET', `/api/groups/${decidedGroup.id}/methods?copyMiBps=50`)).json();
+    expect(ways).toMatchObject({ volumes: 2, copyMiBps: 50, decided: { 'velero-kopia': 1 } });
+    const way = (k: string) => ways.methods.find((m: { method: string }) => m.method === k);
+    expect(way('rsync-copy')).toMatchObject({ fitsAll: true, passes: 1 });
+    expect(way('velero-kopia').downtimeMinutes).toBe(way('rsync-copy').aheadMinutes * 3);   // three passes, all in the downtime
+    expect(ways.shortestDowntime).toBe('rsync-copy');
+    expect((await call('GET', '/api/groups/nope/methods')).statusCode).toBe(404);
+    expect((await call('GET', `/api/groups/${decidedGroup.id}/methods?copyMiBps=0`)).statusCode).toBe(400);
     expect(decidedGroup.logins).toEqual([]);
     expect((await decide('shop-db/PersistentVolumeClaim/pgdata', 'Rsync volume copy')).statusCode).toBe(200);
     decidedGroup = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
