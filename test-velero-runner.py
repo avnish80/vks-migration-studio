@@ -166,6 +166,9 @@ BIND={'late':'WaitForFirstConsumer','now':'Immediate'}
 hint=V.waiting_for_node([claim('a','late'),claim('b','late'),claim('k','now')],BIND,'tgt-velero')
 assert hint.startswith('Waiting for you: 2 claims use late, which binds only when a Pod uses the claim'),hint
 assert hint.endswith('kubectl --context tgt -n ch annotate pvc a b volume.kubernetes.io/selected-node=<node>'),hint
+assert 'Name them all now: Velero runs one download per node at a time' in hint,hint
+# Velero's phase names are put in plain words.
+assert V.say('WaitingForPluginOperationsPartiallyFailed')=='moving the remaining volume data (at least one volume failed)' and V.say('Odd')=='Odd'
 # Nothing to say once a node is named, the claim is bound, the class binds at once, or the claim is not one Velero holds back.
 assert V.waiting_for_node([claim('a','late',annotations={'volume.kubernetes.io/selected-node':'n1'}),claim('b','late',phase='Bound',volume='pv'),claim('c','now'),claim('d','late',selector=None)],BIND,'tgt')==None
 print('velero runner ok')

@@ -53,6 +53,8 @@ export function ProjectView({ id, tab: asked, groupId }: { id: string; tab?: str
       const terminal = j.state === 'Succeeded' || j.state === 'Failed' || j.state === 'Paused';
       if (!terminal || before === j.state || (before === undefined && j.updatedAt < mounted.current)) continue;
       finished = true;
+      // Only inventory collection is reported here; copies, moves and cutovers report at their own step.
+      if (j.type !== 'collect') continue;
       if (j.state === 'Failed') setError(j.error ?? 'The job failed.');
       else if (j.state === 'Succeeded') setNotice('Inventory collected and analysed.');   // a pause is shown in its own banner
     }
