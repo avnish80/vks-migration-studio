@@ -6,7 +6,7 @@ import type { DB } from '../db/index.js';
 import { getBlob } from '../blobs.js';
 import { record } from '../audit.js';
 import { CopyError, dataContext } from '../copy.js';
-import { lastActions, recentActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
+import { groupClaims, lastActions, recentActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
 import type { JobRunner } from '../jobs.js';
 import { requestGroupVelero, veleroLogins } from '../groupVelero.js';
 import { confirmCutover, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
@@ -309,6 +309,37 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     });
     await record(db, 'group.deleted', `project/${g.project_id}`, { group: g.id, name: g.name });
     return reply.code(204).send();
+  });
+
+  // Ways to move this group's volumes, side by side: planning figures from sizes and an assumed throughput.
+  app.get<{ Params: { gid: string }; Querystring: { copyMiBps?: string } }>('/api/groups/:gid/methods', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { copyMiBps: { type: 'string', pattern: '^[0-9]{1,6}$' } } } },
+  }, async (request, reply) => {
+    const g = await db.selectFrom('groups').selectAll().where('id', '=', request.params.gid).executeTakeFirst();
+    if (!g) return reply.code(404).send({ error: 'NotFound', message: 'No group with that id.' });
+    const copyMiBps = request.query.copyMiBps === undefined ? 100 : Number(request.query.copyMiBps);
+    if (copyMiBps < 1 || copyMiBps > 100000) return reply.code(400).send({ error: 'BadRequest', message: 'copyMiBps must be between 1 and 100000.' });
+    const project = await db.selectFrom('projects').select('settings').where('id', '=', g.project_id).executeTakeFirstOrThrow();
+    let vcenter: string | null = null;
+    try { const v = (JSON.parse(project.settings) as { dataMovement?: { vcenter?: unknown } }).dataMovement?.vcenter; vcenter = v === 'same' || v === 'different' ? v : null; } catch { vcenter = null; }
+    const latest = async (side: 'source' | 'target') => {
+      const s = await db.selectFrom('snapshots').select('blob_hash').where('project_id', '=', g.project_id).where('side', '=', side).orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+      return s ? getBlob(db, s.blob_hash) : null;
+    };
+    const source = await latest('source');
+    const compare = (core.modules.datamover as unknown as { compare: (rows: unknown[], options: unknown) => Record<string, unknown> }).compare;
+    if (!source) return { ...compare([], {}), vcenter, decided: {} };
+    const mine = new Set((await groupClaims(db, core, g)).map(c => c.id));
+    const rows = mover.recommend(source, await latest('target'), { copyMiBps, vcenter }).rows.filter(r => mine.has(r.id));
+    const decided: Record<string, number> = {};
+    for (const d of await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', g.project_id).execute()) {
+      if (!mine.has(d.claim_id)) continue;
+      let strategy: unknown;
+      try { strategy = (JSON.parse(d.decision) as { strategy?: unknown }).strategy; } catch { strategy = undefined; }
+      const method = typeof strategy === 'string' ? methodOfStrategy.get(strategy) : undefined;
+      if (method) decided[method] = (decided[method] ?? 0) + 1;
+    }
+    return { ...compare(rows, { copyMiBps, parallel: config.copyParallel }), vcenter, decided };
   });
 
   // Archiving puts a finished group away: it keeps its record (cutover, rollback commands, history)
