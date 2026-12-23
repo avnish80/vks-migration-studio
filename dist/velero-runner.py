@@ -174,11 +174,16 @@ def size(n):
 def move(r,receipt,progress_file):
     src=r['source'];dst=r['target'];sns=src.get('veleroNamespace','velero');tns=dst.get('veleroNamespace','velero')
     timeout=int(r.get('timeoutSeconds',86400));name=r['name'];facts=receipt['claims'];labels={LABEL:r['moveId']}
+    wait_for=str(max(1,timeout//60))+'m0s'
     backup={'apiVersion':'velero.io/v1','kind':'Backup','metadata':{'name':name,'namespace':sns,'labels':labels,
         # The snapshot class is named here, so nothing has to be labelled on the source.
         'annotations':{'velero.io/csi-volumesnapshot-class_'+d:n for d,n in receipt['snapshotClasses'].items()}},
         'spec':{'includedNamespaces':receipt['namespaces'],'includedResources':['persistentvolumeclaims','persistentvolumes'],'snapshotMoveData':True,
-                'storageLocation':receipt['sourceLocation'],'ttl':r.get('ttl','168h0m0s')}}
+                'storageLocation':receipt['sourceLocation'],'ttl':r.get('ttl','168h0m0s'),
+                # Velero ends a backup when its own wait for the uploads runs out (the server default, one hour
+                # on some installations), even while the uploads are still running. The wait is set here to the
+                # time this move is allowed, so that a slow snapshot clone or a large volume is waited for.
+                'itemOperationTimeout':wait_for,'csiSnapshotTimeout':wait_for}}
     try:kubectl(src['context'],['create','-f','-'],json.dumps(backup))
     except Kubectl as e:raise Refused('The backup could not be created on the source'+(': a backup with this name already exists.' if 'AlreadyExists' in e.stderr else ': the Velero login is not allowed to, or Velero rejected it.'))
     receipt['backup']=name;receipt['status']='Failed'
@@ -187,6 +192,8 @@ def move(r,receipt,progress_file):
         progress(progress_file,'Backup '+phase+(': '+size(t[0])+' of '+size(t[1])+' uploaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else ''))
     done=wait_phase(src['context'],'backups.velero.io',sns,name,timeout,backing)
     status=done.get('status',{});receipt['backupPhase']=status.get('phase');receipt['backupErrors']=status.get('errors',0);receipt['backupWarnings']=status.get('warnings',0)
+    if status.get('phase')=='PartiallyFailed' and status.get('backupItemOperationsFailed'):
+        raise Refused('The backup ended as PartiallyFailed: '+str(status['backupItemOperationsFailed'])+' of '+str(status.get('backupItemOperationsAttempted','?'))+' volume uploads did not finish within the time Velero waited for them. Nothing was restored, and the source is unchanged. On vSphere each volume is first cloned from its snapshot at its full size, which can take long. Run the move again; if it ends the same way, raise the node agent\'s --data-mover-prepare-timeout on the source, or move these volumes with the direct copy.')
     if status.get('phase')!='Completed':raise Refused('The backup ended as '+str(status.get('phase'))+' ('+str(status.get('errors',0))+' errors'+(': '+status['failureReason'] if status.get('failureReason') else '')+'). Nothing was restored. Look at it with: velero backup describe '+name+' --details')
     uploads=transferred(src['context'],sns,'datauploads.velero.io','velero.io/backup-name='+name)
     if uploads is not None and uploads[2]<len(facts):raise Refused('The backup completed but moved the data of only '+str(uploads[2])+' of '+str(len(facts))+' volumes to S3. Nothing was restored. Check that snapshot data movement is enabled in Velero.')
@@ -201,7 +208,7 @@ def move(r,receipt,progress_file):
     rules=[{'conditions':{'groupResource':'persistentvolumeclaims','resourceNameRegex':'^'+re.escape(f['name'])+'$','namespaces':[f['namespace']]},
             'patches':[{'operation':'replace','path':'/spec/storageClassName','value':f['targetClass']}]} for f in facts if f['targetClass']!=f['sourceClass']]
     restore={'apiVersion':'velero.io/v1','kind':'Restore','metadata':{'name':name,'namespace':tns,'labels':labels},
-        'spec':{'backupName':name,'includedNamespaces':receipt['namespaces'],'includedResources':['persistentvolumeclaims','persistentvolumes'],'restorePVs':True,'existingResourcePolicy':'none'}}
+        'spec':{'backupName':name,'includedNamespaces':receipt['namespaces'],'includedResources':['persistentvolumeclaims','persistentvolumes'],'restorePVs':True,'existingResourcePolicy':'none','itemOperationTimeout':wait_for}}
     modifier=None
     try:
         if rules:
