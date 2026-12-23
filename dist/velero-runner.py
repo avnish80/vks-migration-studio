@@ -96,6 +96,20 @@ def velero_checks(r,checks):
     checks.append({'name':'target view of the source backups','ok':True,'detail':view['metadata']['name']+' (read-only)'})
     return source_bsl['metadata']['name'],view['metadata']['name']
 
+def waiting_for_node(claims,binding,context):
+    """What to tell the operator when restored claims wait for a node that no Pod will ever choose, or None."""
+    stuck=[p for p in claims if p.get('status',{}).get('phase')=='Pending' and not p.get('spec',{}).get('volumeName')
+        and any(k.startswith('velero.io/') for k in (p.get('spec',{}).get('selector') or {}).get('matchLabels',{}))
+        and binding.get(p.get('spec',{}).get('storageClassName'))=='WaitForFirstConsumer'
+        and 'volume.kubernetes.io/selected-node' not in p.get('metadata',{}).get('annotations',{})]
+    if not stuck:return None
+    by_ns={}
+    for p in stuck:by_ns.setdefault(p['metadata']['namespace'],[]).append(p['metadata']['name'])
+    classes=sorted({p['spec']['storageClassName'] for p in stuck})
+    return ('Waiting for you: '+str(len(stuck))+' claim'+('s' if len(stuck)>1 else '')+' use'+('' if len(stuck)>1 else 's')+' '+', '.join(classes)+', which binds only when a Pod uses the claim, and this restore brings no Pods. '
+        'Name a worker node of the target (in the zone the application will run in) and the download starts: '
+        +' ; '.join('kubectl --context '+(context[:-7] if context.endswith('-velero') else context)+' -n '+ns+' annotate pvc '+' '.join(sorted(names))+' volume.kubernetes.io/selected-node=<node>' for ns,names in sorted(by_ns.items())))
+
 def claim_checks(r,checks):
     """Every claim Bound on the source and unused; none of them present on the target; one snapshot class per driver."""
     src=r['source'];dst=r['target'];facts=[];drivers={}
@@ -221,9 +235,24 @@ def move(r,receipt,progress_file):
         try:kubectl(dst['context'],['create','-f','-'],json.dumps(restore))
         except Kubectl:raise Refused('The restore could not be created on the target: the Velero login is not allowed to, or Velero rejected it. Nothing was restored.')
         receipt['restore']=name
+        binding={}
         def restoring(o,phase):
             t=transferred(dst['context'],tns,'datadownloads.velero.io','velero.io/restore-name='+name)
-            progress(progress_file,'Restore '+phase+(': '+size(t[0])+' of '+size(t[1])+' downloaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else ''))
+            line='Restore '+phase+(': '+size(t[0])+' of '+size(t[1])+' downloaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else '')
+            # A claim on a class that binds only when a Pod uses it never starts downloading here, because
+            # this restore brings no Pods. The operator names the node; the engine changes nothing on a claim.
+            try:
+                restored=[]
+                for c in facts:
+                    p=get(dst['context'],['pvc','-n',c['namespace'],c['name']])
+                    if p:
+                        cls=p.get('spec',{}).get('storageClassName')
+                        if cls and cls not in binding:binding[cls]=((get(dst['context'],['storageclass',cls]) or {}).get('volumeBindingMode'))
+                        restored.append(p)
+                hint=waiting_for_node(restored,binding,dst['context'])
+                if hint:line+='. '+hint
+            except Refused:pass
+            progress(progress_file,line)
         ended=wait_phase(dst['context'],'restores.velero.io',tns,name,timeout,restoring)
     finally:
         if modifier:
