@@ -96,6 +96,12 @@ def velero_checks(r,checks):
     checks.append({'name':'target view of the source backups','ok':True,'detail':view['metadata']['name']+' (read-only)'})
     return source_bsl['metadata']['name'],view['metadata']['name']
 
+WHAT={'backups':'backup','restores':'restore'}
+# Velero's phase names, in plain words.
+PHASES={'New':'queued','InProgress':'in progress','WaitingForPluginOperations':'moving the volume data','WaitingForPluginOperationsPartiallyFailed':'moving the remaining volume data (at least one volume failed)',
+    'Finalizing':'finishing','FinalizingPartiallyFailed':'finishing (at least one volume failed)','Completed':'completed','PartiallyFailed':'partially failed','Failed':'failed','FailedValidation':'rejected by Velero'}
+def say(phase):return PHASES.get(phase,str(phase))
+
 def waiting_for_node(claims,binding,context):
     """What to tell the operator when restored claims wait for a node that no Pod will ever choose, or None."""
     stuck=[p for p in claims if p.get('status',{}).get('phase')=='Pending' and not p.get('spec',{}).get('volumeName')
@@ -107,7 +113,7 @@ def waiting_for_node(claims,binding,context):
     for p in stuck:by_ns.setdefault(p['metadata']['namespace'],[]).append(p['metadata']['name'])
     classes=sorted({p['spec']['storageClassName'] for p in stuck})
     return ('Waiting for you: '+str(len(stuck))+' claim'+('s' if len(stuck)>1 else '')+' use'+('' if len(stuck)>1 else 's')+' '+', '.join(classes)+', which binds only when a Pod uses the claim, and this restore brings no Pods. '
-        'Name a worker node of the target (in the zone the application will run in) and the download starts: '
+        'Name a worker node of the target for each (in the zone the application will run in) and the downloads start. Name them all now: Velero runs one download per node at a time and queues the rest, and a claim left unnamed holds up the others. Each large download needs a few GiB of free local disk on its node. '
         +' ; '.join('kubectl --context '+(context[:-7] if context.endswith('-velero') else context)+' -n '+ns+' annotate pvc '+' '.join(sorted(names))+' volume.kubernetes.io/selected-node=<node>' for ns,names in sorted(by_ns.items())))
 
 def claim_checks(r,checks):
@@ -163,7 +169,7 @@ def wait_phase(context,kind,ns,name,timeout,on_wait,done=('Completed','Partially
         o=get(context,[kind,'-n',ns,name])
         if o is None:
             missing+=1
-            if missing>5:raise Refused('The '+kind.split('.')[0]+' '+name+' disappeared while it was running.')
+            if missing>5:raise Refused('The '+WHAT.get(kind.split('.')[0],kind.split('.')[0])+' '+name+' was deleted in Velero while it was running, so the move stopped. '+('Nothing was restored.' if kind.startswith('backups') else 'The backup is still in S3; remove the claims this restore left on the target before running the move again.'))
         else:
             missing=0;phase=o.get('status',{}).get('phase','New')
             if phase in done:return o
@@ -203,7 +209,7 @@ def move(r,receipt,progress_file):
     receipt['backup']=name;receipt['status']='Failed'
     def backing(o,phase):
         t=transferred(src['context'],sns,'datauploads.velero.io','velero.io/backup-name='+name)
-        progress(progress_file,'Backup '+phase+(': '+size(t[0])+' of '+size(t[1])+' uploaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else ''))
+        progress(progress_file,'Backup '+say(phase)+(': '+size(t[0])+' of '+size(t[1])+' uploaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else ''))
     done=wait_phase(src['context'],'backups.velero.io',sns,name,timeout,backing)
     status=done.get('status',{});receipt['backupPhase']=status.get('phase');receipt['backupErrors']=status.get('errors',0);receipt['backupWarnings']=status.get('warnings',0)
     if status.get('phase')=='PartiallyFailed' and status.get('backupItemOperationsFailed'):
@@ -238,7 +244,7 @@ def move(r,receipt,progress_file):
         binding={}
         def restoring(o,phase):
             t=transferred(dst['context'],tns,'datadownloads.velero.io','velero.io/restore-name='+name)
-            line='Restore '+phase+(': '+size(t[0])+' of '+size(t[1])+' downloaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else '')
+            line='Restore '+say(phase)+(': '+size(t[0])+' of '+size(t[1])+' downloaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else '')
             # A claim on a class that binds only when a Pod uses it never starts downloading here, because
             # this restore brings no Pods. The operator names the node; the engine changes nothing on a claim.
             try:
