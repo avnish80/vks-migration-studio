@@ -27,7 +27,7 @@ describe('method adviser', () => {
   });
 
   it('shows each way with what is copied before and during the stop', async () => {
-    const fetch = vi.fn(async () => new Response(JSON.stringify(ways({ 'velero-kopia': 3 })), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const fetch = vi.fn(async (_url: string) => new Response(JSON.stringify(ways({ 'velero-kopia': 3 })), { status: 200, headers: { 'content-type': 'application/json' } }));
     vi.stubGlobal('fetch', fetch);
     render(<MethodAdviser groupId="g1" />);
     expect(await screen.findByText('Ways to move the data of this group')).toBeTruthy();
