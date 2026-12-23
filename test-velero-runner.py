@@ -157,4 +157,15 @@ r,after=run('move',state=changed(dst__restorePhase='PartiallyFailed'))
 refused(r,'ended as PartiallyFailed','Failed')
 r,after=run('move',state=changed(dst__lose=['pgdata']))
 refused(r,'shop-db/pgdata','Failed');assert [c['outcome'] for c in r['claims']]==['restored','missing']
+# A restored claim on a late-binding class waits for a node that no Pod will choose: the operator is told what to run.
+import importlib.util
+spec=importlib.util.spec_from_file_location('velero_runner',str(ROOT/'dist'/'velero-runner.py'));V=importlib.util.module_from_spec(spec);spec.loader.exec_module(V)
+def claim(name,cls,**o):
+    return {'metadata':{'namespace':'ch','name':name,'annotations':o.get('annotations',{})},'spec':{'storageClassName':cls,'selector':o.get('selector',{'matchLabels':{'velero.io/dynamic-pv-restore':'x'}}),**({'volumeName':o['volume']} if o.get('volume') else {})},'status':{'phase':o.get('phase','Pending')}}
+BIND={'late':'WaitForFirstConsumer','now':'Immediate'}
+hint=V.waiting_for_node([claim('a','late'),claim('b','late'),claim('k','now')],BIND,'tgt-velero')
+assert hint.startswith('Waiting for you: 2 claims use late, which binds only when a Pod uses the claim'),hint
+assert hint.endswith('kubectl --context tgt -n ch annotate pvc a b volume.kubernetes.io/selected-node=<node>'),hint
+# Nothing to say once a node is named, the claim is bound, the class binds at once, or the claim is not one Velero holds back.
+assert V.waiting_for_node([claim('a','late',annotations={'volume.kubernetes.io/selected-node':'n1'}),claim('b','late',phase='Bound',volume='pv'),claim('c','now'),claim('d','late',selector=None)],BIND,'tgt')==None
 print('velero runner ok')
