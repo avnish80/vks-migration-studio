@@ -33,6 +33,7 @@ if args[0]=='create':
     c[key][n+'/'+name]=o;c.setdefault('created',[]).append(kind+'/'+name)
     if kind=='Backup':
         o['status']={'phase':c.get('backupPhase','Completed'),'errors':0 if c.get('backupPhase','Completed')=='Completed' else 2}
+        if c.get('operationsFailed'):o['status'].update({'backupItemOperationsAttempted':3,'backupItemOperationsFailed':c['operationsFailed']})
         claims=[k for k in c['pvc'] if k.split('/')[0] in o['spec']['includedNamespaces']]
         for i,k in enumerate(claims[:c.get('uploads',len(claims))]):
             c.setdefault('datauploads',{})[n+'/du'+str(i)]={'metadata':{'name':'du'+str(i),'labels':{'velero.io/backup-name':name}},'status':{'phase':'Completed','progress':{'bytesDone':100,'totalBytes':100}}}
@@ -98,7 +99,11 @@ assert r['sourceLocation']=='main' and r['targetLocation']=='studio-source' and 
 r,after=run('move')
 assert r['status']=='Passed' and r['backup']==r['restore']=='studio-0123abcd-1' and r['uploadedBytes']==200,r
 b=after['src']['backups']['velero/studio-0123abcd-1']
-assert b['spec']=={'includedNamespaces':['shop','shop-db'],'includedResources':['persistentvolumeclaims','persistentvolumes'],'snapshotMoveData':True,'storageLocation':'main','ttl':'168h0m0s'},b['spec']
+WAIT='1440m0s'   # the move's default allowance, one day
+assert b['spec']=={'includedNamespaces':['shop','shop-db'],'includedResources':['persistentvolumeclaims','persistentvolumes'],'snapshotMoveData':True,'storageLocation':'main','ttl':'168h0m0s','itemOperationTimeout':WAIT,'csiSnapshotTimeout':WAIT},b['spec']
+# Velero's own wait for the uploads is set to the time the move is allowed, on the backup and the restore:
+# with the server default (one hour on some installations) a slow clone ends the backup while it still uploads.
+assert after['dst']['restores']['velero/studio-0123abcd-1']['spec']['itemOperationTimeout']==WAIT
 assert b['metadata']['annotations']=={'velero.io/csi-volumesnapshot-class_csi.vsphere.vmware.com':'vsc'},'the snapshot class is named on the backup, not labelled on the source'
 assert after['src']['created']==['Backup/studio-0123abcd-1'],'nothing else is created on the source'
 rs=after['dst']['restores']['velero/studio-0123abcd-1']['spec']
@@ -139,6 +144,9 @@ for bad in (req(claims=[]),req(name='Bad_Name'),req(target={**REQUEST['target'],
 # Failures after the backup began: nothing is restored unless the backup is complete and the target can see it.
 r,after=run('move',state=changed(src__backupPhase='PartiallyFailed'))
 refused(r,'ended as PartiallyFailed','Failed');assert 'restores' not in after['dst']
+# Uploads that Velero stopped waiting for are named as that, with what to do.
+r,after=run('move',state=changed(src__backupPhase='PartiallyFailed',src__operationsFailed=2))
+refused(r,'2 of 3 volume uploads did not finish within the time Velero waited','Failed');assert 'restores' not in after['dst']
 r,after=run('move',state=changed(src__uploads=1))
 refused(r,'only 1 of 2 volumes','Failed');assert 'restores' not in after['dst']
 r,after=run('move',state={**BASE,'sync':False})
