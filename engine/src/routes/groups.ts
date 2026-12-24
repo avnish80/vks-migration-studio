@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Config } from '../config.js';
 import type { Core } from '../core.js';
 import type { DB } from '../db/index.js';
+import { changeSync, DEFAULT_INTERVAL, startSync, syncView } from '../sync.js';
 import { getBlob } from '../blobs.js';
 import { record } from '../audit.js';
 import { CopyError, dataContext } from '../copy.js';
@@ -62,7 +63,7 @@ const fail = (reply: FastifyReply, e: unknown) => {
   throw e;
 };
 
-export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config, copyJobs: JobRunner, jobs: JobRunner): void {
+export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Config, copyJobs: JobRunner, jobs: JobRunner, groupJobs: JobRunner): void {
   const groups = core.modules.groups as GroupsCore;
   const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: MoverRow[] }; METHODS: Record<string, { strategy: string }> };
   // A saved decision names its method by strategy; the views use the method's key where there is one.
@@ -133,6 +134,8 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     for (const g of rows) pilots.set(g.id, await pilotMembers(db, g));
     const cutovers = new Map<string, Awaited<ReturnType<typeof cutoverView>>>();
     for (const g of rows) cutovers.set(g.id, await cutoverView(db, core, g));
+    const syncs = new Map<string, Awaited<ReturnType<typeof syncView>>>();
+    for (const g of rows) syncs.set(g.id, await syncView(db, g.id));
     const grouped = new Set(memberRows.map(m => m.resource_id));
     const applications = workloads.filter(w => w.state !== 'NotInLatestSnapshot' && effectivePlatform(w.platform, w.platform_override) === null);
     return {
@@ -168,7 +171,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
             byMethod: count(methodOf), copies: count(v => copyState.get(v.id) ?? 'No copy'),
             items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyState.get(v.id) ?? null })),
           },
-          cutover: cutovers.get(g.id) ?? null,
+          cutover: cutovers.get(g.id) ?? null, sync: syncs.get(g.id) ?? null,
           logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
             const cluster = clusters[side];
             const context = cluster ? dataContext(cluster, ns) : null;
@@ -253,6 +256,27 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     return prepareGroupCopies(db, core, g, { nonRoot: b.nonRoot ?? false, relaxPodSecurity: b.relaxPodSecurity ?? false, strategy: b.strategy ?? 'loadbalancer' });
   });
 
+  /** Keep the group's direct-copy volumes in sync until the switch: prepares what is missing, then repeats the copy on a schedule. */
+  const interval = { type: 'integer', minimum: 5, maximum: 1440 } as const;
+  app.post<{ Params: { gid: string }; Body: { intervalMinutes?: number; nonRoot?: boolean; relaxPodSecurity?: boolean; strategy?: 'loadbalancer' | 'nodeport' } }>('/api/groups/:gid/sync', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { intervalMinutes: interval, nonRoot: { type: 'boolean' }, relaxPodSecurity: { type: 'boolean' }, strategy: { type: 'string', enum: ['loadbalancer', 'nodeport'] } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    const b = request.body ?? {};
+    if (b.nonRoot && b.relaxPodSecurity) return reply.code(400).send({ error: 'BadRequest', message: 'Choose either to run without root or to relax Pod Security, not both.' });
+    try { await startSync(db, core, config, g, b.intervalMinutes ?? DEFAULT_INTERVAL, { nonRoot: b.nonRoot ?? false, relaxPodSecurity: b.relaxPodSecurity ?? false, strategy: b.strategy ?? 'loadbalancer' }); return reply.code(201).send(await syncView(db, g.id)); }
+    catch (e) { return fail(reply, e); }
+  });
+  for (const what of ['pause', 'resume', 'stop'] as const) {
+    app.post<{ Params: { gid: string }; Body: { intervalMinutes?: number } }>(`/api/groups/:gid/sync/${what}`, {
+      schema: { body: { type: 'object', additionalProperties: false, properties: what === 'resume' ? { intervalMinutes: interval } : {} } },
+    }, async (request, reply) => {
+      const g = await group(request.params.gid); if (!g) return noGroup(reply);
+      try { await changeSync(db, g, what, request.body?.intervalMinutes); return { sync: await syncView(db, g.id) }; }
+      catch (e) { return fail(reply, e); }
+    });
+  }
+
   /** First copy, applications running, for every prepared copy of the group. */
   app.post<{ Params: { gid: string } }>('/api/groups/:gid/copies/seed', async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
@@ -264,7 +288,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, writersStopped: { type: 'boolean' } } } },
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
-    try { return reply.code(202).send({ id: await requestGroupFinal(db, copyJobs, g, request.body ?? {}) }); }
+    try { return reply.code(202).send({ id: await requestGroupFinal(db, groupJobs, g, request.body ?? {}) }); }
     catch (e) { return fail(reply, e); }
   });
 
@@ -290,7 +314,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
   for (const step of ['capture', 'frozen', 'bringup', 'check'] as const) {
     app.post<{ Params: { gid: string } }>(`/api/groups/:gid/cutover/${step}`, async (request, reply) => {
       const g = await group(request.params.gid); if (!g) return noGroup(reply);
-      try { return reply.code(202).send({ id: await requestCutoverStep(db, core, config, copyJobs, g, step as CutoverStep) }); }
+      try { return reply.code(202).send({ id: await requestCutoverStep(db, core, config, groupJobs, g, step as CutoverStep) }); }
       catch (e) { return fail(reply, e); }
     });
   }
@@ -315,6 +339,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     await db.transaction().execute(async trx => {
       await trx.deleteFrom('group_actions').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('cutovers').where('group_id', '=', g.id).execute();
+      await trx.deleteFrom('group_syncs').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('group_members').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('groups').where('id', '=', g.id).execute();
     });
@@ -339,22 +364,24 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     };
     const source = await latest('source');
     const compare = (core.modules.datamover as unknown as { compare: (rows: unknown[], options: unknown) => Record<string, unknown> }).compare;
-    if (!source) return { ...compare([], {}), vcenter, decided: {}, targetClasses: [], decidedClasses: [] };
+    if (!source) return { ...compare([], {}), vcenter, decided: {}, targetClasses: [], decidedClasses: [], workloads: [] };
     const mine = new Set((await groupClaims(db, core, g)).map(c => c.id));
     const rows = mover.recommend(source, await latest('target'), { copyMiBps, vcenter }).rows.filter(r => mine.has(r.id));
-    const decided: Record<string, number> = {}, classes = new Set<string>();
+    const decided: Record<string, number> = {}, classes = new Set<string>(), chosen = new Map<string, string>();
     for (const d of await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', g.project_id).execute()) {
       if (!mine.has(d.claim_id)) continue;
       let strategy: unknown;
       try { const parsed = JSON.parse(d.decision) as { strategy?: unknown; targetClass?: unknown }; strategy = parsed.strategy; if (typeof parsed.targetClass === 'string' && parsed.targetClass) classes.add(parsed.targetClass); } catch { strategy = undefined; }
       const method = typeof strategy === 'string' ? methodOfStrategy.get(strategy) : undefined;
-      if (method) decided[method] = (decided[method] ?? 0) + 1;
+      if (method) { decided[method] = (decided[method] ?? 0) + 1; chosen.set(d.claim_id, method); }
     }
     const target = await latest('target');
     const targetClasses = ((target as { items?: { kind?: string; metadata?: { name?: string; annotations?: Record<string, string> } }[] } | null)?.items ?? [])
       .filter(r => r.kind === 'StorageClass' && r.metadata?.name)
       .map(r => ({ name: r.metadata?.name ?? '', default: r.metadata?.annotations?.['storageclass.kubernetes.io/is-default-class'] === 'true' }));
-    return { ...compare(rows, { copyMiBps, parallel: config.copyParallel }), vcenter, decided, targetClasses, decidedClasses: [...classes].sort() };
+    const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', g.id).orderBy('resource_id').execute()).map(m => m.resource_id);
+    const plan = (core.modules.datamover as unknown as { workloadPlan: (rows: unknown[], workloads: string[]) => unknown[] }).workloadPlan(rows.map(r => ({ ...r, chosen: chosen.get(r.id) ?? null })), members);
+    return { ...compare(rows, { copyMiBps, parallel: config.copyParallel }), vcenter, decided, targetClasses, decidedClasses: [...classes].sort(), workloads: plan };
   });
 
   /**
@@ -367,6 +394,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
     if (await db.selectFrom('group_actions').select('id').where('group_id', '=', g.id).where('state', '=', 'Running').executeTakeFirst()) return reply.code(409).send({ error: 'Conflict', message: 'An action for this group is still running. Decide the method when it has finished.' });
+    if (await db.selectFrom('group_syncs').select('group_id').where('group_id', '=', g.id).executeTakeFirst()) return reply.code(409).send({ error: 'Conflict', message: 'This group is kept in sync. Stop the sync before deciding its method again.' });
     const inventory = await sourceInventory(g.project_id);
     const claims = inventory ? await groupClaims(db, core, g) : [];
     if (!inventory || !claims.length) return reply.code(409).send({ error: 'Conflict', message: 'This group has no volumes in the latest source inventory.' });

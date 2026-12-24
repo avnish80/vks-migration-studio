@@ -24,8 +24,10 @@ import { effectivePlatform } from './platform.js';
  *   check     every workload ready on the target, every claim Bound; where traffic can now go
  *   complete  the operator switched traffic and says so
  *
- * The engine never stops, scales or deletes anything on the source, and never switches traffic. A
- * group is cut over as whole namespaces: Velero works by namespace.
+ * The engine never stops, scales or deletes anything on the source, and never switches traffic. When
+ * Velero brings the target up, the group must cover its whole namespaces: Velero works by namespace.
+ * When you deploy the target yourself it may be part of them; then only its own Pods, workloads and
+ * claims are looked at, and no claim may be shared with a workload outside the group.
  */
 
 export type CutoverSource = 'velero' | 'gitops' | 'manual';
@@ -55,8 +57,8 @@ async function clusters(db: DB, projectId: string) {
   return { source: { context: source.context_name, uid: source.observed_uid }, target: { context: target.context_name, uid: target.observed_uid } };
 }
 
-/** The group's namespaces, workloads and claims; refuses a group that does not cover its namespaces. */
-async function scope(db: DB, core: Core, group: Group) {
+/** The group's namespaces, workloads and claims, and whether it is only part of its namespaces (refused when Velero brings the target up). */
+async function scope(db: DB, core: Core, group: Group, source: CutoverSource) {
   const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).execute()).map(m => m.resource_id);
   if (!members.length) throw new CopyError(409, 'This group has no workloads.');
   const workloads = members.map(m => { const [namespace, kind, ...name] = m.split('/'); return { namespace: namespace ?? '', kind: kind ?? '', name: name.join('/') }; });
@@ -66,11 +68,13 @@ async function scope(db: DB, core: Core, group: Group) {
   const all = await db.selectFrom('workloads').select(['resource_id', 'namespace', 'platform', 'platform_override']).where('project_id', '=', group.project_id).where('namespace', 'in', namespaces).execute();
   const inGroup = new Set(members);
   const outside = all.filter(w => effectivePlatform(w.platform, w.platform_override) === null && !inGroup.has(w.resource_id)).map(w => w.resource_id).sort();
-  if (outside.length) throw new CopyError(409, `A cutover moves whole namespaces, and ${namespaces.join(', ')} ${namespaces.length > 1 ? 'have' : 'has'} workloads that are not in this group: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ` and ${outside.length - 5} more` : ''}. Add them to the group first.`);
+  if (outside.length && source === 'velero') throw new CopyError(409, `Velero restores whole namespaces, and ${namespaces.join(', ')} ${namespaces.length > 1 ? 'have' : 'has'} workloads that are not in this group: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ` and ${outside.length - 5} more` : ''}. Add them to the group, or begin the cutover with GitOps or your own deployment: then a part of a namespace can be cut over.`);
   const absent = members.filter(m => !all.some(w => w.resource_id === m));
   if (absent.length) throw new CopyError(409, `These workloads of the group are not in the latest source inventory: ${absent.slice(0, 5).join(', ')}. Collect the source again and review the group.`);
   const claims = await groupClaims(db, core, group);
-  return { namespaces, workloads, claims };
+  const shared = claims.flatMap(c => c.consumers.filter(u => !inGroup.has(u) && KINDS.includes(u.split('/')[1] ?? '')).map(u => `${c.namespace}/${c.name} (${u})`));
+  if (shared.length) throw new CopyError(409, `These claims are also used by workloads outside this group: ${shared.slice(0, 3).join(', ')}. A volume moves with everything that uses it: add those workloads to the group first.`);
+  return { namespaces, workloads, claims, partial: outside.length > 0 };
 }
 
 export interface Manager { by: 'operator' | 'flux' | 'argocd'; kind: string; name: string; namespace: string | null }
@@ -89,7 +93,7 @@ const SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  * HelmRelease is suspended, and what an operator runs is listed after everything else, so that an
  * operator that is itself in the group is already stopped.
  */
-export function stopCommands(context: string, members: string[], managed: Record<string, Manager>, namespaces: string[]): string[] {
+export function stopCommands(context: string, members: string[], managed: Record<string, Manager>, namespaces: string[], partial = false): string[] {
   const parts = members.map(id => { const [ns = '', kind = '', ...name] = id.split('/'); return { id, ns, kind, name: name.join('/') }; }).filter(w => w.kind === 'Deployment' || w.kind === 'StatefulSet');
   if (!parts.length) return [];
   const scale = (w: { ns: string; kind: string; name: string }) => `kubectl --context ${context} -n ${w.ns} scale ${w.kind.toLowerCase()}/${w.name} --replicas=0`;
@@ -105,7 +109,7 @@ export function stopCommands(context: string, members: string[], managed: Record
   out.push(...parts.filter(w => managed[w.id]?.by !== 'operator').map(scale));
   const owners = [...new Set(owned.map(w => `${managed[w.id]!.kind}/${managed[w.id]!.name}`))].sort();
   if (owned.length) out.push(`# ${owners.join(', ')}: an operator runs the workloads below and starts them again while it runs. Stop that operator first (it is stopped above if it is in this group), then:`, ...owned.map(scale));
-  out.push(...namespaces.map(ns => `kubectl --context ${context} -n ${ns} get pods --watch   # until none is left`));
+  out.push(...namespaces.map(ns => `kubectl --context ${context} -n ${ns} get pods --watch   # until ${partial ? 'the Pods of these workloads are gone' : 'none is left'}`));
   return out;
 }
 
@@ -123,7 +127,7 @@ async function dataMoved(db: DB, projectId: string, claims: { id: string }[]) {
 /** Begins a cutover for the group. One can be open per group. */
 export async function startCutover(db: DB, core: Core, group: Group, source: CutoverSource): Promise<string> {
   if (await open(db, group.id)) throw new CopyError(409, 'This group already has a cutover in progress.');
-  await scope(db, core, group);
+  await scope(db, core, group, source);
   await clusters(db, group.project_id);
   // A pilot left on the target has the same names as the objects the cutover brings up there.
   const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).execute()).map(m => m.resource_id);
@@ -163,13 +167,13 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
   const row = await open(db, group.id) ?? await db.selectFrom('cutovers').selectAll().where('group_id', '=', group.id).orderBy('created_at', 'desc').limit(1).executeTakeFirst() as Row | undefined;
   if (!row) return null;
   const f = facts(row), source = row.source as CutoverSource, isOpen = row.state === 'Open';
-  let claims: { id: string }[] = [], namespaces: string[] = [], scopeProblem: string | null = null;
-  try { const s = await scope(db, core, group); claims = s.claims; namespaces = s.namespaces; } catch (e) { scopeProblem = e instanceof CopyError ? e.message : 'The group could not be read.'; }
+  let claims: { id: string }[] = [], namespaces: string[] = [], partial = false, scopeProblem: string | null = null;
+  try { const s = await scope(db, core, group, source); claims = s.claims; namespaces = s.namespaces; partial = s.partial; } catch (e) { scopeProblem = e instanceof CopyError ? e.message : 'The group could not be read.'; }
   const data = await dataMoved(db, group.project_id, claims);
   const step = (key: StepKey, done: boolean, blocked: string | null, detail: string | null, at?: string) => ({ key: key as StepKey, title: TITLES[key] as string, status: done ? 'done' : !isOpen ? 'blocked' : blocked ? 'blocked' : 'ready', blocked: done || !isOpen ? null : blocked, detail, at: at ?? null });
   const steps = [
     ...(source === 'velero' ? [step('capture', !!f.capture, gate('capture', source, f, data), f.capture ? `Backup ${f.capture.backup}${f.capture.items != null ? `, ${f.capture.items} objects` : ''}` : 'One Velero backup of the namespaces\' objects, without volume data, taken while the application runs.', f.capture?.at)] : []),
-    step('frozen', !!f.frozen, gate('frozen', source, f, data), f.frozen ? 'No Pod ran in the group\'s namespaces on the source.' : 'You stop the application on the source; the engine checks that no Pod runs there.', f.frozen?.at),
+    step('frozen', !!f.frozen, gate('frozen', source, f, data), f.frozen ? (partial ? 'None of the group\'s Pods ran on the source.' : 'No Pod ran in the group\'s namespaces on the source.') : partial ? 'You stop the group\'s workloads on the source; the engine checks that none of their Pods runs and that nothing uses the group\'s claims. Other workloads in the namespace may keep running.' : 'You stop the application on the source; the engine checks that no Pod runs there.', f.frozen?.at),
     { key: 'data' as StepKey, title: TITLES.data as string, status: !data.needed ? 'not-needed' : data.done ? 'done' : 'blocked', blocked: data.done ? null : 'Stop the application and check that it is stopped; then the volumes are moved from here.', detail: data.needed ? `${data.moved} of ${claims.length} volumes moved` : 'This group has no volumes.', at: null },
     step('bringup', !!f.bringup, gate(source === 'velero' ? 'bringup' : 'deployed', source, f, data), f.bringup ? (f.bringup.restore ? `Restore ${f.bringup.restore}${f.bringup.warnings ? `, ${f.bringup.warnings} warnings` : ''}` : 'You deployed the application on the target.') : source === 'velero' ? 'One Velero restore of the captured objects. Nothing that exists on the target is overwritten.' : source === 'gitops' ? 'You sync the application to the target with your GitOps tool, then say so here.' : 'You deploy the application on the target, then say so here.', f.bringup?.at),
     step('check', !!f.check && !!f.bringup && f.check.at >= f.bringup.at, gate('check', source, f, data), f.check ? `${f.check.workloads} workload${f.check.workloads === 1 ? '' : 's'} ready${f.check.claims ? `, ${f.check.claims} claim${f.check.claims === 1 ? '' : 's'} Bound` : ''}` : 'Every workload ready on the target and every claim Bound.', f.check?.at),
@@ -185,7 +189,7 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
     try {
       const c = await clusters(db, group.project_id);
       const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).orderBy('resource_id').execute()).map(m => m.resource_id);
-      stop = stopCommands(c.source.context, members, managed, namespaces);
+      stop = stopCommands(c.source.context, members, managed, namespaces, partial);
     } catch { stop = []; }
   }
   const restores = f.restores ?? [];
@@ -199,7 +203,7 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
       ];
     } catch { rollback = []; }
   }
-  return { id: row.id, state: row.state, source, startedAt: row.created_at, closedAt: row.closed_at, problem: isOpen ? scopeProblem : null, steps, addresses: f.check?.addresses ?? [], rollback, stop,
+  return { id: row.id, state: row.state, source, startedAt: row.created_at, closedAt: row.closed_at, problem: isOpen ? scopeProblem : null, steps, addresses: f.check?.addresses ?? [], rollback, stop, partial,
     managed: Object.entries(managed).map(([resource, m]) => ({ resource, ...m })).sort((a, b) => a.resource.localeCompare(b.resource)),
     next: isOpen ? steps.find(s => s.status === 'ready')?.key ?? null : null };
 }
@@ -213,7 +217,7 @@ export async function requestCutoverStep(db: DB, core: Core, config: Config, job
   const row = await open(db, group.id);
   if (!row) throw new CopyError(409, 'Begin a cutover for this group first.');
   await busy(db, group.id);
-  const s = await scope(db, core, group);
+  const s = await scope(db, core, group, row.source as CutoverSource);
   const blocked = gate(step, row.source as CutoverSource, facts(row), await dataMoved(db, group.project_id, s.claims));
   if (blocked) throw new CopyError(409, blocked);
   await clusters(db, group.project_id);
@@ -233,7 +237,7 @@ export async function confirmCutover(db: DB, core: Core, group: Group, what: 'de
   const f = facts(row), now = new Date().toISOString(), source = row.source as CutoverSource;
   const close = async (state: string) => { await db.updateTable('cutovers').set({ state, closed_at: now, updated_at: now }).where('id', '=', row.id).execute(); await record(db, `group.cutover.${state === 'Completed' ? 'completed' : state === 'RolledBack' ? 'rolled-back' : 'abandoned'}`, `project/${group.project_id}`, { group: group.id, name: group.name, cutover: row.id }); };
   if (what === 'deployed' || what === 'complete') {
-    const s = await scope(db, core, group);
+    const s = await scope(db, core, group, source);
     const blocked = gate(what, source, f, await dataMoved(db, group.project_id, s.claims));
     if (blocked) throw new CopyError(409, blocked);
   }
@@ -265,7 +269,7 @@ export function groupCutoverHandler(db: DB, core: Core, config: Config, options:
       try {
         const row = await db.selectFrom('cutovers').selectAll().where('id', '=', cutoverId).where('state', '=', 'Open').executeTakeFirst() as Row | undefined;
         if (!row) throw new CopyError(409, 'The cutover is no longer open.');
-        const s = await scope(db, core, group), cl = await clusters(db, group.project_id), f = facts(row);
+        const s = await scope(db, core, group, row.source as CutoverSource), cl = await clusters(db, group.project_id), f = facts(row);
         const base = step === 'capture' ? `studio-cut-${group.id.replace(/-/g, '').slice(0, 8)}-${row.id.replace(/-/g, '').slice(0, 4)}-${(f.captures ?? 0) + 1}` : f.capture?.base ?? `studio-cut-${group.id.replace(/-/g, '').slice(0, 8)}`;
         const attempt = (f.bringups ?? 0) + 1;
         // The attempt is counted before the runner starts, so a name is never used twice even if the engine stops.
@@ -279,7 +283,7 @@ export function groupCutoverHandler(db: DB, core: Core, config: Config, options:
           kind: 'CutoverRequest', cutoverId: row.id, name: base, attempt, timeoutSeconds,
           source: { context: veleroContext(cl.source.context), clusterUid: cl.source.uid, veleroNamespace: config.veleroNamespace, ...(config.veleroSourceLocation ? { backupLocation: config.veleroSourceLocation } : {}) },
           target: { context: veleroContext(cl.target.context), clusterUid: cl.target.uid, veleroNamespace: config.veleroNamespace },
-          namespaces: s.namespaces, workloads: s.workloads, claims: s.claims.map(c => ({ namespace: c.namespace, name: c.name })),
+          ...(s.partial ? { partial: true } : {}), namespaces: s.namespaces, workloads: s.workloads, claims: s.claims.map(c => ({ namespace: c.namespace, name: c.name })),
         }), { mode: 0o600 });
         let shown = '', saving: Promise<unknown> = Promise.resolve();
         const follow = setInterval(() => {
@@ -304,7 +308,7 @@ export function groupCutoverHandler(db: DB, core: Core, config: Config, options:
           if (step === 'check') delete latest.check;
         }
         await saveFacts(db, row, latest);
-        const done: Record<CutoverStep, string> = { capture: `The objects were captured in backup ${receipt?.backup ?? ''}.`, frozen: 'The application is stopped on the source: no Pod runs in the group\'s namespaces.', bringup: `The objects were restored on the target by ${receipt?.restore ?? ''}.`, check: 'The target is ready.' };
+        const done: Record<CutoverStep, string> = { capture: `The objects were captured in backup ${receipt?.backup ?? ''}.`, frozen: `The application is stopped on the source: ${s.partial ? 'none of the group\'s Pods runs' : 'no Pod runs in the group\'s namespaces'}.`, bringup: `The objects were restored on the target by ${receipt?.restore ?? ''}.`, check: 'The target is ready.' };
         const note = passed ? done[step] : receipt ? receipt.reason ?? 'The step did not pass.' : 'The step stopped without a result. A backup or restore it started may still be running in Velero.';
         await finish(passed ? 'Done' : receipt?.status === 'Refused' ? 'Refused' : 'Failed', note);
         if (!passed) throw new JobFailure(note);

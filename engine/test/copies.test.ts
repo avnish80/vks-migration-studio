@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type { DB } from '../src/db/index.js';
 import type { JobRunner } from '../src/jobs.js';
+import type { Config } from '../src/config.js';
 import { recoverCopies } from '../src/copy.js';
+import { MAX_FAILURES, passState, syncTick } from '../src/sync.js';
 import { auth, makeApp } from './helpers.js';
 
 const FAKE_KUBECTL = path.resolve('test/fixtures/fake-kubectl.cjs');
 const FAKE_PYTHON = path.resolve('test/fixtures/fake-python.cjs');
-let app: FastifyInstance; let db: DB; let copyJobs: JobRunner; let dir: string; let saved: NodeJS.ProcessEnv;
+let app: FastifyInstance; let db: DB; let copyJobs: JobRunner; let config: Config; let dir: string; let saved: NodeJS.ProcessEnv;
 
 beforeEach(() => {
   saved = { ...process.env };
@@ -39,7 +41,7 @@ const source = { kind: 'List', items: [
 const target = { kind: 'List', items: [{ apiVersion: 'storage.k8s.io/v1', kind: 'StorageClass', metadata: { name: 'vsan' }, provisioner: 'csi.vsphere.vmware.com' }] };
 
 async function project(options: { decide?: boolean; clusters?: boolean } = {}) {
-  ({ app, db, copyJobs } = await makeApp());
+  ({ app, db, copyJobs, config } = await makeApp());
   const pid = (await call('POST', '/api/projects', { name: 'data' })).json().id;
   if (options.clusters !== false) {
     const src = (await call('POST', '/api/clusters', { contextName: 'lab-source', role: 'source' })).json().id;
@@ -398,6 +400,129 @@ describe('volume copies', () => {
     last = await action();
     expect(last).toMatchObject({ state: 'Failed' });
     expect(last.items[0]).toMatchObject({ outcome: 'failed', message: 'Not restored on the target.' });
+  });
+
+  it('keeps a group in sync: a pass when it is due, never once the application is stopped, and the final copy ends it', async () => {
+    const pid = await project();
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] })).json().id;
+    const view = async () => (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    const action = async () => { for (let i = 0; i < 200; i++) { const a = (await view()).lastAction; if (a.state !== 'Running') return a; await new Promise(r => setTimeout(r, 25)); } throw new Error('action did not finish'); };
+    const later = (minutes: number) => Date.now() + minutes * 60_000;
+    expect((await view()).sync).toBeNull();
+    expect((await call('POST', `/api/groups/${gid}/sync/pause`, {})).statusCode).toBe(409);
+    expect((await call('POST', `/api/groups/${gid}/sync`, { intervalMinutes: 1 })).statusCode).toBe(400);
+    expect((await call('POST', `/api/groups/${gid}/sync`, { nonRoot: true, relaxPodSecurity: true })).statusCode).toBe(400);
+    // A missing login is said before anything is prepared.
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));
+    const refused = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().message).toContain('scripts/data-kubeconfig.sh lab-target app target --allow-pod-security');
+    expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app']));
+
+    const on = await call('POST', `/api/groups/${gid}/sync`, { intervalMinutes: 15, relaxPodSecurity: true });
+    expect(on.statusCode, on.body).toBe(201);
+    expect(on.json()).toMatchObject({ state: 'On', intervalMinutes: 15, held: null, asOf: null, volumes: [{ claimId: CLAIM, copy: 'Ready', failures: 0, stuck: false }] });
+    expect((await call('POST', `/api/groups/${gid}/sync`, {})).statusCode).toBe(409);
+    expect((await call('POST', `/api/groups/${gid}/method`, { method: 'velero-kopia' })).json().message).toContain('Stop the sync');
+    const copyId = (await call('GET', `/api/projects/${pid}/copies`)).json().items[0].id;
+
+    // The first pass is due at once; the next one only after the interval. A pass mirrors the source.
+    expect(await syncTick(db, config, copyJobs)).toBe(1);
+    expect((await settled(copyId)).state).toBe('Seeded');
+    expect(lastRequest()).toMatchObject({ phase: 'seed', mirror: true, relaxPodSecurity: true });
+    expect(await syncTick(db, config, copyJobs)).toBe(0);
+    let s = (await view()).sync;
+    expect(s.asOf).toBeTruthy();
+    expect(s.volumes[0]).toMatchObject({ copy: 'Seeded', seconds: 1.5, failures: 0, problem: null });
+    expect((await view()).lastAction).toMatchObject({ kind: 'sync', state: 'Done' });
+    expect(await syncTick(db, config, copyJobs, later(14))).toBe(0);
+    expect(await syncTick(db, config, copyJobs, later(16))).toBe(1);
+    await settled(copyId);
+    // Routine passes do not fill the audit log; a copy started by hand is not a mirror.
+    const actions = async () => (await call('GET', '/api/audit?limit=200')).json().items.map((a: { action: string }) => a.action);
+    expect((await actions()).filter((a: string) => a.startsWith('copy.seed') || a === 'job.copy.succeeded')).toEqual([]);
+    await call('POST', `/api/copies/${copyId}/seed`, {}); await settled(copyId);
+    expect(lastRequest().mirror).toBeUndefined();
+
+    // Paused, nothing starts; resuming asks for a pass now.
+    await call('POST', `/api/groups/${gid}/sync/pause`, {});
+    expect(await syncTick(db, config, copyJobs, later(600))).toBe(0);
+    await call('POST', `/api/groups/${gid}/sync/resume`, { intervalMinutes: 30 });
+    expect((await view()).sync).toMatchObject({ state: 'On', intervalMinutes: 30 });
+    expect(await syncTick(db, config, copyJobs, later(0.01))).toBe(1);
+    await settled(copyId);
+
+    // A login that goes away pauses the sync with the reason instead of failing forever.
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));
+    expect(await syncTick(db, config, copyJobs, later(60))).toBe(0);
+    s = (await view()).sync;
+    expect(s.state).toBe('Paused');
+    expect(s.note).toContain('scripts/data-kubeconfig.sh lab-target app target');
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app', 'lab-source-velero', 'lab-target-velero']));
+    await call('POST', `/api/groups/${gid}/sync/resume`, {});
+
+    // A cutover may begin while it syncs; once the application is checked as stopped no pass starts.
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'manual' })).statusCode).toBe(201);
+    expect((await view()).sync.held).toBeNull();
+    await call('POST', `/api/groups/${gid}/cutover/frozen`);
+    expect((await action()).state).toBe('Done');
+    expect(await syncTick(db, config, copyJobs, later(600))).toBe(0);
+    expect((await view()).sync.held).toContain('stopped on the source');
+    expect((await call('POST', `/api/groups/${gid}/sync/resume`, {})).statusCode).toBe(409);
+    await call('POST', `/api/groups/${gid}/copies/final`, { confirmGroup: 'shop', writersStopped: true });
+    expect((await action()).state).toBe('Done');
+    expect((await settled(copyId)).state).toBe('Copied');
+    expect(lastRequest()).toMatchObject({ phase: 'final' });
+    expect(lastRequest().mirror).toBeUndefined();
+    expect((await view()).sync).toMatchObject({ held: 'Every volume has had its final copy.', volumes: [{ copy: 'Copied' }] });
+    expect(await syncTick(db, config, copyJobs, later(6000))).toBe(0);
+    // After the switch the target has data of its own: a sync can never be started over it.
+    await call('POST', `/api/groups/${gid}/cutover/deployed`, { confirmGroup: 'shop' });
+    await call('POST', `/api/groups/${gid}/cutover/check`);
+    expect((await action()).state).toBe('Done');
+    expect((await call('POST', `/api/groups/${gid}/cutover/complete`, { confirmGroup: 'shop', trafficSwitched: true })).statusCode).toBe(200);
+    await call('POST', `/api/groups/${gid}/sync/stop`, {});
+    expect((await view()).sync).toBeNull();
+    const again = await call('POST', `/api/groups/${gid}/sync`, {});
+    expect(again.statusCode).toBe(409);
+    expect(again.json().message).toContain('was cut over');
+  });
+
+  it('waits longer after each failed pass and stops trying after several', () => {
+    const t = (m: number) => new Date(Date.parse('2026-12-24T00:00:00Z') + m * 60_000).toISOString();
+    const pass = (status: string, m: number, seconds = 60) => ({ copy_id: 'c', status, started_at: t(m), finished_at: t(m + seconds / 60), receipt: JSON.stringify({ seconds }) });
+    expect(passState([], 15, t(0))).toMatchObject({ asOf: null, failures: 0, stuck: false, nextAt: Date.parse(t(0)) });
+    expect(passState([pass('Passed', 10)], 15, t(0))).toMatchObject({ asOf: t(10), seconds: 60, failures: 0, nextAt: Date.parse(t(25)) });
+    // A pass longer than the interval is followed by a pause of a minute, not by the next pass at once.
+    expect(passState([pass('Passed', 10, 3600)], 15, t(0)).nextAt).toBe(Date.parse(t(71)));
+    expect(passState([pass('Refused', 60), pass('Failed', 30), pass('Passed', 10)], 15, t(0))).toMatchObject({ asOf: t(10), failures: 2, stuck: false, nextAt: Date.parse(t(120)) });
+    const bad = Array.from({ length: MAX_FAILURES }, (_, i) => pass('Failed', 100 - i));
+    expect(passState([...bad, pass('Passed', 10)], 15, t(0))).toMatchObject({ asOf: t(10), failures: MAX_FAILURES, stuck: true, nextAt: null });
+    // Resuming forgets the failures but not how old the target is.
+    expect(passState([...bad, pass('Passed', 10)], 15, t(200))).toMatchObject({ asOf: t(10), failures: 0, stuck: false, nextAt: Date.parse(t(200)) });
+  });
+
+  it('cuts over a part of a namespace when the operator deploys the target, but not a shared volume', async () => {
+    const pid = await project();
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-velero', 'lab-target-velero']));
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'web', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] })).json().id;
+    const view = async () => (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    const velero = await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' });
+    expect(velero.statusCode).toBe(409);
+    expect(velero.json().message).toContain('Velero restores whole namespaces');
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' })).statusCode).toBe(201);
+    expect((await view()).cutover).toMatchObject({ partial: true, problem: null, stop: ['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app get pods --watch   # until the Pods of these workloads are gone'] });
+    await call('POST', `/api/groups/${gid}/cutover/frozen`);
+    for (let i = 0; i < 200 && (await view()).lastAction.state === 'Running'; i++) await new Promise(r => setTimeout(r, 25));
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'cutover-frozen-request.json'), 'utf8'))).toMatchObject({ partial: true, workloads: [{ kind: 'Deployment', name: 'web' }], claims: [{ name: 'uploads' }] });
+    await call('POST', `/api/groups/${gid}/cutover/abandon`, { confirmGroup: 'web' });
+    // A second workload that mounts the same claim has to move with it.
+    const web = source.items.find(i => i.kind === 'Deployment')!;
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: { ...source, items: [...source.items, { ...web, metadata: { name: 'reader', namespace: 'app' } }] } });
+    const shared = await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' });
+    expect(shared.statusCode).toBe(409);
+    expect(shared.json().message).toContain('app/uploads (app/Deployment/reader)');
   });
 
   it('refuses to start without both data logins and says how to create them', async () => {

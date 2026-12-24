@@ -14,11 +14,11 @@ import { JobFailure, type JobHandler, type JobRunner } from './jobs.js';
  */
 
 export interface ActionItem { claimId: string; namespace: string; claim: string; outcome: 'created' | 'started' | 'skipped' | 'refused' | 'ready' | 'planned' | 'blocked' | 'restored' | 'failed'; message: string | null }
-export type ActionKind = 'prepare' | 'seed' | 'final' | 'pilot-plan' | 'pilot-validate' | 'pilot-deploy' | 'pilot-inspect' | 'pilot-cleanup' | 'velero' | 'cutover-capture' | 'cutover-frozen' | 'cutover-bringup' | 'cutover-check';
+export type ActionKind = 'sync' | 'prepare' | 'seed' | 'final' | 'pilot-plan' | 'pilot-validate' | 'pilot-deploy' | 'pilot-inspect' | 'pilot-cleanup' | 'velero' | 'cutover-capture' | 'cutover-frozen' | 'cutover-bringup' | 'cutover-check';
 const OPEN_RESTING = ['Ready', 'Seeded', 'SeedFailed', 'FinalFailed'];
 const message = (e: unknown) => e instanceof CopyError ? e.message : 'The request failed.';
 
-interface Claim { id: string; namespace: string; name: string }
+interface Claim { id: string; namespace: string; name: string; /** Every workload that uses the claim, by resource id, in the group or not. */ consumers: string[] }
 /** The PersistentVolumeClaims used by the group's workloads, from the latest source inventory. */
 export async function groupClaims(db: DB, core: Core, group: { id: string; project_id: string }): Promise<Claim[]> {
   const s = await db.selectFrom('snapshots').select('blob_hash').where('project_id', '=', group.project_id).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
@@ -27,7 +27,7 @@ export async function groupClaims(db: DB, core: Core, group: { id: string; proje
   const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: { id: string; kind: string; namespace: string; name: string; consumers: string[] }[] } };
   return mover.recommend(await getBlob(db, s.blob_hash), null, {}).rows
     .filter(r => r.kind === 'PersistentVolumeClaim' && r.consumers.some(c => members.has(c) || members.has(`${r.namespace}/${c}`)))
-    .map(r => ({ id: r.id, namespace: r.namespace, name: r.name }));
+    .map(r => ({ id: r.id, namespace: r.namespace, name: r.name, consumers: r.consumers.map(c => c.split('/').length > 2 ? c : `${r.namespace}/${c}`) }));
 }
 
 async function openCopies(db: DB, projectId: string, claims: Claim[]) {
@@ -104,7 +104,7 @@ export function groupFinalHandler(db: DB, core: Core, config: Config, runner: ()
         const base = { claimId: c.id, namespace: c.namespace, claim: c.name }, copy = open.get(c.id);
         // Claims without a prepared copy use another method, or are not planned yet: they are listed, not copied.
         if (!copy) { items.push({ ...base, outcome: 'skipped', message: 'No copy prepared for this claim.' }); continue; }
-        if (!OPEN_RESTING.includes(copy.state)) { refused = true; items.push({ ...base, outcome: 'refused', message: 'A copy of this claim is still running.' }); continue; }
+        if (!OPEN_RESTING.includes(copy.state)) { refused = true; items.push({ ...base, outcome: 'refused', message: 'A copy of this claim is still running. Wait until it has finished, then run the final copy again.' }); continue; }
         await progress(`Checking ${c.namespace}/${c.name}`);
         const check = await preflightCopy(db, config, copy.id, 'final');
         if (check.ok) { ready.push({ claim: c, copyId: copy.id }); items.push({ ...base, outcome: 'ready', message: null }); }

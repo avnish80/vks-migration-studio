@@ -5,7 +5,7 @@ import { record } from './audit.js';
 
 export type JobState = 'Queued' | 'Running' | 'Succeeded' | 'Failed' | 'Paused';
 export interface JobContext { id: string; payload: any; progress: (message: string) => Promise<void>; /** True once the engine is shutting down: long waits should end early. */ stopping: () => boolean }
-export interface JobHandler { run: (ctx: JobContext) => Promise<unknown>; /** Safe to run again after a crash (read-only work). */ retryable: boolean; maxAttempts?: number }
+export interface JobHandler { run: (ctx: JobContext) => Promise<unknown>; /** Safe to run again after a crash (read-only work). */ retryable: boolean; maxAttempts?: number; /** Routine work: its success is not written to the audit log. */ quiet?: (payload: unknown) => boolean }
 
 /** A user-facing failure: the message is shown as is. Anything else becomes a generic message. */
 export class JobFailure extends Error {}
@@ -110,7 +110,7 @@ export class JobRunner {
         stopping: () => this.stopped,
       });
       await this.finish(job.id, 'Succeeded', { result: JSON.stringify(result ?? null) });
-      await record(this.db, `job.${job.type}.succeeded`, `job/${job.id}`);
+      if (!handler.quiet?.(JSON.parse(job.payload))) await record(this.db, `job.${job.type}.succeeded`, `job/${job.id}`);
     } catch (error) {
       if (error instanceof JobPaused) {
         await this.finish(job.id, 'Paused', { error: error.message });

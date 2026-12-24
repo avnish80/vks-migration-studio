@@ -87,6 +87,10 @@ export interface VolumePlan {
   targetClass: { name: string; provisioner: string; why: string } | null; copyHours: number | null; reference?: string | null; vksSource?: boolean;
   decision: Record<string, string>; status: string; missing: string[]; blockers: string[]; unknowns: string[];
 }
+export interface GroupSync {
+  state: 'On' | 'Paused'; intervalMinutes: number; note: string | null; /** Why no pass is started right now. */ held: string | null; asOf: string | null;
+  volumes: { claimId: string; copy: string | null; running: boolean; asOf: string | null; seconds: number | null; failures: number; stuck: boolean; nextAt: string | null; problem: string | null }[];
+}
 export interface AppGroup {
   id: string; name: string; scope: 'namespace' | 'multi'; namespace: string | null; namespaces: string[];
   members: { resource: string; namespace: string; kind: string; name: string; present: boolean; workloadId: string | null; state: string | null; blockers: number; reviews: number; plan?: { id: string; blockers: number } | null; run?: { id: string; state: string } | null }[];
@@ -95,6 +99,7 @@ export interface AppGroup {
   volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null }[] };
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   cutover?: GroupCutoverView | null;
+  sync?: GroupSync | null;
   archivedAt?: string | null;
   pilotsPassed?: number;
   history?: { id: string; kind: string; state: string; at: string; note: string | null }[];
@@ -135,6 +140,8 @@ export interface SourceProfile {
 export interface GroupCutoverView {
   id: string; state: 'Open' | 'Completed' | 'RolledBack' | 'Abandoned'; source: 'velero' | 'gitops' | 'manual'; startedAt: string; closedAt: string | null; problem: string | null; next: string | null;
   stop?: string[];
+  /** The group is only part of its namespaces. */
+  partial?: boolean;
   managed?: { resource: string; by: 'operator' | 'flux' | 'argocd'; kind: string; name: string; namespace: string | null }[];
   steps: { key: string; title: string; status: 'done' | 'ready' | 'blocked' | 'not-needed'; blocked: string | null; detail: string | null; at: string | null }[];
   addresses: { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[]; internal?: string; monitoring?: boolean }[];

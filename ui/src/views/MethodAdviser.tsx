@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 
 export interface Way { method: string; label: string; fits: number; fitsAll: boolean; aheadMinutes: number | null; downtimeMinutes: number | null; downtimePlus?: string; passes: number; notes: string[] }
-export interface Ways { copyMiBps: number; parallel: number; volumes: number; gib: number | null; methods: Way[]; shortestDowntime: string | null; leastCopying: string | null; decided: Record<string, number>; targetClasses?: { name: string; default: boolean }[]; decidedClasses?: string[] }
+export interface Ways { copyMiBps: number; parallel: number; volumes: number; gib: number | null; methods: Way[]; shortestDowntime: string | null; leastCopying: string | null; decided: Record<string, number>; targetClasses?: { name: string; default: boolean }[]; decidedClasses?: string[]; workloads?: WorkloadWay[] }
+export interface WorkloadWay { workload: string; volumes: number; gib: number | null; way: string; decided: boolean; downtime: string; why: string; less: string | null }
+const WAY: Record<string, string> = { redeploy: 'Deploy again', 'rsync-copy': 'Keep in sync, then switch', 'velero-kopia': 'Velero with S3', 'fcd-adoption': 'Zero-copy adoption', 'vmotion-adoption': 'vMotion, then adoption', 'app-replication': 'Application replication', mixed: 'Several methods' };
 /** The methods the Studio runs for a whole group. The others are decided per volume, on the project's Data tab. */
 const RUNS = [{ method: 'rsync-copy', label: 'Direct copy' }, { method: 'velero-kopia', label: 'Velero with S3' }];
 
@@ -71,6 +73,16 @@ export function MethodAdviser({ groupId, refresh }: { groupId: string; refresh?:
           ))}
         </tbody>
       </table>
+      {(ways.workloads?.length ?? 0) > 0 && (
+        <>
+          <h4>How each workload moves</h4>
+          <table>
+            <thead><tr><th>Workload</th><th>Way</th><th>Data stopped for</th><th>Why</th></tr></thead>
+            <tbody>{(ways.workloads ?? []).map(w => (
+              <tr key={w.workload}><td className="mono">{w.workload}</td><td>{WAY[w.way] ?? w.way}{w.volumes > 0 && <div className="hint">{w.volumes} volume{w.volumes === 1 ? '' : 's'}{w.gib === null ? '' : `, ${w.gib} GiB`}{w.decided ? '' : ' · suggested'}</div>}</td><td>{w.downtime}</td><td className="hint">{w.why}{w.less ? ` ${w.less}` : ''}</td></tr>))}</tbody>
+          </table>
+        </>
+      )}
       <h4>Decide for the whole group</h4>
       <p className="hint">Sets the method and the StorageClass on the target for every volume of this group in one step. Nothing is copied by deciding. A single volume can still be decided differently on the project's Data tab, where zero-copy adoption is also chosen.</p>
       <div className="filters">
