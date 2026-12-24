@@ -395,6 +395,12 @@ def rsync_codes(log):
     except OSError:return set()
     return {int(c) for c in RSYNC_END.findall(text)}
 
+def files_vanished(log):
+    """Whether files went away on the source during the copy. pv-migrate reports it as a warning and still succeeds."""
+    try:text=Path(log).read_text(errors='replace')
+    except OSError:return False
+    return 'source files vanished' in text or 24 in rsync_codes(log)
+
 def tail(log,lines=40):
     try:text=Path(log).read_text(errors='replace')
     except OSError:return []
@@ -424,11 +430,14 @@ def attempt(command,r,log,binary,journal,receipt,relaxed):
         receipt.update({'arguments':args,'deletedExtraneous':delete_extraneous,'status':'Failed'})
         t1=time.time();code,why=run_migrate(binary,args,log,int(r.get('timeoutSeconds',86400)))
         receipt['exitCode']=code;receipt['copySeconds']=round(time.time()-t1,1)
-        # Only while the application runs: a final copy has no writer, so there a vanished file is a failure.
-        if code and not why and r['phase']=='seed' and facts['live'] and rsync_codes(log)=={24}:receipt['vanished']=True;code=0
+        # Normal while the application runs; a final copy has no writer, so there a vanished file is a failure (below).
+        gone=not why and files_vanished(log)
+        if gone:receipt['vanished']=True
+        if code and gone and r['phase']=='seed' and facts['live'] and rsync_codes(log)=={24}:code=0
         if why=='stopped':receipt['reason']='The engine was stopped during the copy, and the copy was stopped with it. Run it again; files already copied are not copied twice.'
         elif why:receipt['reason']='The copy did not finish in the time allowed and was stopped. If it could not remove its temporary objects, the next attempt names them.'
         elif code!=0:receipt['reason']='pv-migrate reported a failure. See the log.'+(' Without root, rsync exit code 23 usually means files or folders on the source that only their owner can read.' if r.get('nonRoot') else '')
+        elif gone and r['phase']=='final':receipt['reason']='Files disappeared from the source during the final copy: something is still writing to the volume, although no Pod of this namespace uses the claim. Find and stop it, then run the final copy again.'
         else:
             # The copy only counts if both claims are still the ones that were checked.
             src=r['source'];dst=r['target']

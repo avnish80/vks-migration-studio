@@ -294,6 +294,10 @@ r,_,_=run('copy',req(mirror=True),env={'FAKE_EXIT':'1','FAKE_ACT':'say:rsync war
 assert r['status']=='Failed','no application was running'
 r,_,_=run('copy',req(mirror=True),live,env={'FAKE_EXIT':'1','FAKE_ACT':'say:rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1338) [sender=3.4.1]'})
 assert r['status']=='Failed' and 'vanished' not in r
+# pv-migrate itself only warns about them and succeeds: fine in a live pass, not in a final copy.
+warned={'FAKE_ACT':'say:12:25:59 WRN Some source files vanished during the transfer and were skipped, re-run to copy them'}
+r,_,_=run('copy',req(mirror=True),live,env=warned);assert r['status']=='Passed' and r['vanished'] is True,r
+r,_,_=run('copy',req(phase='final'),env=warned);assert r['status']=='Failed' and 'still writing' in r['reason'],r
 r,_,_=run('copy',req(mirror=True),live,env={'FAKE_EXIT':'1'})
 assert r['status']=='Failed'
 print('data runner ok')
