@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type StoragePlan, type VolumePlan } from '../api';
+import { api, type GroupList, type StoragePlan, type VolumePlan } from '../api';
 import { addUnsavedGuard } from '../router';
 
 import { VolumeCopy } from './VolumeCopy';
@@ -27,7 +27,14 @@ const FIELDS: { key: string; label: string; hint?: string; long?: boolean }[] = 
  * Data movement planning for the project's volumes: the recommended method for each and why, and
  * the decision the team records. Read-only towards the clusters: nothing here moves data.
  */
-export function StatefulData({ projectId, snapshotId }: { projectId: string; snapshotId: string | null }) {
+export function StatefulData({ projectId, snapshotId, onOpenGroup }: { projectId: string; snapshotId: string | null; onOpenGroup?: (groupId: string) => void }) {
+  // Which group each volume belongs to: a group's volumes are moved together, from the group's page.
+  const [owners, setOwners] = useState<Map<string, { id: string; name: string }>>(new Map());
+  useEffect(() => {
+    let alive = true;
+    api<GroupList>(`/api/projects/${projectId}/groups`).then(l => { if (alive) setOwners(new Map(l.items.flatMap(g => g.volumes.items.map(v => [v.id, { id: g.id, name: g.name }] as const)))); }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [projectId, snapshotId]);
   const [plan, setPlan] = useState<StoragePlan>();
   const [error, setError] = useState<string>();
   const [rate, setRate] = useState('100');
@@ -106,12 +113,12 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
         <h3>Storage the plan cannot cover</h3>
         <ul className="findings">{plan.gaps.map((g, i) => <li key={i}><span className="mono">{g.resource}</span><p className="hint">{g.reason}</p></li>)}</ul>
       </>)}
-      {row && <VolumePanel key={row.id} projectId={projectId} row={row} plan={plan} dirtyRef={panelDirty} onSaved={load} onClose={() => setSelected(undefined)} />}
+      {row && <VolumePanel key={row.id} group={owners.get(row.id)} onOpenGroup={onOpenGroup} projectId={projectId} row={row} plan={plan} dirtyRef={panelDirty} onSaved={load} onClose={() => setSelected(undefined)} />}
     </details>
   );
 }
 
-function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { projectId: string; row: VolumePlan; plan: StoragePlan; dirtyRef: { current: boolean }; onSaved: () => Promise<void>; onClose: () => void }) {
+function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose, group, onOpenGroup }: { group?: { id: string; name: string }; onOpenGroup?: (groupId: string) => void; projectId: string; row: VolumePlan; plan: StoragePlan; dirtyRef: { current: boolean }; onSaved: () => Promise<void>; onClose: () => void }) {
   const [form, setForm] = useState<Record<string, string>>(() => ({ targetClass: row.targetClass?.name ?? '', strategy: row.strategy, ...row.decision }));
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -144,6 +151,7 @@ function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { pro
       <div className="panel-head"><h3 id="volume-title">{row.namespace} / {row.name}</h3><button ref={close} className="link" onClick={leave}>Close</button></div>
       <p className="hint">{row.kind === 'VolumeClaimTemplate' ? 'StatefulSet volume template' : 'PersistentVolumeClaim'} · {row.request} · {row.accessModes.join(', ') || 'access mode not set'} · {row.volumeMode} · source class {row.sourceClass}{row.driver ? ` (${row.driver})` : ''}</p>
       {row.consumers.length > 0 && <p className="hint">Used by {row.consumers.join(', ')}</p>}
+      {group && <div className="alert info" role="status">This volume belongs to group <strong>{group.name}</strong>. Its method, sync and final copy are run for the whole group from {onOpenGroup ? <button className="link" type="button" onClick={() => onOpenGroup(group.id)}>the group's page</button> : 'the group\'s page'}. Use this panel for the volume's log, to compare source and target, or to give this one volume another method.</div>}
 
       <h3>Recommended: {METHOD_LABEL[row.method] ?? row.method}</h3>
       <ul className="plain">{row.reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>

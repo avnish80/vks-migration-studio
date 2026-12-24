@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.17` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.17`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.18` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.18`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.17
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.18
 docker exec vks-studio cat /data/token
 ```
 
@@ -126,6 +126,24 @@ group list, and keeps its cutover record, rollback commands and activity. **Dele
 group and that record from the Studio; neither changes anything on a cluster, and both are refused
 while a cutover is open or an action is running. The group page's **Activity** lists its recent actions.
 
+### One next step per group
+
+A group's page says, above everything else, the one thing that happens next and whose turn it is:
+**Your turn**, **The Studio is working**, or **Done**. When the step needs no further choice (capture
+the objects, check that the source is stopped, check the target) the banner's button takes it;
+otherwise the button leads to the stage where it is done, and that stage has one main button.
+
+| Stage | What you see | The one main action |
+| --- | --- | --- |
+| Pilot | Each workload's pilot in plain words | **Run the pilot**: plans, checks the target and starts each workload there, one step after another, and stops when a step needs you. **Clean up the pilot** is asked for on its own. The pilot can be skipped. |
+| Data | Only the method that was chosen | **Use this method for all volumes**, then **Start syncing** (it creates the copies itself). With Velero there is nothing to do before the cutover. The comparison of methods folds away once chosen. |
+| Cutover | A numbered list with one open step | The open step's button. The final copy and the Velero move are run only from here. **If you need to go back** is always shown at the bottom. |
+
+Every action has one place. The project's **Volumes** tab keeps each volume's log, the comparison
+of source and target, and the methods that are run one volume at a time (zero-copy adoption); a
+volume that belongs to a group says so and links to the group. The project's Overview is a board:
+a column per stage, each group with its next step, and a filter for what waits on you.
+
 ### Application groups
 
 Workloads that belong together can be put in a group, so that they are planned and (in later
@@ -138,21 +156,20 @@ releases) piloted, copied and cut over together. On the project's **Groups** tab
 - Each group shows its workloads, its volumes with their method and copy state, and the data
   logins still to create.
 
-Creating or changing a group touches no cluster. For the group's volumes whose decision is a
-direct copy, **Edit → Copies for this group** runs the copies together:
+Creating or changing a group touches no cluster. A group is worked on from its own page (**Open**),
+stage by stage; see *One next step per group* above. For volumes whose method is the direct copy,
+**Start syncing** creates the copies and keeps them up to date; **More options: copy once, without
+a schedule** makes a single copy instead. The final copy is run from the cutover, once the Studio
+has checked that the application is stopped: if a Pod still uses a claim, nothing is started.
 
-- **Prepare copies** creates a copy for each such claim that has none yet.
-- **Copy now, applications running** starts the first copy for all of them.
-- **Run final copy for the group** (type the group name to confirm) first checks every claim; if a
-  Pod still uses any of them, nothing is started. Scale the group's applications to zero yourself.
-
-Each claim keeps its own copy, attempts and log under Stateful data. Copies that run as root take
+Each claim keeps its own copy, attempts and log on the project's Volumes tab. Copies that run as root take
 turns within a namespace.
 
-**Pilots for this group** takes one pilot step (plan, validate, deploy, inspect, clean up) for every
-workload of the group that is ready for it, and lists the others with the reason. Each workload
-keeps its own plan, run and evidence; image digests and smoke-test settings are still chosen on the
-workload and carried into the group's plans. Deploy and clean up ask for the group name.
+**Run the pilot** on the group's Pilot stage plans, checks the target and starts every workload of
+the group that is ready, one step after another, and stops by itself when a step needs you; the
+others are listed with the reason. **Clean up the pilot** looks at the target once more and removes
+only what the pilot created. Each workload keeps its own plan, run and evidence; image digests and
+smoke-test settings are still chosen on the workload and carried into the group's plans.
 
 A pilot login is per namespace. The engine now uses the login named `<target-context>-pilot-<namespace>`
 (what `scripts/pilot-kubeconfig.sh` writes) for a workload in that namespace when it is in the
@@ -304,7 +321,7 @@ The real move of an application group, after its pilots and data preparation. In
 
 Notes from lab runs:
 
-- A group's method is decided in one step on its **Data** stage ("Decide for the whole group"): the direct copy or Velero, and the StorageClass on the target, for every volume of the group. A single volume can still be decided differently on the project's Data tab.
+- A group's method is chosen in one step on its **Data** stage ("Use this method for all volumes"): keeping in sync (the direct copy) or Velero, and the StorageClass on the target, for every volume of the group. A single volume can still be given another method on the project's Volumes tab.
 - A move stops as soon as one volume's upload or download has failed in Velero, with Velero's own message, instead of waiting for the others. When a running move has reported the same thing for ten minutes, its line says so and gives the commands to look at the uploads and downloads. From the cutover's "Volumes moved" step a failed Velero move can be switched to the direct copy: that only changes the decision; you then prepare the copies and run the final copy.
 - A completed move reports what it measured: the size moved and the throughput over backup and restore together. Use it as the throughput in "Ways to move the data" for the next group.
 - A target StorageClass that binds only when a Pod uses the claim (`WaitForFirstConsumer`, the late-binding classes on VKS) stalls a Velero volume move: the restore brings claims and no Pods, so no node is ever chosen and the downloads stay `Accepted`. Either decide an Immediate-binding class of the same storage for those claims, or name the node yourself when the step says it is waiting for you: `kubectl -n <namespace> annotate pvc <claims> volume.kubernetes.io/selected-node=<worker node>`. The engine shows the command; it does not change claims.

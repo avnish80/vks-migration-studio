@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { behind, syncLine, SyncPanel } from '../src/views/SyncPanel';
 import { GroupCutover } from '../src/views/GroupCutover';
 import { GoneWorkloads } from '../src/views/Project';
-import { nextAction, stagesOf } from '../src/groupStage';
+import { nextStep, stagesOf } from '../src/groupStage';
 import type { AppGroup, GroupCutoverView, GroupSync, Workload } from '../src/api';
 
 const NOW = Date.parse('2026-12-24T10:00:00Z');
@@ -34,7 +34,7 @@ describe('keep in sync', () => {
   it('starts with an interval and a way to run, and is then paused, resumed or stopped', async () => {
     const { unmount } = render(<SyncPanel group={group()} busy={false} run={run} />);
     fireEvent.change(screen.getByLabelText('Copy again'), { target: { value: '60' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Keep in sync' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start syncing' }));
     await waitFor(() => expect(calls).toEqual([{ url: '/api/groups/g1/sync', body: { intervalMinutes: 60, nonRoot: false, relaxPodSecurity: true } }]));
     unmount();
     const on = render(<SyncPanel group={group({ sync: sync() })} busy={false} run={run} />);
@@ -55,9 +55,10 @@ describe('keep in sync', () => {
 
   it('shows in the stages and leaves the switch to the operator', () => {
     expect(stagesOf(group({ sync: sync() }))[2]).toMatchObject({ state: 'now', note: 'Kept in sync' });
-    expect(nextAction(group({ sync: sync() }))).toEqual({ text: 'You: begin the cutover when ready', mine: true });
-    expect(nextAction(group({ sync: sync({ asOf: null }) }))).toEqual({ text: 'First pass of the sync', mine: false });
-    expect(nextAction(group({ sync: sync({ state: 'Paused' }) })).mine).toBe(true);
+    expect(nextStep(group({ sync: sync() }))).toMatchObject({ who: 'you', title: 'Begin the cutover when you are ready', stage: 'cutover', go: 'Open the cutover' });
+    expect(nextStep(group({ sync: sync({ asOf: null }) }))).toMatchObject({ who: 'studio', title: 'The first copy is running', stage: 'data' });
+    expect(nextStep(group({ sync: sync({ state: 'Paused' }) }))).toMatchObject({ who: 'you', title: 'The sync needs you', stage: 'data' });
+    expect(nextStep(group({ sync: null }))).toMatchObject({ who: 'you', title: 'Start syncing the data', go: 'Set up the sync' });
   });
 
   it('waits at the switch for a pass that is still running, then offers the final copy', () => {

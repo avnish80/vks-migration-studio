@@ -9,7 +9,7 @@ import { SourceProfileCard } from './SourceProfile';
 import { Overview } from './Overview';
 import { GroupPage } from './GroupPage';
 
-const TABS = [['overview', 'Overview'], ['applications', 'Applications'], ['groups', 'Groups'], ['data', 'Data'], ['platform', 'Source platform']] as const;
+const TABS = [['overview', 'Overview'], ['applications', 'Applications'], ['groups', 'Groups'], ['data', 'Volumes'], ['platform', 'Source platform']] as const;
 type Tab = typeof TABS[number][0];
 
 const STATE_LABEL: Record<string, string> = { Assessed: 'Assessed', Blocked: 'Blocked', NotInLatestSnapshot: 'Not in latest inventory' };
@@ -184,7 +184,7 @@ export function ProjectView({ id, tab: asked, groupId }: { id: string; tab?: str
         <GoneWorkloads projectId={id} items={gone} onOpen={setSelected} onRemoved={() => void load()} />
       </>)}
       {workloads && !empty && tab === 'groups' && <Groups projectId={id} snapshotId={workloads.snapshotId ?? null} applications={apps} onOpen={g => go('groups', g)} />}
-      {workloads && !empty && tab === 'data' && <StatefulData projectId={id} snapshotId={workloads.snapshotId ?? null} />}
+      {workloads && !empty && tab === 'data' && <StatefulData projectId={id} snapshotId={workloads.snapshotId ?? null} onOpenGroup={g => go('groups', g)} />}
       {workloads && !empty && tab === 'platform' && (<>
         <SourceProfileCard projectId={id} snapshotId={workloads.snapshotId ?? null} />
         <EstateFindings key={workloads.snapshotId ?? 'none'} projectId={id} />
