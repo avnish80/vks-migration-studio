@@ -332,6 +332,8 @@ describe('volume copies', () => {
     expect((await step('deployed', { confirmGroup: 'shop' })).json().message).toContain('Stop the application on the source');
     expect((await step('abandon', { confirmGroup: 'shop' })).statusCode).toBe(200);
     expect((await view()).cutover.state).toBe('Abandoned');
+    // Giving up a second cutover does not free the target: the first one completed, and the application writes there.
+    expect((await call('POST', `/api/groups/${gid}/velero`, { confirmGroup: 'shop', writersStopped: true })).json().message).toContain('was cut over');
     await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' });
     // A group with an open cutover can be neither deleted nor archived.
     const refusedDelete = await call('DELETE', `/api/groups/${gid}`);
@@ -344,6 +346,10 @@ describe('volume copies', () => {
     expect(await action()).toMatchObject({ kind: 'cutover-frozen', state: 'Done' });
     expect((await step('bringup')).json().message).toContain('you deploy the application on the target yourself');
     expect((await step('deployed', { confirmGroup: 'nope' })).statusCode).toBe(400);
+    // The data moved for the first cutover is out of date by now: it has to be moved again.
+    expect((await step('deployed', { confirmGroup: 'shop' })).json().message).toContain('Move the group\'s volumes first');
+    expect((await call('POST', `/api/groups/${gid}/velero`, { confirmGroup: 'shop', writersStopped: true })).statusCode).toBe(202);
+    expect(await action()).toMatchObject({ kind: 'velero', state: 'Done' });
     expect((await step('deployed', { confirmGroup: 'shop' })).statusCode).toBe(200);
     await step('check');
     expect(await action()).toMatchObject({ kind: 'cutover-check', state: 'Done' });
