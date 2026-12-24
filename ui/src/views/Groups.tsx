@@ -41,8 +41,8 @@ export type GroupPageStage = 'pilot' | 'data' | 'cutover' | 'edit';
  * is shown, and the list of groups is left to the caller. Without it, the list of groups with their
  * editor.
  */
-export function Groups({ projectId, snapshotId, applications, page, onOpen, onClose }: { projectId: string; snapshotId: string | null; applications: Workload[];
-  page?: { groupId: string; stage: GroupPageStage }; onOpen?: (groupId: string) => void; onClose?: () => void }) {
+export function Groups({ projectId, snapshotId, applications, page, onOpen, onClose, signal }: { projectId: string; snapshotId: string | null; applications: Workload[];
+  page?: { groupId: string; stage: GroupPageStage }; onOpen?: (groupId: string) => void; onClose?: () => void; /** Changes when the group changed elsewhere on the page: the list is then read again. */ signal?: string }) {
   const [list, setList] = useState<GroupList>();
   const [suggestions, setSuggestions] = useState<GroupSuggestion[]>([]);
   const [draft, setDraft] = useState<Draft>();
@@ -57,9 +57,9 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
       if (alive.current) { setList(l); setSuggestions(s.items); }
     } catch (e) { if (alive.current) setError(e instanceof Error ? e.message : 'Could not load the groups.'); }
   }, [projectId]);
-  useEffect(() => { void load(); }, [load, snapshotId]);
+  useEffect(() => { void load(); }, [load, snapshotId, signal]);
   // While a group action or one of its copies runs, follow it.
-  const active = !!list?.items.some(g => g.lastAction?.state === 'Running' || 'Seeding' in g.volumes.copies || 'Finalizing' in g.volumes.copies || PILOT_BUSY.some(s => s in (g.pilots ?? {})));
+  const active = !!list?.items.some(g => g.lastAction?.state === 'Running' || (g.sync?.state === 'On' && !g.sync.held) || 'Seeding' in g.volumes.copies || 'Finalizing' in g.volumes.copies || PILOT_BUSY.some(s => s in (g.pilots ?? {})));
   useEffect(() => {
     if (!active) return;
     const t = setInterval(() => { void load(); }, 4000);
@@ -236,7 +236,8 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
             </section>
           )}
           {editing && show('data') && editing.cutover?.state !== 'Completed' && (editing.sync || editing.volumes.items.some(v => v.method === 'rsync-copy' && v.decided)) && <SyncPanel group={editing} busy={busy} run={run} />}
-          {editing && show('data') && editing.volumes.items.some(v => v.method === 'rsync-copy') && (
+          {editing && show('data') && editing.cutover?.state === 'Completed' && editing.volumes.count > 0 && <p className="hint">This group was cut over: its data is on the target, and the application writes there now. Nothing is copied to it any more. To move it once more, begin a new cutover first.</p>}
+          {editing && show('data') && editing.cutover?.state !== 'Completed' && editing.volumes.items.some(v => v.method === 'rsync-copy') && (
             <section aria-label="Copies for this group">
               <h3>Copy by hand</h3>
               <p className="hint">The same copies, one step at a time, when you do not want them repeated for you. For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
@@ -260,7 +261,7 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
               </div>
             </section>
           )}
-          {editing && show('data') && editing.volumes.items.some(v => v.method === 'velero-kopia') && editing.cutover?.state !== 'Open' && (
+          {editing && show('data') && editing.volumes.items.some(v => v.method === 'velero-kopia') && editing.cutover?.state !== 'Open' && editing.cutover?.state !== 'Completed' && (
             <section aria-label="Move with Velero">
               <h3>Move this group's volumes with Velero</h3>
               <p className="hint">In a cutover this move is started from the cutover's own step, "Volumes moved", once the application is checked as stopped: begin the cutover on the Cut over stage. Use this button only to move the volumes outside a cutover; the namespaces must then already exist on the target.</p>

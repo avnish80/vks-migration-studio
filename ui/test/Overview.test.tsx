@@ -42,7 +42,9 @@ describe('group stages', () => {
     expect(at([step('check', 'done'), step('complete', 'ready')])).toEqual({ text: 'You: switch traffic to the target', mine: true });
     expect(currentStage(group({ pilots: { 'No plan': 1 }, volumes: volumes({}), cutover: cutover({ steps: [step('capture', 'ready')] }) }))).toBe('cutover');
     const done = group({ volumes: volumes({ Copied: 2 }), cutover: cutover({ state: 'Completed', closedAt: '2026-12-21T02:00:00Z' }) });
-    expect(states(done)).toBe('plan:done pilot:done data:done cutover:done done:done');
+    expect(states(done)).toBe('plan:done pilot:later data:done cutover:done done:done');
+    expect(stagesOf(done)[1]?.note).toBe('Skipped');
+    expect(states({ ...done, pilotsPassed: 1 })).toBe('plan:done pilot:done data:done cutover:done done:done');
     expect(nextAction(done).mine).toBe(false);
   });
 });

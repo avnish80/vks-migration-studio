@@ -6,6 +6,7 @@ import { CopyError, dataContext, projectClusters, requestCopy, type CopyOptions 
 import { groupClaims, prepareItems, saveAction } from './groupCopies.js';
 import type { JobRunner } from './jobs.js';
 import { listContexts } from './kube.js';
+import { targetInUse } from './moved.js';
 
 /*
  * Keep in sync: while the application runs on the source, the direct copy of a group's volumes is
@@ -49,11 +50,11 @@ async function held(db: DB, groupId: string): Promise<string | null> {
   const g = await db.selectFrom('groups').select('archived_at').where('id', '=', groupId).executeTakeFirst();
   if (g?.archived_at) return 'The group is archived.';
   const cut = await db.selectFrom('cutovers').select(['state', 'facts']).where('group_id', '=', groupId).orderBy('created_at', 'desc').limit(1).executeTakeFirst();
-  if (cut?.state === 'Completed') return 'The group was cut over: the target holds data of its own.';
+  const used = await targetInUse(db, groupId);
+  if (used) return used;
   if (cut?.state === 'Open') {
-    let f: { frozen?: unknown; bringup?: unknown } = {};
+    let f: { frozen?: unknown } = {};
     try { f = JSON.parse(cut.facts) as typeof f; } catch { return 'The cutover could not be read.'; }
-    if (f.bringup) return 'The application was brought up on the target.';
     if (f.frozen) return 'The application is stopped on the source: the final copy comes next.';
   }
   if (await db.selectFrom('group_actions').select('id').where('group_id', '=', groupId).where('state', '=', 'Running').executeTakeFirst()) return 'Another action of this group is running.';

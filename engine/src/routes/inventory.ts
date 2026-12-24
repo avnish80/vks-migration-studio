@@ -8,7 +8,8 @@ import type { JobRunner } from '../jobs.js';
 import { jobView } from '../jobs.js';
 import { record } from '../audit.js';
 import { getBlob } from '../blobs.js';
-import { diffSnapshot, InventoryError, latestAnalysis, storeSnapshot } from '../inventory.js';
+import { diffSnapshot, InventoryError, isGone, latestAnalysis, latestSourceSnapshot, storeSnapshot } from '../inventory.js';
+import { CLOSED } from '../pilot.js';
 import { effectivePlatform } from '../platform.js';
 
 const side = { enum: ['source', 'target'] } as const;
@@ -113,7 +114,7 @@ export function inventoryRoutes(app: FastifyInstance, db: DB, core: Core, config
   app.get<{ Params: { id: string } }>('/api/projects/:id/workloads', async (request, reply) => {
     const p = await project(request.params.id); if (!p) return notFound(reply);
     const rows = await db.selectFrom('workloads').selectAll().where('project_id', '=', p.id).orderBy('namespace').orderBy('kind').orderBy('name').execute();
-    const latest = await latestAnalysis(db, p.id);
+    const latest = await latestAnalysis(db, p.id), newest = await latestSourceSnapshot(db, p.id);
     const estate = latest ? latest.analysis.findings.filter(f => !latest.analysis.workloadSet.has(f.resource)) : [];
     const sev: Record<string, number> = {};
     for (const f of latest?.analysis.findings ?? []) sev[f.severity] = (sev[f.severity] ?? 0) + 1;
@@ -121,8 +122,39 @@ export function inventoryRoutes(app: FastifyInstance, db: DB, core: Core, config
       snapshotId: latest?.snapshotId ?? null,
       findingsBySeverity: sev,
       estateFindings: estate.length,
-      items: rows.map(w => ({ id: w.id, resource: w.resource_id, kind: w.kind, namespace: w.namespace, name: w.name, state: w.state, blockers: w.blockers, reviews: w.reviews, updatedAt: w.updated_at, platform: effectivePlatform(w.platform, w.platform_override), platformDetected: w.platform, platformOverride: w.platform_override })),
+      items: rows.map(w => ({ id: w.id, resource: w.resource_id, kind: w.kind, namespace: w.namespace, name: w.name, state: w.state, gone: isGone(w, newest), blockers: w.blockers, reviews: w.reviews, updatedAt: w.updated_at, platform: effectivePlatform(w.platform, w.platform_override), platformDetected: w.platform, platformOverride: w.platform_override })),
     };
+  });
+
+  /**
+   * Forgets workloads that are no longer on the source: the Studio's record of them only, with their pilot
+   * plans and evidence. One that is still in a group, or whose pilot is still on the target, is kept.
+   */
+  app.post<{ Params: { id: string }; Body: { ids?: string[] } }>('/api/projects/:id/workloads/remove-gone', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', minItems: 1, maxItems: 5000, items: { type: 'string', minLength: 1, maxLength: 64 } } } } },
+  }, async (request, reply) => {
+    const p = await db.selectFrom('projects').select('id').where('id', '=', request.params.id).executeTakeFirst();
+    if (!p) return reply.code(404).send({ error: 'NotFound', message: 'No project with that id.' });
+    const latest = await latestSourceSnapshot(db, p.id), asked = request.body.ids ? new Set(request.body.ids) : null;
+    const gone = (await db.selectFrom('workloads').select(['id', 'resource_id', 'state', 'snapshot_id']).where('project_id', '=', p.id).execute()).filter(w => isGone(w, latest) && (!asked || asked.has(w.id)));
+    const grouped = new Map((await db.selectFrom('group_members').innerJoin('groups', 'groups.id', 'group_members.group_id').select(['group_members.resource_id as resource', 'groups.name as name']).where('group_members.project_id', '=', p.id).execute()).map(m => [m.resource, m.name]));
+    const removed: string[] = [], kept: { resource: string; reason: string }[] = [];
+    for (const w of gone) {
+      const group = grouped.get(w.resource_id);
+      if (group) { kept.push({ resource: w.resource_id, reason: `in group ${group}` }); continue; }
+      const done = await db.transaction().execute(async trx => {
+        const runs = await trx.selectFrom('runs').select(['id', 'state']).where('workload_id', '=', w.id).execute();
+        if (runs.some(r => !CLOSED.includes(r.state as never))) return false;
+        if (runs.length) await trx.deleteFrom('evidence').where('run_id', 'in', runs.map(r => r.id)).execute();
+        await trx.deleteFrom('runs').where('workload_id', '=', w.id).execute();
+        await trx.deleteFrom('plans').where('workload_id', '=', w.id).execute();
+        await trx.deleteFrom('workloads').where('id', '=', w.id).execute();
+        return true;
+      });
+      if (done) removed.push(w.resource_id); else kept.push({ resource: w.resource_id, reason: 'its pilot is not closed' });
+    }
+    if (removed.length) await record(db, 'workloads.removed', `project/${p.id}`, { count: removed.length, workloads: removed.slice(0, 50) });
+    return { removed: removed.length, kept };
   });
 
   /** Override whether a workload is an application or a platform add-on ('app', 'platform', or null for automatic). */

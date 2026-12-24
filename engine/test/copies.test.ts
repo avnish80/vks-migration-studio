@@ -332,6 +332,8 @@ describe('volume copies', () => {
     expect((await step('deployed', { confirmGroup: 'shop' })).json().message).toContain('Stop the application on the source');
     expect((await step('abandon', { confirmGroup: 'shop' })).statusCode).toBe(200);
     expect((await view()).cutover.state).toBe('Abandoned');
+    // Giving up a second cutover does not free the target: the first one completed, and the application writes there.
+    expect((await call('POST', `/api/groups/${gid}/velero`, { confirmGroup: 'shop', writersStopped: true })).json().message).toContain('was cut over');
     await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' });
     // A group with an open cutover can be neither deleted nor archived.
     const refusedDelete = await call('DELETE', `/api/groups/${gid}`);
@@ -344,6 +346,10 @@ describe('volume copies', () => {
     expect(await action()).toMatchObject({ kind: 'cutover-frozen', state: 'Done' });
     expect((await step('bringup')).json().message).toContain('you deploy the application on the target yourself');
     expect((await step('deployed', { confirmGroup: 'nope' })).statusCode).toBe(400);
+    // The data moved for the first cutover is out of date by now: it has to be moved again.
+    expect((await step('deployed', { confirmGroup: 'shop' })).json().message).toContain('Move the group\'s volumes first');
+    expect((await call('POST', `/api/groups/${gid}/velero`, { confirmGroup: 'shop', writersStopped: true })).statusCode).toBe(202);
+    expect(await action()).toMatchObject({ kind: 'velero', state: 'Done' });
     expect((await step('deployed', { confirmGroup: 'shop' })).statusCode).toBe(200);
     await step('check');
     expect(await action()).toMatchObject({ kind: 'cutover-check', state: 'Done' });
@@ -523,6 +529,92 @@ describe('volume copies', () => {
     const shared = await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' });
     expect(shared.statusCode).toBe(409);
     expect(shared.json().message).toContain('app/uploads (app/Deployment/reader)');
+  });
+
+  it('takes a volume as moved only when it is the one that was copied, and copies nothing over a target in use', async () => {
+    const pid = await project();
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app', 'lab-source-velero', 'lab-target-velero']));
+    // The runner double reports the source claim's UID as src-claim.
+    const inventory = (uid: string, without: string[] = []) => ({ ...source, items: source.items.filter(i => !without.includes(i.metadata.name)).map(i => i.kind === 'PersistentVolumeClaim' ? { ...i, metadata: { ...i.metadata, uid } } : i) });
+    const collect = async (uid: string, without?: string[]) => { const r = await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: inventory(uid, without) }); expect(r.statusCode, r.body).toBe(201); };
+    await collect('src-claim');
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] })).json().id;
+    const view = async () => (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    const action = async () => { for (let i = 0; i < 200; i++) { const a = (await view()).lastAction; if (a.state !== 'Running') return a; await new Promise(r => setTimeout(r, 25)); } throw new Error('action did not finish'); };
+    const newest = async () => (await call('GET', `/api/projects/${pid}/copies`)).json().items[0];
+    const copyAll = async () => {
+      expect((await call('POST', `/api/groups/${gid}/copies/prepare`, {})).json().items[0].outcome).toBe('created');
+      await call('POST', `/api/groups/${gid}/copies/final`, { confirmGroup: 'shop', writersStopped: true }); await action();
+      expect((await settled((await newest()).id)).state).toBe('Copied');
+    };
+    const data = async () => (await view()).cutover.steps.find((x: { key: string }) => x.key === 'data');
+    await copyAll();
+    expect((await view()).volumes.copies).toEqual({ Copied: 1 });
+    expect((await call('POST', `/api/groups/${gid}/method`, { method: 'rsync-copy' })).json()).toMatchObject({ volumes: 0, kept: 1 });
+
+    // The claim is deleted and made again under its name: nothing of the new one has been moved.
+    await collect('made-again');
+    expect((await view()).volumes.copies).toEqual({ 'No copy': 1 });
+    expect((await call('POST', `/api/groups/${gid}/method`, { method: 'rsync-copy' })).json()).toMatchObject({ volumes: 1, kept: 0 });
+    await call('POST', `/api/groups/${gid}/cutover`, { source: 'manual' });
+    expect(await data()).toMatchObject({ status: 'blocked', detail: '0 of 1 volumes moved' });
+    await call('POST', `/api/groups/${gid}/cutover/abandon`, { confirmGroup: 'shop' });
+
+    // After giving up or rolling back the application writes on the source again: the earlier copy is out of date.
+    await collect('src-claim');
+    await call('POST', `/api/groups/${gid}/cutover`, { source: 'manual' });
+    expect((await data()).detail).toBe('0 of 1 volumes moved');
+    // A copy that began before the claim was replaced makes way for a new one.
+    expect((await call('POST', `/api/groups/${gid}/copies/prepare`, {})).json().items[0].outcome).toBe('created');
+    await call('POST', `/api/copies/${(await newest()).id}/seed`, {}); await settled((await newest()).id);
+    await collect('made-again');
+    expect((await call('POST', `/api/groups/${gid}/copies/prepare`, {})).json().items[0]).toMatchObject({ outcome: 'created', message: 'The claim was made again on the source since the earlier copy.' });
+    await collect('src-claim');
+    await call('POST', `/api/groups/${gid}/cutover/frozen`); expect((await action()).state).toBe('Done');
+    await call('POST', `/api/groups/${gid}/copies/final`, { confirmGroup: 'shop', writersStopped: true }); await action();
+    expect((await settled((await newest()).id)).state).toBe('Copied');
+    expect(await data()).toMatchObject({ status: 'done', detail: '1 of 1 volumes moved' });
+
+    // Once the application is on the target, and after the cutover, nothing is copied there any more by any route.
+    expect((await call('POST', `/api/groups/${gid}/cutover/deployed`, { confirmGroup: 'shop' })).statusCode).toBe(200);
+    expect((await call('POST', `/api/groups/${gid}/copies/seed`)).json().message).toContain('brought up on the target');
+    await call('POST', `/api/groups/${gid}/cutover/check`); await action();
+    expect((await call('POST', `/api/groups/${gid}/cutover/complete`, { confirmGroup: 'shop', trafficSwitched: true })).statusCode).toBe(200);
+    expect((await view()).volumes.copies).toEqual({ Copied: 1 });
+    for (const url of [`/api/groups/${gid}/copies/prepare`, `/api/projects/${pid}/copies`]) {
+      const r = await call('POST', url, url.includes('groups') ? {} : { claimId: CLAIM });
+      expect(r.statusCode, url).toBe(409);
+      expect(r.json().message).toContain('was cut over');
+    }
+    for (const url of [`/api/groups/${gid}/copies/final`, `/api/groups/${gid}/velero`]) expect((await call('POST', url, { confirmGroup: 'shop', writersStopped: true })).json().message).toContain('was cut over');
+    // Comparing changes nothing and stays possible.
+    expect((await call('POST', `/api/copies/${(await newest()).id}/verify`, {})).statusCode).toBe(202);
+    await settled((await newest()).id);
+  });
+
+  it('leaves workloads that are gone from the source out of a cutover, and forgets them when asked', async () => {
+    const pid = await project();
+    const list = async () => (await call('GET', `/api/projects/${pid}/workloads`)).json().items as { id: string; resource: string; gone: boolean }[];
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'web', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] })).json().id;
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(409);   // db is still there, outside the group
+    // db passed a pilot once: that state stays on record, but it is gone all the same.
+    await db.updateTable('workloads').set({ state: 'PilotPassed' }).where('project_id', '=', pid).where('resource_id', '=', 'app/StatefulSet/db').execute();
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: { ...source, items: source.items.filter(i => i.metadata.name !== 'db') } });
+    expect((await list()).map(w => [w.resource, w.gone])).toEqual([['app/Deployment/web', false], ['app/StatefulSet/db', true]]);
+    const begun = await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' });
+    expect(begun.statusCode, begun.body).toBe(201);
+    expect((await call('GET', `/api/projects/${pid}/groups`)).json()).toMatchObject({ applications: 1, items: [{ cutover: { partial: false, problem: null } }] });
+    await call('POST', `/api/groups/${gid}/cutover/abandon`, { confirmGroup: 'web' });
+    // Only what is gone can be removed, and not while a group holds it.
+    const web = (await list()).find(w => w.resource.endsWith('web'))!;
+    expect((await call('POST', `/api/projects/${pid}/workloads/remove-gone`, { ids: [web.id] })).json()).toEqual({ removed: 0, kept: [] });
+    await call('PUT', `/api/groups/${gid}`, { name: 'web', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] });
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).json().message).toContain('not in the latest source inventory: app/StatefulSet/db');
+    expect((await call('POST', `/api/projects/${pid}/workloads/remove-gone`, {})).json()).toEqual({ removed: 0, kept: [{ resource: 'app/StatefulSet/db', reason: 'in group web' }] });
+    await call('PUT', `/api/groups/${gid}`, { name: 'web', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] });
+    expect((await call('POST', `/api/projects/${pid}/workloads/remove-gone`, {})).json()).toEqual({ removed: 1, kept: [] });
+    expect((await list()).map(w => w.resource)).toEqual(['app/Deployment/web']);
+    expect((await call('POST', '/api/projects/nope/workloads/remove-gone', {})).statusCode).toBe(404);
   });
 
   it('refuses to start without both data logins and says how to create them', async () => {

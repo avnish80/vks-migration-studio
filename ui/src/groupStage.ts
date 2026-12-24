@@ -24,7 +24,7 @@ export function stagesOf(g: AppGroup): Stage[] {
   const step = g.cutover?.steps.filter(s => s.status === 'done' || s.status === 'not-needed').length ?? 0;
   return [
     { key: 'plan', label: 'Plan', state: 'done', note: g.summary.blocked ? `${g.summary.blocked} blocked` : g.summary.review ? `${g.summary.review} to review` : 'Assessed' },
-    { key: 'pilot', label: 'Pilot', state: state('pilot', pilotDone), note: pilotDone ? 'Passed' : pilotBusy ? 'Running' : piloted.some(k => PILOT_TROUBLE.includes(k)) ? 'Needs attention' : piloted.some(k => PILOT_PASSED.includes(k)) || (g.pilotsPassed ?? 0) > 0 ? 'Partly passed' : 'Not run' },
+    { key: 'pilot', label: 'Pilot', state: finished && !pilotDone ? 'later' : state('pilot', pilotDone), note: pilotDone ? 'Passed' : finished ? 'Skipped' : pilotBusy ? 'Running' : piloted.some(k => PILOT_TROUBLE.includes(k)) ? 'Needs attention' : piloted.some(k => PILOT_PASSED.includes(k)) || (g.pilotsPassed ?? 0) > 0 ? 'Partly passed' : 'Not run' },
     { key: 'data', label: 'Data', state: state('data', dataDone), note: g.volumes.count === 0 ? 'No volumes' : g.sync && !dataDone && moved === 0 ? (g.sync.state === 'Paused' ? 'Sync paused' : g.sync.volumes.some(v => v.stuck) ? 'Sync needs you' : g.sync.asOf ? 'Kept in sync' : 'First pass running') : `${moved} of ${g.volumes.count} moved` },
     { key: 'cutover', label: 'Cutover', state: state('cutover', finished), note: finished ? 'Completed' : cut === 'Open' ? `Step ${Math.min(step + 1, g.cutover?.steps.length ?? 1)} of ${g.cutover?.steps.length ?? 0}` : cut === 'RolledBack' ? 'Rolled back' : 'Not begun' },
     { key: 'done', label: 'Done', state: finished ? 'done' : 'later', note: '' },

@@ -7,14 +7,15 @@ export function useGroups(projectId: string, snapshotId: string | null) {
   const [list, setList] = useState<GroupList>();
   const [failed, setFailed] = useState(false);
   const alive = useRef(true);
+  const [asked, setAsked] = useState(0);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => {
     const load = () => api<GroupList>(`/api/projects/${projectId}/groups`).then(l => { if (alive.current) { setList(l); setFailed(false); } }).catch(() => { if (alive.current) setFailed(true); });
     void load();
     const t = setInterval(() => { void load(); }, 5000);
     return () => clearInterval(t);
-  }, [projectId, snapshotId]);
-  return { list, failed };
+  }, [projectId, snapshotId, asked]);
+  return { list, failed, reload: () => setAsked(n => n + 1) };
 }
 
 export function StageStrip({ group, selected, onSelect }: { group: AppGroup; selected?: string; onSelect?: (key: 'pilot' | 'data' | 'cutover') => void }) {

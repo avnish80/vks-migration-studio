@@ -95,6 +95,13 @@ async function refreshWorkloads(db: DB, projectId: string, snapshotId: string, a
   }
 }
 
+/** The id of the project's latest source inventory: a workload last seen in an older one is no longer on the source. */
+export async function latestSourceSnapshot(db: DB, projectId: string): Promise<string | null> {
+  return (await db.selectFrom('snapshots').select('id').where('project_id', '=', projectId).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst())?.id ?? null;
+}
+/** Whatever its state: a workload that passed a pilot keeps that state after it is gone. */
+export const isGone = (w: { state: string; snapshot_id: string | null }, latest: string | null) => w.state === 'NotInLatestSnapshot' || (!!latest && !!w.snapshot_id && w.snapshot_id !== latest);
+
 /** Compares a snapshot with the previous one on the same side of the same project. */
 export async function diffSnapshot(db: DB, c: Core, projectId: string, snapshotId: string) {
   const current = await db.selectFrom('snapshots').selectAll().where('id', '=', snapshotId).where('project_id', '=', projectId).executeTakeFirst();

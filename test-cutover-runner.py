@@ -193,7 +193,9 @@ def prepared(s):
     s['src']['pods']['shop/web-1']['metadata']['labels']={'app':'web'}
 w=World();w.change(prepared)
 refused(w.run('frozen',request(**part)),'shop/web-1');refused(w.run('frozen'),'2 Pods still run')
-w.change(lambda s:s['src']['pods'].pop('shop/web-1'));passed(w.run('frozen',request(**part)));refused(w.run('frozen'),'shop/db-0')
+def held(s):s['src']['pods'].pop('shop/web-1');s['src']['pvc']={'shop/data':{'metadata':{'namespace':'shop','name':'data','uid':'u-1'}}}
+w.change(held);r=w.run('frozen',request(**part));passed(r);assert r['sourceClaims']==[{'namespace':'shop','name':'data','uid':'u-1'}],r
+refused(w.run('frozen'),'shop/db-0')
 def mounting(s):s['src']['pods']['shop/other-1']={**pod('shop','other-1'),'spec':{'volumes':[{'persistentVolumeClaim':{'claimName':'data'}}]}}
 w.change(mounting);refused(w.run('frozen',request(**part)),'shop/other-1')
 def cron(s):s['src']['pods'].pop('shop/other-1');s['src']['pods']['shop/nightly-29-x']={**pod('shop','nightly-29-x')};s['src']['pods']['shop/nightly-29-x']['metadata']['ownerReferences']=[{'kind':'Job','name':'nightly-29'}]
