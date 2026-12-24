@@ -55,7 +55,7 @@ describe('group cutover', () => {
     unmount();
     const mixed = { ...vol('rsync-copy'), items: [...vol('rsync-copy').items, ...vol('velero-kopia').items] };
     render(<GroupCutover group={{ ...base, volumes: mixed, cutover: cutover({ steps: ordered }) } as unknown as AppGroup} busy={false} run={run} />);
-    expect(screen.getByText(/decided for different methods/)).toBeTruthy();
+    expect(screen.getByText(/have different methods, or one that is run a volume at a time/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Run the final copy' })).toBeNull();
   });
 
