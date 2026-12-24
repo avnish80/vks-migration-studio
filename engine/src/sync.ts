@@ -3,7 +3,7 @@ import type { Core } from './core.js';
 import type { DB } from './db/index.js';
 import { record } from './audit.js';
 import { CopyError, dataContext, projectClusters, requestCopy, type CopyOptions } from './copy.js';
-import { groupClaims, prepareGroupCopies, saveAction } from './groupCopies.js';
+import { groupClaims, prepareItems, saveAction } from './groupCopies.js';
 import type { JobRunner } from './jobs.js';
 import { listContexts } from './kube.js';
 
@@ -79,7 +79,7 @@ export async function startSync(db: DB, core: Core, config: Config, group: Group
   const clusters = await projectClusters(db, group.project_id), contexts = new Set((await listContexts(config)).map(c => c.name));
   const missing = [...new Set(mine.map(c => c.namespace))].sort().flatMap(ns => (['source', 'target'] as const).filter(side => !contexts.has(dataContext(clusters[side].context, ns))).map(side => `scripts/data-kubeconfig.sh ${clusters[side].context} ${ns} ${side}${options.relaxPodSecurity ? ' --allow-pod-security' : ''}`));
   if (missing.length) throw new CopyError(409, `The engine needs a data login for each namespace on both clusters. Create with: ${missing.join(' and ')}`);
-  const { items } = await prepareGroupCopies(db, core, group, options);
+  const items = await prepareItems(db, core, group, options);
   const open = await db.selectFrom('copies').select('claim_id').where('project_id', '=', group.project_id).where('claim_id', 'in', mine.map(c => c.id)).where('state', 'not in', ['Copied', 'Discarded']).execute();
   if (!open.length) throw new CopyError(409, items.find(i => i.outcome !== 'created' && i.message)?.message ?? 'No volume of this group can be copied.');
   const now = new Date().toISOString();

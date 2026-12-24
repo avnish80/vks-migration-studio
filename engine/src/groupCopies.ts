@@ -53,6 +53,12 @@ type Group = { id: string; project_id: string; name: string };
 
 /** A copy record for every claim of the group that has a direct-copy decision and no open copy yet. */
 export async function prepareGroupCopies(db: DB, core: Core, group: Group, options: CopyOptions): Promise<{ id: string; items: ActionItem[] }> {
+  const items = await prepareItems(db, core, group, options);
+  return { id: await saveAction(db, group, 'prepare', 'Done', items, items.length ? null : 'This group has no volumes.'), items };
+}
+
+/** The work of prepareGroupCopies without its entry in the group's activity, for an action that includes it. */
+export async function prepareItems(db: DB, core: Core, group: Group, options: CopyOptions): Promise<ActionItem[]> {
   const claims = await groupClaims(db, core, group), open = await openCopies(db, group.project_id, claims), items: ActionItem[] = [];
   for (const c of claims) {
     const base = { claimId: c.id, namespace: c.namespace, claim: c.name };
@@ -60,7 +66,7 @@ export async function prepareGroupCopies(db: DB, core: Core, group: Group, optio
     try { await createCopy(db, core, group.project_id, c.id, options); items.push({ ...base, outcome: 'created', message: null }); }
     catch (e) { if (!(e instanceof CopyError)) throw e; items.push({ ...base, outcome: 'skipped', message: e.message }); }
   }
-  return { id: await saveAction(db, group, 'prepare', 'Done', items, claims.length ? null : 'This group has no volumes.'), items };
+  return items;
 }
 
 /** Starts the first copy (application running) for every prepared copy of the group that is at rest. */
