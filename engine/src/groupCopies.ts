@@ -4,7 +4,8 @@ import type { Core } from './core.js';
 import type { DB } from './db/index.js';
 import { getBlob } from './blobs.js';
 import { record } from './audit.js';
-import { CopyError, createCopy, preflightCopy, requestCopy, type CopyOptions } from './copy.js';
+import { claimUids } from './moved.js';
+import { CopyError, createCopy, discardCopy, preflightCopy, requestCopy, type CopyOptions } from './copy.js';
 import { JobFailure, type JobHandler, type JobRunner } from './jobs.js';
 
 /*
@@ -18,22 +19,23 @@ export type ActionKind = 'sync' | 'prepare' | 'seed' | 'final' | 'pilot-plan' | 
 const OPEN_RESTING = ['Ready', 'Seeded', 'SeedFailed', 'FinalFailed'];
 const message = (e: unknown) => e instanceof CopyError ? e.message : 'The request failed.';
 
-interface Claim { id: string; namespace: string; name: string; /** Every workload that uses the claim, by resource id, in the group or not. */ consumers: string[] }
+interface Claim { id: string; namespace: string; name: string; /** Every workload that uses the claim, by resource id, in the group or not. */ consumers: string[]; /** Null when the inventory does not say. */ uid: string | null }
 /** The PersistentVolumeClaims used by the group's workloads, from the latest source inventory. */
 export async function groupClaims(db: DB, core: Core, group: { id: string; project_id: string }): Promise<Claim[]> {
   const s = await db.selectFrom('snapshots').select('blob_hash').where('project_id', '=', group.project_id).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
   if (!s) return [];
   const members = new Set((await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).execute()).map(m => m.resource_id));
   const mover = core.modules.datamover as { recommend: (raw: unknown, target: unknown, options: unknown) => { rows: { id: string; kind: string; namespace: string; name: string; consumers: string[] }[] } };
-  return mover.recommend(await getBlob(db, s.blob_hash), null, {}).rows
+  const raw = await getBlob(db, s.blob_hash), uids = claimUids(raw);
+  return mover.recommend(raw, null, {}).rows
     .filter(r => r.kind === 'PersistentVolumeClaim' && r.consumers.some(c => members.has(c) || members.has(`${r.namespace}/${c}`)))
-    .map(r => ({ id: r.id, namespace: r.namespace, name: r.name, consumers: r.consumers.map(c => c.split('/').length > 2 ? c : `${r.namespace}/${c}`) }));
+    .map(r => ({ id: r.id, namespace: r.namespace, name: r.name, consumers: r.consumers.map(c => c.split('/').length > 2 ? c : `${r.namespace}/${c}`), uid: uids.get(r.id) ?? null }));
 }
 
 async function openCopies(db: DB, projectId: string, claims: Claim[]) {
-  if (!claims.length) return new Map<string, { id: string; state: string }>();
-  const rows = await db.selectFrom('copies').select(['id', 'claim_id', 'state']).where('project_id', '=', projectId).where('claim_id', 'in', claims.map(c => c.id)).where('state', 'not in', ['Copied', 'Discarded']).execute();
-  return new Map(rows.map(r => [r.claim_id, { id: r.id, state: r.state }]));
+  if (!claims.length) return new Map<string, { id: string; state: string; uid: string | null }>();
+  const rows = await db.selectFrom('copies').select(['id', 'claim_id', 'state', 'source_claim_uid']).where('project_id', '=', projectId).where('claim_id', 'in', claims.map(c => c.id)).where('state', 'not in', ['Copied', 'Discarded']).execute();
+  return new Map(rows.map(r => [r.claim_id, { id: r.id, state: r.state, uid: r.source_claim_uid }]));
 }
 
 export async function saveAction(db: DB, group: { id: string; project_id: string; name: string }, kind: ActionKind, state: 'Running' | 'Done' | 'Refused' | 'Failed', items: ActionItem[], note: string | null, id: string = crypto.randomUUID()) {
@@ -62,8 +64,11 @@ export async function prepareItems(db: DB, core: Core, group: Group, options: Co
   const claims = await groupClaims(db, core, group), open = await openCopies(db, group.project_id, claims), items: ActionItem[] = [];
   for (const c of claims) {
     const base = { claimId: c.id, namespace: c.namespace, claim: c.name };
-    if (open.has(c.id)) { items.push({ ...base, outcome: 'skipped', message: 'Already has a copy.' }); continue; }
-    try { await createCopy(db, core, group.project_id, c.id, options); items.push({ ...base, outcome: 'created', message: null }); }
+    const has = open.get(c.id);
+    // A copy of a claim that was deleted and made again under the same name can never run: it gives way to a new one.
+    const replaced = !!has?.uid && !!c.uid && has.uid !== c.uid && OPEN_RESTING.includes(has.state);
+    if (has && !replaced) { items.push({ ...base, outcome: 'skipped', message: 'Already has a copy.' }); continue; }
+    try { if (has) await discardCopy(db, has.id); await createCopy(db, core, group.project_id, c.id, options); items.push({ ...base, outcome: 'created', message: replaced ? 'The claim was made again on the source since the earlier copy.' : null }); }
     catch (e) { if (!(e instanceof CopyError)) throw e; items.push({ ...base, outcome: 'skipped', message: e.message }); }
   }
   return items;

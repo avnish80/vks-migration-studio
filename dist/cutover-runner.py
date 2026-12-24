@@ -135,6 +135,11 @@ def frozen(r,receipt):
             if p.get('status',{}).get('phase') not in ('Succeeded','Failed'):running.append(ns+'/'+p['metadata']['name'])
     receipt['running']=sorted(running)[:50];receipt['runningCount']=len(running)
     if running:raise Refused(str(len(running))+' Pod'+('s' if len(running)!=1 else '')+' still run on the source: '+', '.join(sorted(running)[:5])+('…' if len(running)>5 else '')+'. Scale the application to zero there and wait for its Pods to end.')
+    # Which claims these are: one deleted and made again under the same name is not the one an earlier copy moved.
+    receipt['sourceClaims']=[]
+    for c in r['claims']:
+        o=get(src['context'],['pvc','-n',c['namespace'],c['name']])
+        if o and o['metadata'].get('uid'):receipt['sourceClaims'].append({'namespace':c['namespace'],'name':c['name'],'uid':o['metadata']['uid']})
     receipt['checks'].append({'name':'application stopped','ok':True,'detail':('No Pod of this group runs in ' if partial else 'No Pod runs in ')+', '.join(r['namespaces'])+' on the source.'})
     receipt['status']='Passed'
 

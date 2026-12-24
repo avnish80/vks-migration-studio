@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.16` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.16`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.17` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.17`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.16
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.17
 docker exec vks-studio cat /data/token
 ```
 
@@ -234,6 +234,17 @@ cutover: you stop the application, the final copy sends the last changes, and th
   Pod Security for its length. Choose a longer interval if that is too much churn.
 - The audit log records starting, pausing and stopping a sync and every failed pass, not each pass
   that worked.
+
+**What counts as moved.** A volume is moved when a final copy, or a Velero move, of that very claim
+has finished. A claim that was deleted and made again under the same name is a new one, and after a
+rollback or an abandoned cutover an earlier copy is out of date, since the application wrote on the
+source again. The stopped check reads each claim's identity from the cluster for this. Once the
+application is brought up on the target, and after the cutover, the engine refuses every copy to it.
+
+**Workloads that are gone.** What an earlier inventory had and the last one has not is listed under
+*No longer on the source* on the Applications tab. It is not counted and takes no part in a cutover.
+*Remove* deletes the Studio's record of it, with its pilot plans and evidence; nothing changes on a
+cluster. A workload in a group is kept until it is taken out of the group.
 
 **Part of a namespace.** A cutover with *GitOps deploys it* or *I deploy it myself* may cover some of
 a namespace's workloads. The stopped check then looks only at the Pods of the group's workloads and

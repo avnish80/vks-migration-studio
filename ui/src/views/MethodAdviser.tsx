@@ -22,7 +22,7 @@ export function slowerChoice(w: Ways): { chosen: Way; better: Way } | null {
  * Ways to move this group's volumes, side by side: how long the copying takes and how much of it
  * falls inside the downtime. Planning figures from sizes and an assumed throughput; nothing is run.
  */
-export function MethodAdviser({ groupId, refresh }: { groupId: string; refresh?: string }) {
+export function MethodAdviser({ groupId, refresh, onDecided }: { groupId: string; refresh?: string; /** Called once a decision is saved. */ onDecided?: () => void }) {
   const [rate, setRate] = useState('100');
   const [ways, setWays] = useState<Ways>();
   const [method, setMethod] = useState('');
@@ -46,7 +46,7 @@ export function MethodAdviser({ groupId, refresh }: { groupId: string; refresh?:
   const decide = () => {
     setSaving(true); setSaid(undefined);
     api<{ volumes: number; kept: number }>(`/api/groups/${groupId}/method`, { method: 'POST', body: JSON.stringify({ method: pickedMethod, ...(pickedClass ? { targetClass: pickedClass } : {}) }) })
-      .then(r => { setSaid({ ok: true, text: `Decided for ${r.volumes} volume${r.volumes === 1 ? '' : 's'}${r.kept ? `; ${r.kept} already moved kept as they are` : ''}.` }); setStamp(n => n + 1); })
+      .then(r => { setSaid({ ok: true, text: `Decided for ${r.volumes} volume${r.volumes === 1 ? '' : 's'}${r.kept ? `; ${r.kept} already moved kept as they are` : ''}.` }); setStamp(n => n + 1); onDecided?.(); })
       .catch((e: unknown) => setSaid({ ok: false, text: e instanceof Error ? e.message : 'The decision could not be saved.' }))
       .finally(() => setSaving(false));
   };

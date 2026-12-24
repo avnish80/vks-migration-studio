@@ -4,6 +4,8 @@ import type { Config } from '../config.js';
 import type { Core } from '../core.js';
 import type { DB } from '../db/index.js';
 import { changeSync, DEFAULT_INTERVAL, startSync, syncView } from '../sync.js';
+import { claimUids, copiesCountFrom, movedClaims, targetInUse } from '../moved.js';
+import { isGone, latestSourceSnapshot } from '../inventory.js';
 import { getBlob } from '../blobs.js';
 import { record } from '../audit.js';
 import { CopyError, dataContext } from '../copy.js';
@@ -115,6 +117,11 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const methodOf = (v: MoverRow) => decidedMethod.get(v.id) ?? v.method;
     const copies = await db.selectFrom('copies').select(['claim_id', 'state']).where('project_id', '=', p.id).where('state', '!=', 'Discarded').orderBy('created_at').execute();
     const copyState = new Map(copies.map(c => [c.claim_id, c.state]));
+    // "Copied" is only said of the claim that was copied, and not of one the application has written to since.
+    const uids = claimUids(inventory), movedOf = new Map<string, Set<string>>();
+    for (const g of rows) movedOf.set(g.id, await movedClaims(db, p.id, volumes.map(v => ({ id: v.id, uid: uids.get(v.id) ?? null })), await copiesCountFrom(db, g.id)));
+    const copyOf = (groupId: string, claimId: string) => { const s = copyState.get(claimId) ?? null; return s === 'Copied' && !movedOf.get(groupId)?.has(claimId) ? null : s; };
+    const latest = await latestSourceSnapshot(db, p.id);
     // Data logins are per namespace; which exist is read once.
     let contexts: Set<string> | null = null, clusters: { source?: string; target?: string } = {};
     try {
@@ -137,7 +144,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const syncs = new Map<string, Awaited<ReturnType<typeof syncView>>>();
     for (const g of rows) syncs.set(g.id, await syncView(db, g.id));
     const grouped = new Set(memberRows.map(m => m.resource_id));
-    const applications = workloads.filter(w => w.state !== 'NotInLatestSnapshot' && effectivePlatform(w.platform, w.platform_override) === null);
+    const applications = workloads.filter(w => !isGone(w, latest) && effectivePlatform(w.platform, w.platform_override) === null);
     return {
       veleroLogins: velero,
       ungrouped: applications.filter(w => !grouped.has(w.resource_id)).length,
@@ -147,7 +154,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
         const members = memberRows.filter(m => m.group_id === g.id).map(m => {
           const w = byResource.get(m.resource_id), pm = piloting.get(m.resource_id);
           const [namespace = '', kind = '', ...rest] = m.resource_id.split('/');
-          return { resource: m.resource_id, namespace, kind, name: rest.join('/'), present: !!w && w.state !== 'NotInLatestSnapshot', workloadId: w?.id ?? null, state: w?.state ?? null, blockers: w?.blockers ?? 0, reviews: w?.reviews ?? 0,
+          return { resource: m.resource_id, namespace, kind, name: rest.join('/'), present: !!w && !isGone(w, latest), workloadId: w?.id ?? null, state: w?.state ?? null, blockers: w?.blockers ?? 0, reviews: w?.reviews ?? 0,
             plan: pm?.plan ? { id: pm.plan.id, blockers: pm.plan.blockers } : null, run: pm?.run ? { id: pm.run.id, state: pm.run.state } : null };
         });
         const ids = new Set(members.map(m => m.resource));
@@ -168,8 +175,8 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
           pilots: members.filter(m => m.present).reduce<Record<string, number>>((acc, m) => { const k = m.run?.state ?? (m.plan ? (m.plan.blockers ? 'Plan blocked' : 'Planned') : 'No plan'); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}),
           volumes: {
             count: mine.length, gib: Math.round(mine.reduce((n, v) => n + (v.gib ?? 0), 0) * 10) / 10, decided: mine.filter(v => decided.has(v.id)).length,
-            byMethod: count(methodOf), copies: count(v => copyState.get(v.id) ?? 'No copy'),
-            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyState.get(v.id) ?? null })),
+            byMethod: count(methodOf), copies: count(v => copyOf(g.id, v.id) ?? 'No copy'),
+            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyOf(g.id, v.id) })),
           },
           cutover: cutovers.get(g.id) ?? null, sync: syncs.get(g.id) ?? null,
           logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
@@ -253,6 +260,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
     const b = request.body ?? {};
     if (b.nonRoot && b.relaxPodSecurity) return reply.code(400).send({ error: 'BadRequest', message: 'Choose either to run without root or to relax Pod Security, not both.' });
+    const used = await targetInUse(db, g.id); if (used) return reply.code(409).send({ error: 'Conflict', message: used });
     return prepareGroupCopies(db, core, g, { nonRoot: b.nonRoot ?? false, relaxPodSecurity: b.relaxPodSecurity ?? false, strategy: b.strategy ?? 'loadbalancer' });
   });
 
@@ -280,6 +288,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
   /** First copy, applications running, for every prepared copy of the group. */
   app.post<{ Params: { gid: string } }>('/api/groups/:gid/copies/seed', async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    const used = await targetInUse(db, g.id); if (used) return reply.code(409).send({ error: 'Conflict', message: used });
     return reply.code(202).send(await seedGroupCopies(db, core, config, copyJobs, g));
   });
 
@@ -288,6 +297,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, writersStopped: { type: 'boolean' } } } },
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    const used = await targetInUse(db, g.id); if (used) return reply.code(409).send({ error: 'Conflict', message: used });
     try { return reply.code(202).send({ id: await requestGroupFinal(db, groupJobs, g, request.body ?? {}) }); }
     catch (e) { return fail(reply, e); }
   });
@@ -297,6 +307,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, writersStopped: { type: 'boolean' } } } },
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    const used = await targetInUse(db, g.id); if (used) return reply.code(409).send({ error: 'Conflict', message: used });
     try { return reply.code(202).send({ id: await requestGroupVelero(db, core, config, copyJobs, g, request.body ?? {}) }); }
     catch (e) { return fail(reply, e); }
   });
@@ -401,7 +412,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const strategy = mover.METHODS[request.body.method]?.strategy;
     if (!strategy) return reply.code(400).send({ error: 'BadRequest', message: 'Unknown method.' });
     const storage = core.modules.storage as { validateSettings: (raw: unknown, settings: unknown) => Record<string, Record<string, string>> };
-    const moved = new Set((await db.selectFrom('copies').select('claim_id').where('project_id', '=', g.project_id).where('claim_id', 'in', claims.map(c => c.id)).where('state', '=', 'Copied').execute()).map(c => c.claim_id));
+    const moved = await movedClaims(db, g.project_id, claims, await copiesCountFrom(db, g.id));
     const existing = new Map((await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', g.project_id).where('claim_id', 'in', claims.map(c => c.id)).execute())
       .map(d => { try { return [d.claim_id, JSON.parse(d.decision) as Record<string, string>] as const; } catch { return [d.claim_id, {} as Record<string, string>] as const; } }));
     const todo = claims.filter(c => !moved.has(c.id));

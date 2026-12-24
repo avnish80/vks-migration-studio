@@ -3,6 +3,7 @@ import type { Config } from '../config.js';
 import type { Core } from '../core.js';
 import type { DB } from '../db/index.js';
 import type { JobRunner } from '../jobs.js';
+import { claimTargetInUse } from '../moved.js';
 import { abandonAttempt, CopyError, copySummary, copyView, createCopy, discardCopy, requestCopy, type Phase } from '../copy.js';
 
 const fail = (reply: FastifyReply, e: unknown) => {
@@ -24,6 +25,8 @@ export function copyRoutes(app: FastifyInstance, db: DB, core: Core, config: Con
   }, async (request, reply) => {
     if (request.body.nonRoot && request.body.relaxPodSecurity) return reply.code(400).send({ error: 'BadRequest', message: 'Choose either to run without root or to relax Pod Security, not both.' });
     try {
+      const used = await claimTargetInUse(db, core, request.params.id, request.body.claimId);
+      if (used) throw new CopyError(409, used);
       const id = await createCopy(db, core, request.params.id, request.body.claimId, { nonRoot: request.body.nonRoot ?? false, relaxPodSecurity: request.body.relaxPodSecurity ?? false, strategy: request.body.strategy ?? 'loadbalancer' });
       return reply.code(201).send(await copyView(db, config, id));
     } catch (e) { return fail(reply, e); }
@@ -39,6 +42,9 @@ export function copyRoutes(app: FastifyInstance, db: DB, core: Core, config: Con
       schema: { body: { type: 'object', additionalProperties: false, properties: { confirmTarget: { type: 'string', maxLength: 600 }, writersStopped: { type: 'boolean' } } } },
     }, async (request, reply) => {
       try {
+        const c = phase === 'verify' ? undefined : await db.selectFrom('copies').select(['project_id', 'claim_id']).where('id', '=', request.params.cid).executeTakeFirst();
+        const used = c ? await claimTargetInUse(db, core, c.project_id, c.claim_id) : null;
+        if (used) throw new CopyError(409, used);
         const { attemptId, projectId } = await requestCopy(db, config, request.params.cid, phase as Phase, request.body ?? {});
         try { await jobs.enqueue('copy', { copyId: request.params.cid, attemptId }, projectId); }
         catch (e) { await abandonAttempt(db, request.params.cid, attemptId); throw e; }

@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { behind, syncLine, SyncPanel } from '../src/views/SyncPanel';
 import { GroupCutover } from '../src/views/GroupCutover';
+import { GoneWorkloads } from '../src/views/Project';
 import { nextAction, stagesOf } from '../src/groupStage';
-import type { AppGroup, GroupCutoverView, GroupSync } from '../src/api';
+import type { AppGroup, GroupCutoverView, GroupSync, Workload } from '../src/api';
 
 const NOW = Date.parse('2026-12-24T10:00:00Z');
 const id = 'shop/PersistentVolumeClaim/data';
@@ -71,5 +72,35 @@ describe('keep in sync', () => {
     render(<GroupCutover group={g} busy={false} run={run} />);
     expect(screen.getByRole('button', { name: 'Run the final copy' })).toBeTruthy();
     expect(screen.getByText(/The final copy sends only what changed since/)).toBeTruthy();
+  });
+
+  it('says that the final copy runs instead of offering it again, and names what failed', () => {
+    const step = (key: string, status: 'done' | 'ready' | 'blocked') => ({ key, title: key, status, blocked: null, detail: `${key} detail`, at: null });
+    const cutover = { id: 'c1', state: 'Open', source: 'manual', startedAt: '2026-12-24T09:00:00Z', closedAt: null, problem: null, next: null, steps: [step('frozen', 'done'), step('data', 'blocked')], addresses: [], rollback: [] } as GroupCutoverView;
+    const at = (copy: string) => { const g = group({ cutover }); return { ...g, volumes: { ...g.volumes, items: g.volumes.items.map(v => ({ ...v, copy })) } }; };
+    const { unmount } = render(<GroupCutover group={at('Finalizing')} busy={false} run={run} />);
+    expect(screen.getByText(/Final copy running: 1 volume still to finish/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Run the final copy' })).toBeNull();
+    unmount();
+    render(<GroupCutover group={at('FinalFailed')} busy={false} run={run} />);
+    expect(screen.getByText(/The final copy failed for shop\/data/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Run the final copy' })).toBeTruthy();
+  });
+
+  it('lists workloads that are gone apart, and removes them only when confirmed', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => { calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined }); return new Response(JSON.stringify({ removed: 1, kept: [{ resource: 'ch/Deployment/op', reason: 'in group ch' }] }), { status: 200, headers: { 'content-type': 'application/json' } }); }));
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const items = [{ id: 'w1', namespace: 'old', name: 'writer', kind: 'Deployment', gone: true }, { id: 'w2', namespace: 'ch', name: 'op', kind: 'Deployment', gone: true }] as unknown as Workload[];
+    const removed = vi.fn();
+    render(<GoneWorkloads projectId="p1" items={items} onOpen={() => undefined} onRemoved={removed} />);
+    expect(screen.getByText('No longer on the source (2)')).toBeTruthy();
+    fireEvent.click(screen.getByText('Remove all 2'));
+    expect(calls).toEqual([]);
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByLabelText('Remove old/writer'));
+    await waitFor(() => expect(removed).toHaveBeenCalled());
+    expect(calls).toEqual([{ url: '/api/projects/p1/workloads/remove-gone', body: { ids: ['w1'] } }]);
+    expect(await screen.findByText(/1 removed\. Kept: ch\/Deployment\/op \(in group ch\)/)).toBeTruthy();
+    confirm.mockRestore();
   });
 });

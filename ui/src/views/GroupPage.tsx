@@ -14,7 +14,7 @@ const RESULT: Record<string, string> = { Running: 'running…', Done: 'done', Re
  * holds beside it. The stage that is next opens first; the others stay one click away.
  */
 export function GroupPage({ projectId, projectName, snapshotId, groupId, applications, onBack }: { projectId: string; projectName: string; snapshotId: string | null; groupId: string; applications: Workload[]; onBack: () => void }) {
-  const { list, failed } = useGroups(projectId, snapshotId);
+  const { list, failed, reload } = useGroups(projectId, snapshotId);
   const [chosen, setChosen] = useState<GroupPageStage>();
   if (!list) return failed ? <p className="hint">The group could not be read.</p> : null;
   const group = list.items.find(g => g.id === groupId);
@@ -22,6 +22,9 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
   const stage = chosen ?? currentStage(group), last = group.lastAction;
   // Older engines report only the last action.
   const activity = group.history?.length ? group.history : last ? [{ id: last.id, kind: last.kind, state: last.state, at: last.at, note: last.note }] : [];
+  // The final copy's action is over once its checks passed and the copies were started; what counts is the copies.
+  const result = (a: { kind: string; state: string }, i: number) => a.kind === 'final' && a.state === 'Done' && activity.findIndex(x => x.kind === 'final') === i
+    ? group.volumes.copies['Finalizing'] ? 'copying…' : group.volumes.copies['FinalFailed'] ? 'failed' : 'done' : RESULT[a.state] ?? a.state;
   return (
     <>
       <p className="crumbs"><button className="link" type="button" onClick={onBack}>{projectName}</button> <span className="hint">/ Groups /</span> {group.name}</p>
@@ -36,8 +39,8 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
       <div className="card"><StageStrip group={group} selected={stage} onSelect={setChosen} /></div>
       <div className="split">
         <div className="split-main">
-          {stage === 'data' && <MethodAdviser groupId={groupId} refresh={JSON.stringify(group.volumes.byMethod)} />}
-          <Groups projectId={projectId} snapshotId={snapshotId} applications={applications} page={{ groupId, stage }} onClose={onBack} /></div>
+          {stage === 'data' && <MethodAdviser groupId={groupId} refresh={JSON.stringify(group.volumes.byMethod)} onDecided={reload} />}
+          <Groups projectId={projectId} snapshotId={snapshotId} applications={applications} page={{ groupId, stage }} onClose={onBack} signal={JSON.stringify([group.volumes.items.map(v => [v.decided, v.method, v.copy]), group.sync ?? null, group.cutover?.state ?? null])} /></div>
         <aside className="split-side">
           <div className="card">
             <h3>In this group</h3>
@@ -47,7 +50,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
           <div className="card">
             <h3>Activity</h3>
             {activity.length === 0 && <p className="hint">Nothing has been run for this group yet.</p>}
-            <ul className="plain activity">{activity.map(a => <li key={a.id}><strong>{ACTION[a.kind] ?? a.kind}</strong> · {RESULT[a.state] ?? a.state}<div className="hint">{new Date(a.at).toLocaleString()}{a.note ? ` · ${a.note}` : ''}</div></li>)}</ul>
+            <ul className="plain activity">{activity.map((a, i) => <li key={a.id}><strong>{ACTION[a.kind] ?? a.kind}</strong> · {result(a, i)}<div className="hint">{new Date(a.at).toLocaleString()}{a.note ? ` · ${a.note}` : ''}</div></li>)}</ul>
           </div>
         </aside>
       </div>

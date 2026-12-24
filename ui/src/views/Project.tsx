@@ -77,8 +77,10 @@ export function ProjectView({ id, tab: asked, groupId }: { id: string; tab?: str
     return () => clearInterval(t);
   }, [active.length, id, load, applyJobs]);
 
-  const apps = useMemo(() => workloads?.items.filter(w => !w.platform) ?? [], [workloads]);
-  const platform = useMemo(() => workloads?.items.filter(w => w.platform) ?? [], [workloads]);
+  // What is no longer on the source is a record only: it is not counted, and listed apart.
+  const apps = useMemo(() => workloads?.items.filter(w => !w.platform && !w.gone) ?? [], [workloads]);
+  const platform = useMemo(() => workloads?.items.filter(w => w.platform && !w.gone) ?? [], [workloads]);
+  const gone = useMemo(() => workloads?.items.filter(w => w.gone) ?? [], [workloads]);
   const [view, setView] = useState<'apps' | 'platform'>('apps');
   if (!project) return error ? <div className="alert error" role="alert">{error}</div> : <p aria-busy="true">Loading…</p>;
 
@@ -179,6 +181,7 @@ export function ProjectView({ id, tab: asked, groupId }: { id: string; tab?: str
         </div>
         {view === 'platform' && <p className="hint">Services that come with the cluster or its platform: VKS system components, Carvel packages, mesh, certificates, identity and backup. They are usually installed on the target from its own packages rather than migrated. The counts above leave them out.</p>}
         <Workloads key={view} items={view === 'apps' ? apps : platform} platform={view === 'platform'} onOpen={setSelected} />
+        <GoneWorkloads projectId={id} items={gone} onOpen={setSelected} onRemoved={() => void load()} />
       </>)}
       {workloads && !empty && tab === 'groups' && <Groups projectId={id} snapshotId={workloads.snapshotId ?? null} applications={apps} onOpen={g => go('groups', g)} />}
       {workloads && !empty && tab === 'data' && <StatefulData projectId={id} snapshotId={workloads.snapshotId ?? null} />}
@@ -199,6 +202,34 @@ function ImportButton({ onFile, disabled }: { onFile: (f: File) => void; disable
     <button className="btn outline" type="button" disabled={disabled} onClick={() => input.current?.click()}>Import file</button>
     <input ref={input} type="file" accept=".json,application/json" hidden onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ''; }} />
   </>);
+}
+
+/** Workloads the source had once and does not have now. Kept for their history until someone removes them. */
+export function GoneWorkloads({ projectId, items, onOpen, onRemoved }: { projectId: string; items: Workload[]; onOpen: (id: string) => void; onRemoved: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [said, setSaid] = useState<string>();
+  if (!items.length && !said) return null;
+  const remove = async (ids?: string[]) => {
+    if (!window.confirm(`Remove ${ids ? 'this workload' : `these ${items.length} workloads`} from the Studio? Their pilot plans and evidence are removed too. Nothing changes on a cluster.`)) return;
+    setBusy(true); setSaid(undefined);
+    try {
+      const r = await api<{ removed: number; kept: { resource: string; reason: string }[] }>(`/api/projects/${projectId}/workloads/remove-gone`, { method: 'POST', body: JSON.stringify(ids ? { ids } : {}) });
+      setSaid(`${r.removed} removed.${r.kept.length ? ` Kept: ${r.kept.map(k => `${k.resource} (${k.reason})`).join(', ')}. Take it out of its group, or close its pilot, first.` : ''}`);
+      onRemoved();
+    } catch (e) { setSaid(e instanceof Error ? e.message : 'They could not be removed.'); }
+    finally { setBusy(false); }
+  };
+  return (
+    <details className="archived-list">
+      <summary>No longer on the source ({items.length})</summary>
+      <p className="hint">These were on the source in an earlier inventory and were gone at the last one. They are not counted and take no part in a migration. One that comes back is listed with the others again.</p>
+      <ul className="plain">{items.map(w => (
+        <li key={w.id}><button className="link" type="button" onClick={() => onOpen(w.id)}>{w.namespace}/{w.name}</button> <span className="hint">{w.kind}</span>{' '}
+          <button className="link" type="button" disabled={busy} aria-label={`Remove ${w.namespace}/${w.name}`} onClick={() => void remove([w.id])}>Remove</button></li>))}</ul>
+      {items.length > 1 && <div className="actions"><button className="btn outline" type="button" disabled={busy} onClick={() => void remove()}>Remove all {items.length}</button></div>}
+      {said && <p role="status">{said}</p>}
+    </details>
+  );
 }
 
 function Workloads({ items, platform, onOpen }: { items: Workload[]; platform: boolean; onOpen: (id: string) => void }) {

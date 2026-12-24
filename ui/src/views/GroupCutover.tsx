@@ -50,6 +50,7 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
   const unprepared = (group.volumes?.items ?? []).filter(v => v.method === 'rsync-copy' && !v.copy).length;
   // A pass of the sync that is still running holds the claim: the final copy follows it.
   const copying = (group.volumes?.items ?? []).filter(v => v.copy === 'Seeding').length;
+  const finishing = (group.volumes?.items ?? []).filter(v => v.copy === 'Finalizing').length, unfinished = (group.volumes?.items ?? []).filter(v => v.copy === 'FinalFailed').map(v => `${v.namespace}/${v.name}`);
   const traffic = (c?.addresses ?? []).filter(a => !a.monitoring), scraped = (c?.addresses ?? []).filter(a => a.monitoring);
 
   return (
@@ -105,12 +106,15 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
                   {s.key === 'bringup' && isNext && c.source !== 'velero' && (group.volumes?.count ?? 0) > 0 && (
                     <p className="hint">The moved volumes are picked up only when the application asks for claims of the same names, in the same namespaces: keep the installation's name, namespace, replica count and volume sizes as on the source. {operators.length > 0 ? `On the source ${operators.join(', ')} ${operators.length > 1 ? 'are' : 'is'} run by an operator: install that operator on the target first and wait until it runs, then the application. ` : ''}An add-on or Helm form may default to another namespace; check it before you install. Afterwards the claims on the target must still be the same ones, not new and empty.</p>
                   )}
-                  {s.key === 'data' && s.status !== 'done' && group.sync && move?.path === '/copies/final' && <p className="hint">{group.sync.asOf ? `Kept in sync: the target is ${behind(group.sync.asOf)}. The final copy sends only what changed since.` : 'The first pass has not finished for every volume: the final copy will have to copy the rest while the application is stopped.'}</p>}
+                  {s.key === 'data' && s.status !== 'done' && finishing === 0 && unfinished.length > 0 && <div className="alert warn" role="status">The final copy failed for {unfinished.join(', ')}. The reason and the log are with the volume, on the project's Data tab. Run the final copy again when it is solved.</div>}
+                  {s.key === 'data' && s.status !== 'done' && finishing === 0 && group.sync && move?.path === '/copies/final' && <p className="hint">{group.sync.asOf ? `Kept in sync: the target is ${behind(group.sync.asOf)}. The final copy sends only what changed since.` : 'The first pass has not finished for every volume: the final copy will have to copy the rest while the application is stopped.'}</p>}
                   {RUN[s.key] && (isNext || again) && !(s.key === 'bringup' && c.source !== 'velero') && (
                     <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => void run(() => post(`/cutover/${s.key}`))}>{again ? `${RUN[s.key]} again` : RUN[s.key]}</button></div>
                   )}
                   {s.key === 'data' && s.status === 'blocked' && step('frozen')?.status === 'done' && (move
-                    ? unprepared > 0 && move.path === '/copies/final'
+                    ? finishing > 0
+                      ? <p role="status">Final copy running: {finishing} volume{finishing === 1 ? '' : 's'} still to finish. Leave the application stopped, and do not start it on the target yet.</p>
+                      : unprepared > 0 && move.path === '/copies/final'
                       ? <p className="hint">{unprepared} volume{unprepared === 1 ? ' has' : 's have'} no copy prepared yet. Prepare the copies on this group's Data stage (the data logins are needed), then come back here for the final copy.</p>
                       : copying > 0 && move.path === '/copies/final'
                       ? <p role="status">{copying} volume{copying === 1 ? ' is' : 's are'} still being copied. The final copy can start when that pass has finished; leave the application stopped.</p>
