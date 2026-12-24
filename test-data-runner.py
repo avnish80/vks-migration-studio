@@ -52,6 +52,7 @@ FAKE_MIGRATE='''#!/usr/bin/env python3
 import json,os,sys
 json.dump(sys.argv[1:],open(os.environ['FAKE_ARGS'],'w'))
 print('copying',flush=True);act=os.environ.get('FAKE_ACT','')
+if act.startswith('say:'):print(act[4:],flush=True);act=''
 if act=='hang':
     import signal,time
     signal.signal(signal.SIGTERM,lambda *_:(print('cleaned up',flush=True),sys.exit(130)))
@@ -276,4 +277,27 @@ strict_both=both(same,same);strict_both['dst']['namespaces']['app']['metadata'][
 r,_,after=run('verify',req(phase='verify',relaxPodSecurity=True),strict_both)
 assert r['status']=='Passed' and all(x['restored'] for x in r['podSecurity']) and after['dst']['namespaces']['app']['metadata']['labels'][E]=='restricted',r
 refused(run('verify',req(phase='verify'),strict_both)[0],'restricted Pod Security Standard')
+# A pass that keeps the target in sync removes files that are gone from the source, but only in a claim the Studio made.
+r,args,_=run('copy',req(mirror=True))
+assert r['status']=='Passed' and r['targetCreated'] and r['deletedExtraneous'] is True and '--dest-delete-extraneous-files' in args,(r,args)
+r,args,_=run('copy',req())
+assert r['deletedExtraneous'] is False and '--dest-delete-extraneous-files' not in args
+r,args,_=run('copy',req(mirror=True),changed(dst__pvcs={'app/data':pvc('app','data','t-uid','pv-t')},dst__pvs={'pv-t':pv('pv-t','t-uid',handle='other')}))
+assert r['status']=='Passed' and r['deletedExtraneous'] is False and '--dest-delete-extraneous-files' not in args,(r,args)
+refused(run('copy',req(phase='final',mirror=True))[0],'Invalid copy request')
+refused(run('copy',req(mirror='yes'))[0],'Invalid copy request')
+# Files that vanish while the application runs do not fail its copy; with no writer, or with any other error, they do.
+live=changed(src__pods={'app':[pod('web-0','data')]})
+r,_,_=run('copy',req(mirror=True),live,env={'FAKE_EXIT':'1','FAKE_ACT':'say:rsync warning: some files vanished before they could be transferred (code 24) at main.c(1338) [sender=3.4.1]'})
+assert r['status']=='Passed' and r['vanished'] is True,r
+r,_,_=run('copy',req(mirror=True),env={'FAKE_EXIT':'1','FAKE_ACT':'say:rsync warning: some files vanished before they could be transferred (code 24) at main.c(1338) [sender=3.4.1]'})
+assert r['status']=='Failed','no application was running'
+r,_,_=run('copy',req(mirror=True),live,env={'FAKE_EXIT':'1','FAKE_ACT':'say:rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1338) [sender=3.4.1]'})
+assert r['status']=='Failed' and 'vanished' not in r
+# pv-migrate itself only warns about them and succeeds: fine in a live pass, not in a final copy.
+warned={'FAKE_ACT':'say:12:25:59 WRN Some source files vanished during the transfer and were skipped, re-run to copy them'}
+r,_,_=run('copy',req(mirror=True),live,env=warned);assert r['status']=='Passed' and r['vanished'] is True,r
+r,_,_=run('copy',req(phase='final'),env=warned);assert r['status']=='Failed' and 'still writing' in r['reason'],r
+r,_,_=run('copy',req(mirror=True),live,env={'FAKE_EXIT':'1'})
+assert r['status']=='Failed'
 print('data runner ok')

@@ -146,4 +146,17 @@ assert.doesNotThrow(()=>D.recommend({kind:'List',items:[pvc('x','odd','lots','c'
  assert.equal(mixed.methods.find(x=>x.method==='rsync-copy').fitsAll,false);assert.equal(mixed.shortestDowntime,'velero-kopia');
  assert.deepEqual(D.compare([],{}).methods,[]);
 }
+// How each workload of a group moves: what was decided, else the least downtime the Studio runs itself.
+{const rows=D.recommend(source,target,{}).rows,plan=(ids,chosen={})=>D.workloadPlan(rows.map(r=>({...r,chosen:chosen[r.id]||null})),ids);
+ const user=rows.find(r=>r.id==='app/PersistentVolumeClaim/files').consumers[0],id=user.split('/').length>2?user:'app/'+user;
+ const [w,none]=plan([id,'app/Deployment/not-there']);
+ assert.equal(w.way,'rsync-copy');assert.equal(w.decided,false);assert(w.volumes>=1);
+ assert.deepEqual([none.way,none.volumes,none.decided],['redeploy',0,true]);
+ const mine=rows.filter(r=>r.consumers.includes(user)).map(r=>r.id);
+ const [v]=plan([id],Object.fromEntries(mine.map(m=>[m,'velero-kopia'])));assert.equal(v.way,'velero-kopia');assert.equal(v.decided,true);
+ const disk=[{...rows[0],kind:'PersistentVolumeClaim',namespace:'x',consumers:['x/Deployment/a'],volumeMode:'Filesystem',method:'fcd-adoption',alternatives:['rsync-copy'],application:null,chosen:null,gib:5}];
+ assert(D.workloadPlan(disk,['x/Deployment/a'])[0].less.includes('Zero-copy'));
+ assert.equal(D.workloadPlan([{...disk[0],volumeMode:'Block'}],['x/Deployment/a'])[0].way,'velero-kopia');
+ assert.equal(D.workloadPlan([{...disk[0],chosen:'rsync-copy'},{...disk[0],chosen:'velero-kopia'}],['x/Deployment/a'])[0].way,'mixed');
+}
 console.log('datamover ok');

@@ -35,7 +35,7 @@ interface Receipt { status?: string; reason?: string; warning?: string; sourceCl
 /** The data login for a namespace is found by name: "<cluster context>-data-<namespace>". */
 export const dataContext = (clusterContext: string, namespace: string) => `${clusterContext}-data-${namespace}`;
 
-async function projectClusters(db: DB, projectId: string) {
+export async function projectClusters(db: DB, projectId: string) {
   const p = await db.selectFrom('projects').select(['id', 'source_cluster_id', 'target_cluster_id']).where('id', '=', projectId).executeTakeFirst();
   if (!p) throw new CopyError(404, 'No project with that id.');
   if (!p.source_cluster_id || !p.target_cluster_id) throw new CopyError(409, 'Choose the project\'s source and target clusters first.');
@@ -73,7 +73,7 @@ export async function createCopy(db: DB, core: Core, projectId: string, claimId:
 export interface StepBody { confirmTarget?: string; writersStopped?: boolean }
 
 /** Starts a seed or final copy: checks the state, the confirmation and the logins, then marks the copy busy. */
-export async function requestCopy(db: DB, config: Config, copyId: string, phase: Phase, body: StepBody): Promise<{ attemptId: string; projectId: string }> {
+export async function requestCopy(db: DB, config: Config, copyId: string, phase: Phase, body: StepBody, options: { /** One of the repeated passes that keep a group in sync: only its failures are audited. */ sync?: boolean } = {}): Promise<{ attemptId: string; projectId: string }> {
   const copy = await db.selectFrom('copies').selectAll().where('id', '=', copyId).executeTakeFirst();
   if (!copy) throw new CopyError(404, 'No copy with that id.');
   if (phase === 'verify' ? !VERIFIABLE.includes(copy.state as CopyState) : !RESTING.includes(copy.state as CopyState)) throw new CopyError(409, phase === 'verify' ? `This copy is ${copy.state}; there is nothing to compare yet.` : `This copy is ${copy.state}; it cannot start a ${phase} copy now.`);
@@ -105,7 +105,7 @@ export async function requestCopy(db: DB, config: Config, copyId: string, phase:
     if (e instanceof Error && /UNIQUE/i.test(e.message)) throw new CopyError(409, 'A newer copy of this claim exists. Compare that one.');
     throw e;
   }
-  await record(db, `copy.${phase}.requested`, `project/${copy.project_id}`, { copy: copyId, claim: copy.claim_id, attempt: copy.attempts + 1 });
+  if (!options.sync) await record(db, `copy.${phase}.requested`, `project/${copy.project_id}`, { copy: copyId, claim: copy.claim_id, attempt: copy.attempts + 1 });
   return { attemptId, projectId: copy.project_id };
 }
 
@@ -193,13 +193,13 @@ async function settle(db: DB, copyId: string, attemptId: string, phase: Phase, p
 }
 
 type CopyRecord = { id: string; project_id: string; namespace: string; claim: string; target_class: string; options: string; source_claim_uid: string | null; target_claim_uid: string | null };
-async function buildRequest(db: DB, config: Config, copy: CopyRecord, phase: Phase, attempt: number, timeoutSeconds: number) {
+async function buildRequest(db: DB, config: Config, copy: CopyRecord, phase: Phase, attempt: number, timeoutSeconds: number, mirror = false) {
   const clusters = await projectClusters(db, copy.project_id);
   const opts = JSON.parse(copy.options) as CopyOptions;
   const side = (s: 'source' | 'target') => ({ context: dataContext(clusters[s].context, copy.namespace), namespace: copy.namespace, claim: copy.claim, clusterUid: clusters[s].uid });
   return {
     kind: 'VolumeCopyRequest', phase, copyId: copy.id, operationId: `c${copy.id.replace(/-/g, '').slice(0, 12)}-${attempt}`,
-    source: side('source'), target: side('target'), createClass: copy.target_class, strategy: opts.strategy, nonRoot: opts.nonRoot, relaxPodSecurity: opts.relaxPodSecurity === true,
+    source: side('source'), target: side('target'), createClass: copy.target_class, strategy: opts.strategy, nonRoot: opts.nonRoot, relaxPodSecurity: opts.relaxPodSecurity === true, ...(mirror ? { mirror: true } : {}),
     valuesFiles: config.pvMigrateValues ? [config.pvMigrateValues] : [], timeoutSeconds, ...(config.verifyImage ? { verifyImage: config.verifyImage } : {}),
     expect: { ...(copy.source_claim_uid ? { sourceClaimUid: copy.source_claim_uid } : {}), ...(copy.target_claim_uid ? { targetClaimUid: copy.target_claim_uid } : {}) },
   };
@@ -237,11 +237,25 @@ async function inTurn<T>(key: string | null, work: () => Promise<T>): Promise<T>
   finally { done(); if (namespaceTurns.get(key) === mine) namespaceTurns.delete(key); }
 }
 
+const KEEP_PASSES = 30;
+/** Passes repeat for days: older ones of this copy are forgotten with their logs. One whose Pod Security journal is unsettled is kept. */
+async function pruneSyncHistory(db: DB, config: Config, copyId: string, n: number): Promise<void> {
+  const old = await db.selectFrom('copy_attempts').select(['id', 'n']).where('copy_id', '=', copyId).where('phase', '=', 'seed').where('status', '!=', 'Running').where('n', '<=', n - KEEP_PASSES).execute();
+  // The last pass that worked says how old the target is, so it stays however long ago it was.
+  const good = await db.selectFrom('copy_attempts').select('id').where('copy_id', '=', copyId).where('phase', '=', 'seed').where('status', '=', 'Passed').orderBy('n', 'desc').limit(1).executeTakeFirst();
+  const gone = old.filter(a => a.id !== good?.id && !fs.existsSync(journalFile(config, copyId, a.n)));
+  if (!gone.length) return;
+  for (const a of gone) fs.rmSync(path.join(config.dataDir, 'copies', copyId, String(a.n)), { recursive: true, force: true });
+  await db.deleteFrom('copy_attempts').where('id', 'in', gone.map(a => a.id)).execute();
+  await db.deleteFrom('jobs').where('type', '=', 'copy').where('state', 'in', ['Succeeded', 'Failed']).where('payload', 'like', `{"copyId":"${copyId}"%"sync":true}`).where('updated_at', '<', new Date(Date.now() - 24 * 3600_000).toISOString()).execute();
+}
+
 export function copyHandler(db: DB, config: Config, options: { timeoutSeconds?: number } = {}): JobHandler {
   return {
     retryable: false,
+    quiet: payload => (payload as { sync?: boolean }).sync === true,
     async run({ payload, progress, stopping }) {
-      const { copyId, attemptId } = payload as { copyId: string; attemptId: string };
+      const { copyId, attemptId, sync } = payload as { copyId: string; attemptId: string; sync?: boolean };
       const copy = await db.selectFrom('copies').selectAll().where('id', '=', copyId).executeTakeFirst();
       const attempt = await db.selectFrom('copy_attempts').selectAll().where('id', '=', attemptId).executeTakeFirst();
       if (!copy || !attempt || attempt.status !== 'Running' || !BUSY.includes(copy.state as CopyState)) throw new JobFailure('This copy attempt is no longer waiting to run.');
@@ -250,7 +264,7 @@ export function copyHandler(db: DB, config: Config, options: { timeoutSeconds?: 
         const opts = JSON.parse(copy.options) as CopyOptions;
         const dir = copyDir(config, copyId, attempt.n);
         const timeoutSeconds = options.timeoutSeconds ?? 24 * 3600;
-        const request = await buildRequest(db, config, copy, phase, attempt.n, timeoutSeconds);
+        const request = await buildRequest(db, config, copy, phase, attempt.n, timeoutSeconds, sync === true && phase === 'seed');
         const requestFile = path.join(dir, 'request.json'), out = path.join(dir, 'receipt.json'), log = path.join(dir, 'copy.log');
         fs.writeFileSync(requestFile, JSON.stringify(request), { mode: 0o600 });
         await progress(phase === 'seed' ? 'Copying while the application runs' : phase === 'verify' ? 'Comparing source and target' : 'Final copy');
@@ -269,7 +283,8 @@ export function copyHandler(db: DB, config: Config, options: { timeoutSeconds?: 
           return receipt as Receipt | null;
         });
         const result = await settle(db, copyId, attemptId, phase, previous, receipt);
-        await record(db, `copy.${phase}.${result.status.toLowerCase()}`, `project/${copy.project_id}`, { copy: copyId, claim: copy.claim_id, attempt: attempt.n, ...(result.detail ? { reason: result.detail } : {}) });
+        if (sync) await pruneSyncHistory(db, config, copyId, attempt.n);
+        if (!sync || result.status !== 'Passed' || result.detail) await record(db, `copy.${phase}.${result.status.toLowerCase()}`, `project/${copy.project_id}`, { copy: copyId, claim: copy.claim_id, attempt: attempt.n, ...(result.detail ? { reason: result.detail } : {}) });
         if (result.status !== 'Passed') throw new JobFailure(result.detail ?? 'The copy failed.');
         return { state: result.state };
       } catch (e) {

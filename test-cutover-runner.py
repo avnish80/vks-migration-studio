@@ -185,4 +185,26 @@ svc=lambda name,ports:{'metadata':{'name':name},'spec':{'ports':ports}}
 assert M.monitoring(svc('altinity-clickhouse-operator-metrics',[{'port':8888},{'port':9999}]))
 assert M.monitoring(svc('web',[{'name':'http-metrics','port':9090}]))
 assert not M.monitoring(svc('web',[{'name':'http','port':80},{'name':'metrics','port':9090}])) and not M.monitoring(svc('clickhouse-clickhouse',[{'port':8123}])) and not M.monitoring(svc('x',[]))
+# A group that is only part of its namespace: other Pods may run, its own may not, nor any that mounts its claims.
+part=dict(partial=True,workloads=[{'namespace':'shop','kind':'Deployment','name':'web'},{'namespace':'shop','kind':'CronJob','name':'nightly'}])
+def prepared(s):
+    s['src']['deployments']['shop/web']['spec']['selector']={'matchLabels':{'app':'web'}}
+    s['src']['pods']={'shop/web-1':{**pod('shop','web-1')},'shop/db-0':pod('shop','db-0')}
+    s['src']['pods']['shop/web-1']['metadata']['labels']={'app':'web'}
+w=World();w.change(prepared)
+refused(w.run('frozen',request(**part)),'shop/web-1');refused(w.run('frozen'),'2 Pods still run')
+w.change(lambda s:s['src']['pods'].pop('shop/web-1'));passed(w.run('frozen',request(**part)));refused(w.run('frozen'),'shop/db-0')
+def mounting(s):s['src']['pods']['shop/other-1']={**pod('shop','other-1'),'spec':{'volumes':[{'persistentVolumeClaim':{'claimName':'data'}}]}}
+w.change(mounting);refused(w.run('frozen',request(**part)),'shop/other-1')
+def cron(s):s['src']['pods'].pop('shop/other-1');s['src']['pods']['shop/nightly-29-x']={**pod('shop','nightly-29-x')};s['src']['pods']['shop/nightly-29-x']['metadata']['ownerReferences']=[{'kind':'Job','name':'nightly-29'}]
+w.change(cron);refused(w.run('frozen',request(**part)),'shop/nightly-29-x')
+assert M.selects({'matchLabels':{'a':'1'},'matchExpressions':[{'key':'b','operator':'In','values':['x']}]},{'a':'1','b':'x'}) and not M.selects({'matchExpressions':[{'key':'b','operator':'NotIn','values':['x']}]},{'b':'x'})
+assert not M.selects({},{'a':'1'}) and M.selects({'matchExpressions':[{'key':'b','operator':'Strange'}]},{'a':'1'})
+# On the target only the group's own workloads and claims have to be ready.
+def target(s):
+    s['dst']['deployments']={'shop/web':{**workload('shop','web',1),'status':{'readyReplicas':1}},'shop/other':{**workload('shop','other',1),'status':{'readyReplicas':0}}}
+    s['dst']['pvc']['shop/theirs']=claim('shop','theirs','Pending')
+w=World();w.change(target);only=dict(partial=True,workloads=[{'namespace':'shop','kind':'Deployment','name':'web'}])
+r=w.run('check',request(**only));passed(r);assert [x['name'] for x in r['workloads']]==['web'] and [c['name'] for c in r['targetClaims']]==['data'],r
+refused(w.run('check',request(workloads=only['workloads'])),'Not ready yet')
 print('cutover runner ok')

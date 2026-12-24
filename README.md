@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.15` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.15`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.16` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.16`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.15
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.16
 docker exec vks-studio cat /data/token
 ```
 
@@ -208,6 +208,38 @@ use the rsync image by default). `STUDIO_COPY_PARALLEL` (default 2) sets how man
 at once. Stop the container with `docker stop -t 300` so a running copy can remove its temporary
 objects. pv-migrate generates a new SSH key pair for every copy and does not check the SSH host key,
 so run copies over a network you trust between the two clusters.
+
+### Keep a group in sync, then switch
+
+The shortest stop for a group whose volumes move with the direct copy. On the group's **Data** stage,
+decide **Direct copy** for the group, then **Keep in sync**: the engine prepares the copies, copies
+everything once while the application runs, and repeats the copy on a schedule (every 5 minutes to
+once a day). The page shows how far the target is behind, per volume. When you are ready, begin the
+cutover: you stop the application, the final copy sends the last changes, and the target comes up.
+
+- **A live copy is not consistent on its own.** A database copied while it writes cannot be started
+  from. The final copy, with the application stopped, is what makes the target usable.
+- **Files that are gone from the source are removed on the target in every pass**, in a claim the
+  Studio created; otherwise an application that keeps replacing its files would fill the target
+  volume. In a claim somebody else created nothing is ever removed, so watch its free space.
+- **When no pass starts:** once the application was checked as stopped, while another action of the
+  group runs, and after the group was cut over. A sync cannot be started for a group that was cut over.
+- **When a pass fails** the next one waits longer (up to eight times the interval); after five
+  failures in a row that volume waits for you. A missing data login pauses the sync and says why.
+  **Sync now** tries again at once.
+- Files that vanish while the application runs do not fail a pass. In a final copy they do.
+- Passes use at most `STUDIO_COPY_PARALLEL` minus one slots, so that a final copy never waits behind
+  them. With the default of 2 one volume is synced at a time: raise it for groups with many volumes.
+- Each pass creates and removes a load balancer Service on the target and, if you chose so, relaxes
+  Pod Security for its length. Choose a longer interval if that is too much churn.
+- The audit log records starting, pausing and stopping a sync and every failed pass, not each pass
+  that worked.
+
+**Part of a namespace.** A cutover with *GitOps deploys it* or *I deploy it myself* may cover some of
+a namespace's workloads. The stopped check then looks only at the Pods of the group's workloads and
+at anything that mounts its claims, and the target check only at its workloads and claims. A claim
+that a workload outside the group also uses is refused. With Velero the group must still cover whole
+namespaces.
 
 ### Move a group's volumes with Velero and S3
 

@@ -56,6 +56,7 @@ def validate_request(r):
         if not isinstance(w,dict) or w.get('kind') not in KINDS or w.get('namespace') not in ns or not isinstance(w.get('name'),str) or not NAME.match(w['name']):raise Refused('Invalid workload in the cutover request')
     for c in r.get('claims',[]) if isinstance(r.get('claims'),list) else [None]:
         if not isinstance(c,dict) or c.get('namespace') not in ns or not isinstance(c.get('name'),str) or not NAME.match(c['name']):raise Refused('Invalid claim in the cutover request')
+    if not isinstance(r.get('partial',False),bool):raise Refused('Invalid cutover request')
     return r
 
 def listed(context,resource,ns,what=None):return (get(context,[resource,'-n',ns],what) or {}).get('items',[])
@@ -95,15 +96,46 @@ def capture(r,receipt,progress_file):
     if status.get('phase')!='Completed':raise Refused('The objects backup ended as '+str(status.get('phase'))+' ('+str(status.get('errors',0))+' errors). Look at it with: velero backup describe '+name+' --details')
     receipt['status']='Passed'
 
+def selects(selector,labels):
+    """Whether a workload's own label selector matches a Pod. An operator this cannot read counts as a match:
+    a Pod is never taken for somebody else's on a guess. An empty selector selects nothing here."""
+    exact=(selector or {}).get('matchLabels') or {};rules=(selector or {}).get('matchExpressions') or []
+    if not exact and not rules:return False
+    if any(labels.get(k)!=v for k,v in exact.items()):return False
+    for e in rules:
+        k=e.get('key');op=e.get('operator');values=e.get('values') or []
+        if op=='In' and labels.get(k) not in values:return False
+        if op=='NotIn' and k in labels and labels[k] in values:return False
+        if op=='Exists' and k not in labels:return False
+        if op=='DoesNotExist' and k in labels:return False
+    return True
+
+def of_group(r,ns,pods):
+    """The Pods in a namespace that belong to the group: those its workloads select or own, and any that mounts one of its claims."""
+    context=r['source']['context'];selectors=[];cron=[w['name'] for w in r['workloads'] if w['namespace']==ns and w['kind']=='CronJob'];owners=set()
+    for w in r['workloads']:
+        if w['namespace']!=ns or w['kind']=='CronJob':continue
+        owners.add((w['kind'],w['name']))
+        o=get(context,[KINDS[w['kind']],'-n',ns,w['name']],w['kind']+'s in '+ns)
+        if o is not None:selectors.append(o.get('spec',{}).get('selector'))
+    claims={c['name'] for c in r['claims'] if c['namespace']==ns};mine=[]
+    for p in pods:
+        refs=p['metadata'].get('ownerReferences') or [];labels=p['metadata'].get('labels') or {}
+        mounts={(v.get('persistentVolumeClaim') or {}).get('claimName') for v in p.get('spec',{}).get('volumes') or []}
+        if mounts&claims or any(selects(s,labels) for s in selectors) or any((o.get('kind'),o.get('name')) in owners for o in refs) or any(o.get('kind')=='Job' and any(re.fullmatch(re.escape(c)+r'-\d+',str(o.get('name'))) for c in cron) for o in refs):mine.append(p)
+    return mine
+
 def frozen(r,receipt):
-    """Read-only: the application is stopped on the source when no Pod runs in the group's namespaces."""
-    src=r['source'];running=[]
+    """Read-only: the application is stopped on the source when no Pod runs in the group's namespaces. For a group
+    that is only part of its namespaces, when none of its own Pods runs and none uses its claims."""
+    src=r['source'];running=[];partial=r.get('partial') is True
     for ns in r['namespaces']:
-        for p in listed(src['context'],'pods',ns,'Pods in '+ns):
+        pods=listed(src['context'],'pods',ns,'Pods in '+ns)
+        for p in of_group(r,ns,pods) if partial else pods:
             if p.get('status',{}).get('phase') not in ('Succeeded','Failed'):running.append(ns+'/'+p['metadata']['name'])
     receipt['running']=sorted(running)[:50];receipt['runningCount']=len(running)
     if running:raise Refused(str(len(running))+' Pod'+('s' if len(running)!=1 else '')+' still run on the source: '+', '.join(sorted(running)[:5])+('…' if len(running)>5 else '')+'. Scale the application to zero there and wait for its Pods to end.')
-    receipt['checks'].append({'name':'application stopped','ok':True,'detail':'No Pod runs in '+', '.join(r['namespaces'])+' on the source.'})
+    receipt['checks'].append({'name':'application stopped','ok':True,'detail':('No Pod of this group runs in ' if partial else 'No Pod runs in ')+', '.join(r['namespaces'])+' on the source.'})
     receipt['status']='Passed'
 
 def bringup(r,receipt,progress_file):
@@ -146,7 +178,7 @@ def monitoring(s):
 
 def check(r,receipt):
     """Read-only: every workload of the group is on the target and ready, every claim Bound; and where traffic can now go."""
-    dst=r['target'];workloads=[];claims=[];addresses=[];waiting=[]
+    dst=r['target'];workloads=[];claims=[];addresses=[];waiting=[];partial=r.get('partial') is True;mine={(c['namespace'],c['name']) for c in r['claims']}
     expected={(w['namespace'],w['kind'],w['name']) for w in r['workloads']};seen=set()
     for ns in r['namespaces']:
         for kind,resource in KINDS.items():
@@ -155,10 +187,13 @@ def check(r,receipt):
                 if kind=='CronJob':desired=ready=None
                 elif kind=='DaemonSet':desired=s.get('desiredNumberScheduled',0);ready=s.get('numberReady',0)
                 else:desired=spec.get('replicas',1);ready=s.get('readyReplicas',0)
-                key=(ns,kind,o['metadata']['name']);seen.add(key)
+                key=(ns,kind,o['metadata']['name'])
+                if partial and key not in expected:continue   # somebody else's workload in the same namespace
+                seen.add(key)
                 workloads.append({'namespace':ns,'kind':kind,'name':key[2],'desired':desired,'ready':ready,'expected':key in expected})
                 if desired is not None and ready!=desired:waiting.append(ns+'/'+kind+'/'+key[2]+' ('+str(ready)+' of '+str(desired)+' ready)')
         for p in listed(dst['context'],'pvc',ns,'claims in '+ns):
+            if partial and (ns,p['metadata']['name']) not in mine:continue
             claims.append({'namespace':ns,'name':p['metadata']['name'],'phase':p.get('status',{}).get('phase')})
             if p.get('status',{}).get('phase')!='Bound':waiting.append(ns+'/claim '+p['metadata']['name']+' ('+str(p.get('status',{}).get('phase'))+')')
         for s in listed(dst['context'],'services',ns,'Services in '+ns):
@@ -169,7 +204,7 @@ def check(r,receipt):
             if s.get('spec',{}).get('type')=='LoadBalancer':
                 where=[i.get('ip') or i.get('hostname') for i in (s.get('status',{}).get('loadBalancer',{}).get('ingress') or [])]
                 addresses.append({'namespace':ns,'kind':'Service','name':s['metadata']['name'],'hosts':[],'addresses':[w for w in where if w],'ports':[p.get('port') for p in s['spec'].get('ports',[])],**mark})
-                if not any(where):waiting.append(ns+'/Service/'+s['metadata']['name']+' (no load balancer address yet)')
+                if not any(where) and not partial:waiting.append(ns+'/Service/'+s['metadata']['name']+' (no load balancer address yet)')
         for i in listed(dst['context'],'ingresses.networking.k8s.io',ns,'Ingresses in '+ns):
             where=[x.get('ip') or x.get('hostname') for x in (i.get('status',{}).get('loadBalancer',{}).get('ingress') or [])]
             addresses.append({'namespace':ns,'kind':'Ingress','name':i['metadata']['name'],'hosts':[x.get('host') for x in i.get('spec',{}).get('rules',[]) if x.get('host')],'addresses':[w for w in where if w],'ports':[]})

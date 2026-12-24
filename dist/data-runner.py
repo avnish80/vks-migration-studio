@@ -12,8 +12,10 @@ Rules this runner keeps:
   - The source claim is mounted read-only by pv-migrate and is never changed, scaled or deleted here.
   - A "seed" copy may run while the application is live; a "final" copy refuses to run while any
     Pod still uses the source or target claim.
-  - Files on the target that no longer exist on the source are removed only on a final copy into a
-    claim this runner created, for this copy or an earlier copy of the same source claim.
+  - Files on the target that no longer exist on the source are removed only in a claim this runner
+    created, for this copy or an earlier copy of the same source claim: on a final copy, and on a
+    pass that keeps the target in sync ("mirror"). Without that, an application that keeps replacing
+    its files would fill the target volume pass by pass.
   - Nothing is forced. A check that cannot be answered counts as failed.
   - "verify" compares the two claims with no application running: a Job on each side mounts the
     claim read-only, hashes every file, and the two results are compared. Nothing is written.
@@ -84,6 +86,7 @@ def validate_request(r):
     if not isinstance(r.get('copyId'),str) or not re.fullmatch(r'[a-f0-9-]{8,64}',r['copyId']):raise Refused('Invalid copy request')
     if not isinstance(r.get('operationId'),str) or not OPERATION.match(r['operationId']):raise Refused('Invalid copy request')
     if r.get('strategy') not in ('loadbalancer','nodeport'):raise Refused('Invalid copy request')
+    if not isinstance(r.get('mirror',False),bool) or (r.get('mirror') and r['phase']!='seed'):raise Refused('Invalid copy request')
     c=r.get('createClass')
     if c is not None and (not isinstance(c,str) or not NAME.match(c)):raise Refused('Invalid target StorageClass name')
     for f in r.get('valuesFiles') or []:
@@ -384,6 +387,20 @@ def run_migrate(binary,args,log,timeout):
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
             return proc.returncode,why
 
+RSYNC_END=re.compile(r'rsync (?:error|warning): .*\(code (\d+)\)')
+def rsync_codes(log):
+    """The rsync exit codes the log reports. 24 means that files went away on the source between listing and
+    copying them, which is what a running application does; everything else was copied."""
+    try:text=Path(log).read_text(errors='replace')
+    except OSError:return set()
+    return {int(c) for c in RSYNC_END.findall(text)}
+
+def files_vanished(log):
+    """Whether files went away on the source during the copy. pv-migrate reports it as a warning and still succeeds."""
+    try:text=Path(log).read_text(errors='replace')
+    except OSError:return False
+    return 'source files vanished' in text or 24 in rsync_codes(log)
+
 def tail(log,lines=40):
     try:text=Path(log).read_text(errors='replace')
     except OSError:return []
@@ -408,14 +425,19 @@ def attempt(command,r,log,binary,journal,receipt,relaxed):
         ours=facts['ours']
         if not facts['targetExists']:
             receipt['targetClaimUid']=create_claim(r,facts);receipt['targetCreated']=True;ours=True
-        delete_extraneous=r['phase']=='final' and ours
+        delete_extraneous=(r['phase']=='final' or bool(r.get('mirror'))) and ours
         args=migrate_args(r,facts,delete_extraneous)
         receipt.update({'arguments':args,'deletedExtraneous':delete_extraneous,'status':'Failed'})
-        code,why=run_migrate(binary,args,log,int(r.get('timeoutSeconds',86400)))
-        receipt['exitCode']=code
+        t1=time.time();code,why=run_migrate(binary,args,log,int(r.get('timeoutSeconds',86400)))
+        receipt['exitCode']=code;receipt['copySeconds']=round(time.time()-t1,1)
+        # Normal while the application runs; a final copy has no writer, so there a vanished file is a failure (below).
+        gone=not why and files_vanished(log)
+        if gone:receipt['vanished']=True
+        if code and gone and r['phase']=='seed' and facts['live'] and rsync_codes(log)=={24}:code=0
         if why=='stopped':receipt['reason']='The engine was stopped during the copy, and the copy was stopped with it. Run it again; files already copied are not copied twice.'
         elif why:receipt['reason']='The copy did not finish in the time allowed and was stopped. If it could not remove its temporary objects, the next attempt names them.'
         elif code!=0:receipt['reason']='pv-migrate reported a failure. See the log.'+(' Without root, rsync exit code 23 usually means files or folders on the source that only their owner can read.' if r.get('nonRoot') else '')
+        elif gone and r['phase']=='final':receipt['reason']='Files disappeared from the source during the final copy: something is still writing to the volume, although no Pod of this namespace uses the claim. Find and stop it, then run the final copy again.'
         else:
             # The copy only counts if both claims are still the ones that were checked.
             src=r['source'];dst=r['target']

@@ -187,4 +187,66 @@ for c in kind-source kind-target; do
   level=$(kubectl --context $c get namespace app -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')
   [ "$level" = restricted ] || { echo "Pod Security on $c is \"$level\" after the group copy, not restricted"; exit 1; }
 done
+
+echo "== Keep in sync: a running application that keeps replacing its files"
+for c in kind-source kind-target; do kubectl --context $c label namespace app pod-security.kubernetes.io/enforce- >/dev/null; done
+kubectl --context kind-source -n app apply -f - <<'YAML'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: busy }
+spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: churn }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: churn } }
+  template:
+    metadata: { labels: { app: churn } }
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: churn
+          image: busybox:1.36
+          command: [sh, -c, "mkdir -p /data/parts && echo keep > /data/keep.txt && for i in $(seq 1 3000); do echo $i > /data/parts/p$i; done; n=3000; while true; do n=$((n+1)); echo $n > /data/parts/p$n; rm -f /data/parts/p$((n-3000)); done"]
+          volumeMounts: [{ name: d, mountPath: /data }]
+      volumes: [{ name: d, persistentVolumeClaim: { claimName: busy } }]
+YAML
+kubectl --context kind-source -n app rollout status deploy/churn --timeout=180s
+job=$(api POST "/projects/$pid/collect" -d '{"side":"source"}' | py 'print(d["jobId"])')
+for _ in $(seq 1 120); do s=$(api GET "/jobs/$job" | py 'print(d["state"])'); [ "$s" = Succeeded ] && break; sleep 2; done
+g2=$(api POST "/projects/$pid/groups" -d '{"name":"churn","scope":"namespace","namespace":"app","members":["app/Deployment/churn"]}' | py 'print(d["id"])')
+api POST "/groups/$g2/method" -d '{"method":"rsync-copy","targetClass":"standard"}' >/dev/null
+api POST "/groups/$g2/sync" -d '{"intervalMinutes":5,"strategy":"nodeport"}' | py 'print("sync:", d["state"], d["held"])'
+sync() { api GET "/projects/$pid/groups" | py "g=next(x for x in d['items'] if x['id']=='$g2'); s=g['sync']; $1"; }
+copy=$(api GET "/projects/$pid/copies" | py 'print(next(c["id"] for c in d["items"] if c["claim"]=="busy"))')
+wait_pass() {   # wait for a pass that started after the one given; print when the target is from
+  for _ in $(seq 1 150); do
+    now=$(sync 'print(s["asOf"] or "", int(any(v["running"] for v in s["volumes"])), sum(v["failures"] for v in s["volumes"]))'); set -- "$1" $now
+    if [ $# = 4 ] && [ "$2" != "$1" ] && [ "$3" = 0 ]; then echo "$2"; return; fi
+    sleep 2
+  done
+  echo timeout
+}
+first=$(wait_pass none); echo "first pass: $first"; [ "$first" != timeout ] || { sync 'print(s)'; exit 1; }
+sleep 2; api POST "/groups/$g2/sync/resume" -d '{}' >/dev/null   # sync now
+second=$(wait_pass "$first"); echo "second pass: $second"; [ "$second" != timeout ] || { sync 'print(s)'; exit 1; }
+api GET "/copies/$copy" | py '[print(h["n"], h["phase"], h["status"], h["seconds"], h["deletedExtraneous"]) for h in d["history"]]; print("rsync:", [l for l in d["log"] if "vanish" in l or "code " in l or "total size" in l][-6:]); sys.exit(0 if len(d["history"])>=2 and d["history"][0]["deletedExtraneous"] else 1)'
+# The files the application replaced must not pile up on the target: about 3000, not every one it ever wrote.
+kubectl --context kind-target -n app run count --image=busybox:1.36 --restart=Never --overrides='{"spec":{"containers":[{"name":"count","image":"busybox:1.36","command":["sh","-c","ls /data/parts | wc -l"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}],"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"busy"}}]}}' >/dev/null
+kubectl --context kind-target -n app wait --for=jsonpath='{.status.phase}'=Succeeded pod/count --timeout=180s >/dev/null
+parts=$(kubectl --context kind-target -n app logs count | tr -d ' '); kubectl --context kind-target -n app delete pod count --wait=true >/dev/null
+echo "files on the target after two passes: $parts"; [ "$parts" -ge 1000 ] && [ "$parts" -le 6000 ] || { echo "the target does not mirror the source"; exit 1; }
+
+echo "== The switch: stop it, one final copy, compare"
+api POST "/groups/$g2/sync/pause" -d '{}' >/dev/null
+kubectl --context kind-source -n app scale deploy/churn --replicas=0
+for _ in $(seq 1 60); do [ -z "$(kubectl --context kind-source -n app get pods -l app=churn -o name)" ] && break; sleep 2; done
+api POST "/groups/$g2/copies/final" -d '{"confirmGroup":"churn","writersStopped":true}' >/dev/null
+for _ in $(seq 1 90); do s=$(api GET "/copies/$copy" | py 'print(d["state"])'); [ "$s" = Copied ] && break; sleep 2; done
+[ "$s" = Copied ] || { echo "the final copy ended as $s"; exit 1; }
+api POST "/copies/$copy/verify" -d '{}' >/dev/null
+expect_copy "$copy" Copied
+api GET "/copies/$copy" | py 'v=d["verification"]; print("verify:", v["status"], v["source"]["files"], v["target"]["files"], v.get("reason")); sys.exit(0 if v["status"]=="Passed" and v["contentMatches"] and v["source"]["files"]>=3000 else 1)'
 echo "Volume copy end to end: OK"

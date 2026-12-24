@@ -216,5 +216,28 @@ function compare(rows,options={}){
  return {copyMiBps:mibps,parallel,volumes:n,gib:total===null?null:Math.round(total*100)/100,methods:out.filter(m=>m.fits>0),
   shortestDowntime:ranked.length?ranked[0].method:null,leastCopying:least.length?least[0].method:null};
 }
-root.MigrationDataMover={recommend,compare,METHODS};if(typeof module!=='undefined')module.exports=root.MigrationDataMover;
+/**
+ * How each workload of a group moves, for the group's page: one line per workload with the least that
+ * has to be done for it. rows: recommendation rows of the group's volumes, each with `chosen`, the
+ * method decided for it (or null). Suggested where nothing is decided: keep the volume in sync with the
+ * direct copy when a file copy can move it, else Velero. A way that copies less is named beside it.
+ */
+function workloadPlan(rows,workloads){
+ return workloads.map(id=>{
+  const [ns]=id.split('/'),mine=rows.filter(r=>r.kind==='PersistentVolumeClaim'&&(r.consumers.includes(id)||(r.namespace===ns&&r.consumers.includes(id.slice(ns.length+1)))));
+  if(!mine.length)return {workload:id,volumes:0,gib:0,way:'redeploy',decided:true,downtime:'none for data',why:'No volumes: it is deployed on the target and traffic is switched.',less:null};
+  const wayOf=r=>r.chosen||(r.volumeMode!=='Block'?'rsync-copy':'velero-kopia'),ways=[...new Set(mine.map(wayOf))],sized=mine.every(r=>typeof r.gib==='number');
+  const way=ways.length===1?ways[0]:'mixed',offers=m=>mine.every(r=>r.method===m||r.alternatives.includes(m));
+  const TEXT={'rsync-copy':['the last changes only','Copied while the application runs and kept in sync; only what changed since the last pass is copied with it stopped.'],
+   'velero-kopia':['the whole backup and restore','Backed up to S3 and restored with the application stopped throughout.'],
+   'fcd-adoption':['minutes, whatever the size','The vSphere disk stays where it is and is registered with the target. Nothing is copied. Assisted: you run the script.'],
+   'vmotion-adoption':['while vMotion moves the disk','The disk is moved to the target vCenter, then registered there. Assisted.'],
+   'app-replication':['the switch of writers','The application copies its own data to the target. You set this up.'],mixed:['set by its slowest volume','Its volumes are decided for different methods.']};
+  const [downtime,why]=TEXT[way]||['not known','Decided as '+way+'.'];
+  const app=mine.map(r=>r.application).find(Boolean);
+  const less=way==='fcd-adoption'||way==='app-replication'?null:offers('fcd-adoption')?'Zero-copy adoption may fit (vSphere disks), if both clusters reach the same datastore.':app?app.name+' can replicate its own data: '+app.how+'.':null;
+  return {workload:id,volumes:mine.length,gib:sized?Math.round(mine.reduce((a,r)=>a+r.gib,0)*100)/100:null,way,decided:mine.every(r=>r.chosen),downtime,why,less};
+ });
+}
+root.MigrationDataMover={recommend,compare,workloadPlan,METHODS};if(typeof module!=='undefined')module.exports=root.MigrationDataMover;
 })(typeof window!=='undefined'?window:globalThis);

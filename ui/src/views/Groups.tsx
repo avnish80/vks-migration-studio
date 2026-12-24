@@ -1,3 +1,4 @@
+import { SyncPanel } from './SyncPanel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatTime } from '../time';
 import { GroupCutover } from './GroupCutover';
@@ -8,7 +9,7 @@ const scopeText = (g: { scope: string; namespace: string | null; namespaces: str
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
 
-const ACTION_LABEL: Record<string, string> = { prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
+const ACTION_LABEL: Record<string, string> = { sync: 'Keep in sync', prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
 const PILOT_BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
 const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', planned: 'planned', blocked: 'plan has blockers', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed', restored: 'restored on the target', failed: 'failed' };
 
@@ -25,7 +26,7 @@ export function deleteQuestion(g: AppGroup | undefined): string {
 }
 
 /** An action that finished without doing anything: every item was skipped. */
-export const nothingDone = (a: { state: string; items: { outcome: string }[] }) => a.state === 'Done' && a.items.length > 0 && a.items.every(i => i.outcome === 'skipped');
+export const nothingDone = (a: { kind?: string; state: string; items: { outcome: string }[] }) => a.kind !== 'sync' && a.state === 'Done' && a.items.length > 0 && a.items.every(i => i.outcome === 'skipped');
 /** On a group's page the last action is shown with the stage it belongs to; the cutover reports at its own steps. */
 export function showLast(kind: string, stage: GroupPageStage | undefined): boolean {
   if (!stage) return true;
@@ -234,10 +235,11 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
               </div>
             </section>
           )}
+          {editing && show('data') && editing.cutover?.state !== 'Completed' && (editing.sync || editing.volumes.items.some(v => v.method === 'rsync-copy' && v.decided)) && <SyncPanel group={editing} busy={busy} run={run} />}
           {editing && show('data') && editing.volumes.items.some(v => v.method === 'rsync-copy') && (
             <section aria-label="Copies for this group">
-              <h3>Copies for this group</h3>
-              <p className="hint">For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
+              <h3>Copy by hand</h3>
+              <p className="hint">The same copies, one step at a time, when you do not want them repeated for you. For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
               <label htmlFor="group-copy-mode">How the copy Pods run</label>
               <select id="group-copy-mode" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
                 <option value="relax">As root, relax Pod Security for each copy and put it back</option>
