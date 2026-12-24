@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MethodAdviser, slowerChoice, span, type Way, type Ways } from '../src/views/MethodAdviser';
 
 const way = (method: string, label: string, over: Partial<Way>): Way => ({ method, label, fits: 3, fitsAll: true, aheadMinutes: 0, downtimeMinutes: null, passes: 0, notes: [`${label} note`], ...over });
@@ -39,5 +39,23 @@ describe('method adviser', () => {
     expect(screen.getByText('least copying')).toBeTruthy();
     expect(screen.getByText('decided for 3')).toBeTruthy();
     expect(screen.getByText('fits 2 of 3 volumes')).toBeTruthy();
+  });
+
+  it('decides the method and the target class for the whole group in one step', async () => {
+    const posts: { url: string; body: unknown }[] = [];
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') { posts.push({ url, body: JSON.parse(String(init.body)) }); return new Response(JSON.stringify({ method: 'rsync-copy', volumes: 3, kept: 0 }), { status: 200, headers: { 'content-type': 'application/json' } }); }
+      return new Response(JSON.stringify({ ...ways({ 'velero-kopia': 3 }), targetClasses: [{ name: 'vsan', default: true }, { name: 'vsan-late', default: false }], decidedClasses: ['vsan-late'] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetch);
+    render(<MethodAdviser groupId="g1" />);
+    const method = await screen.findByLabelText('Move all volumes with') as HTMLSelectElement;
+    // What was decided is preselected: the method the volumes agree on, and their class.
+    expect(method.value).toBe('velero-kopia');
+    expect((screen.getByLabelText('StorageClass on the target') as HTMLSelectElement).value).toBe('vsan-late');
+    fireEvent.change(method, { target: { value: 'rsync-copy' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Decide for all 3 volumes' }));
+    await waitFor(() => expect(posts).toEqual([{ url: '/api/groups/g1/method', body: { method: 'rsync-copy', targetClass: 'vsan-late' } }]));
+    expect(await screen.findByText('Decided for 3 volumes.')).toBeTruthy();
   });
 });

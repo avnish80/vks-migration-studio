@@ -178,4 +178,11 @@ for bad in ({'kind':'Other'},request(name='Bad Name'),request(namespaces=[]),req
             request(claims=[{'namespace':'shop','name':'a b'}]),request(attempt=0),request(target={'context':'dst','clusterUid':'uid-src'}),request(source={'context':'-x','clusterUid':'u'})):
     for command in ('capture','frozen','bringup','check'):assert w.run(command,bad)['status']=='Refused'
 assert 'calls' not in w.load()
+import importlib.util
+spec=importlib.util.spec_from_file_location('cutover_runner',str(ROOT/'dist'/'cutover-runner.py'));M=importlib.util.module_from_spec(spec);spec.loader.exec_module(M)
+# A Service that is only there to be scraped is marked, so the views can keep it apart from where traffic goes.
+svc=lambda name,ports:{'metadata':{'name':name},'spec':{'ports':ports}}
+assert M.monitoring(svc('altinity-clickhouse-operator-metrics',[{'port':8888},{'port':9999}]))
+assert M.monitoring(svc('web',[{'name':'http-metrics','port':9090}]))
+assert not M.monitoring(svc('web',[{'name':'http','port':80},{'name':'metrics','port':9090}])) and not M.monitoring(svc('clickhouse-clickhouse',[{'port':8123}])) and not M.monitoring(svc('x',[]))
 print('cutover runner ok')

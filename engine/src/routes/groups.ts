@@ -43,6 +43,17 @@ async function inProgress(db: DB, groupId: string): Promise<string | null> {
   return running ? 'An action of this group is still running.' : null;
 }
 
+type Activity = { id: string; kind: string; state: string; at: string; note: string | null };
+/** The group's recent actions with the steps the operator took themselves in the latest cutover: saying it is deployed, and completing it. */
+function withOwnSteps(actions: Activity[], cutover: Awaited<ReturnType<typeof cutoverView>>): Activity[] {
+  if (!cutover) return actions;
+  const own: Activity[] = [];
+  const up = cutover.steps.find(s => s.key === 'bringup');
+  if (cutover.source !== 'velero' && up?.status === 'done' && up.at) own.push({ id: `${cutover.id}-deployed`, kind: 'cutover-deployed', state: 'Done', at: up.at, note: up.detail });
+  if (cutover.state === 'Completed' && cutover.closedAt) own.push({ id: `${cutover.id}-complete`, kind: 'cutover-complete', state: 'Done', at: cutover.closedAt, note: 'You switched traffic to the target.' });
+  return own.length ? [...actions, ...own].sort((a, b) => b.at.localeCompare(a.at)) : actions;
+}
+
 class GroupError extends Error { constructor(public status: number, message: string) { super(message); } }
 const fail = (reply: FastifyReply, e: unknown) => {
   if (e instanceof PilotError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
@@ -143,7 +154,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
         const copyNamespaces = [...new Set(mine.filter(v => methodOf(v) === 'rsync-copy').map(v => v.namespace))].sort();
         const count = (pick: (v: MoverRow) => string) => mine.reduce<Record<string, number>>((acc, v) => { const k = pick(v); acc[k] = (acc[k] ?? 0) + 1; return acc; }, {});
         return {
-          id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at, archivedAt: g.archived_at, lastAction: actions.get(g.id) ?? null, history: history.get(g.id) ?? [],
+          id: g.id, name: g.name, scope: g.scope, namespace: g.namespace, namespaces, createdAt: g.created_at, updatedAt: g.updated_at, archivedAt: g.archived_at, lastAction: actions.get(g.id) ?? null, history: withOwnSteps(history.get(g.id) ?? [], cutovers.get(g.id) ?? null),
           members,
           summary: {
             workloads: members.length, missing: members.filter(m => !m.present).length,
@@ -328,18 +339,57 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     };
     const source = await latest('source');
     const compare = (core.modules.datamover as unknown as { compare: (rows: unknown[], options: unknown) => Record<string, unknown> }).compare;
-    if (!source) return { ...compare([], {}), vcenter, decided: {} };
+    if (!source) return { ...compare([], {}), vcenter, decided: {}, targetClasses: [], decidedClasses: [] };
     const mine = new Set((await groupClaims(db, core, g)).map(c => c.id));
     const rows = mover.recommend(source, await latest('target'), { copyMiBps, vcenter }).rows.filter(r => mine.has(r.id));
-    const decided: Record<string, number> = {};
+    const decided: Record<string, number> = {}, classes = new Set<string>();
     for (const d of await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', g.project_id).execute()) {
       if (!mine.has(d.claim_id)) continue;
       let strategy: unknown;
-      try { strategy = (JSON.parse(d.decision) as { strategy?: unknown }).strategy; } catch { strategy = undefined; }
+      try { const parsed = JSON.parse(d.decision) as { strategy?: unknown; targetClass?: unknown }; strategy = parsed.strategy; if (typeof parsed.targetClass === 'string' && parsed.targetClass) classes.add(parsed.targetClass); } catch { strategy = undefined; }
       const method = typeof strategy === 'string' ? methodOfStrategy.get(strategy) : undefined;
       if (method) decided[method] = (decided[method] ?? 0) + 1;
     }
-    return { ...compare(rows, { copyMiBps, parallel: config.copyParallel }), vcenter, decided };
+    const target = await latest('target');
+    const targetClasses = ((target as { items?: { kind?: string; metadata?: { name?: string; annotations?: Record<string, string> } }[] } | null)?.items ?? [])
+      .filter(r => r.kind === 'StorageClass' && r.metadata?.name)
+      .map(r => ({ name: r.metadata?.name ?? '', default: r.metadata?.annotations?.['storageclass.kubernetes.io/is-default-class'] === 'true' }));
+    return { ...compare(rows, { copyMiBps, parallel: config.copyParallel }), vcenter, decided, targetClasses, decidedClasses: [...classes].sort() };
+  });
+
+  /**
+   * Decides how all of the group's volumes are moved, in one step: the direct copy or Velero, and
+   * optionally the StorageClass on the target. Each volume's other recorded fields are kept. A volume
+   * that has already been moved keeps its decision. Planning only: nothing touches a cluster.
+   */
+  app.post<{ Params: { gid: string }; Body: { method: 'rsync-copy' | 'velero-kopia'; targetClass?: string } }>('/api/groups/:gid/method', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['method'], properties: { method: { type: 'string', enum: ['rsync-copy', 'velero-kopia'] }, targetClass: { type: 'string', minLength: 1, maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$' } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    if (await db.selectFrom('group_actions').select('id').where('group_id', '=', g.id).where('state', '=', 'Running').executeTakeFirst()) return reply.code(409).send({ error: 'Conflict', message: 'An action for this group is still running. Decide the method when it has finished.' });
+    const inventory = await sourceInventory(g.project_id);
+    const claims = inventory ? await groupClaims(db, core, g) : [];
+    if (!inventory || !claims.length) return reply.code(409).send({ error: 'Conflict', message: 'This group has no volumes in the latest source inventory.' });
+    const strategy = mover.METHODS[request.body.method]?.strategy;
+    if (!strategy) return reply.code(400).send({ error: 'BadRequest', message: 'Unknown method.' });
+    const storage = core.modules.storage as { validateSettings: (raw: unknown, settings: unknown) => Record<string, Record<string, string>> };
+    const moved = new Set((await db.selectFrom('copies').select('claim_id').where('project_id', '=', g.project_id).where('claim_id', 'in', claims.map(c => c.id)).where('state', '=', 'Copied').execute()).map(c => c.claim_id));
+    const existing = new Map((await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', g.project_id).where('claim_id', 'in', claims.map(c => c.id)).execute())
+      .map(d => { try { return [d.claim_id, JSON.parse(d.decision) as Record<string, string>] as const; } catch { return [d.claim_id, {} as Record<string, string>] as const; } }));
+    const todo = claims.filter(c => !moved.has(c.id));
+    const wanted = Object.fromEntries(todo.map(c => [c.id, { ...(existing.get(c.id) ?? {}), strategy, ...(request.body.targetClass ? { targetClass: request.body.targetClass } : {}) }]));
+    let valid: Record<string, Record<string, string>>;
+    try { valid = storage.validateSettings(inventory, wanted); }
+    catch (e) { return reply.code(400).send({ error: 'BadRequest', message: e instanceof Error ? e.message : 'Invalid decision.' }); }
+    const now = new Date().toISOString();
+    await db.transaction().execute(async trx => {
+      for (const c of todo) {
+        const stored = JSON.stringify(valid[c.id] ?? {});
+        await trx.insertInto('storage_decisions').values({ project_id: g.project_id, claim_id: c.id, decision: stored, updated_at: now }).onConflict(oc => oc.columns(['project_id', 'claim_id']).doUpdateSet({ decision: stored, updated_at: now })).execute();
+      }
+    });
+    await record(db, 'group.method', `project/${g.project_id}`, { group: g.id, name: g.name, method: request.body.method, volumes: todo.length, kept: moved.size, ...(request.body.targetClass ? { targetClass: request.body.targetClass } : {}) });
+    return { method: request.body.method, volumes: todo.length, kept: moved.size };
   });
 
   // Archiving puts a finished group away: it keeps its record (cutover, rollback commands, history)

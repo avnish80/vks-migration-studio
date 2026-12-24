@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.14` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.14`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.15` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.15`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.14
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.15
 docker exec vks-studio cat /data/token
 ```
 
@@ -261,6 +261,9 @@ The real move of an application group, after its pilots and data preparation. In
 
 Notes from lab runs:
 
+- A group's method is decided in one step on its **Data** stage ("Decide for the whole group"): the direct copy or Velero, and the StorageClass on the target, for every volume of the group. A single volume can still be decided differently on the project's Data tab.
+- A move stops as soon as one volume's upload or download has failed in Velero, with Velero's own message, instead of waiting for the others. When a running move has reported the same thing for ten minutes, its line says so and gives the commands to look at the uploads and downloads. From the cutover's "Volumes moved" step a failed Velero move can be switched to the direct copy: that only changes the decision; you then prepare the copies and run the final copy.
+- A completed move reports what it measured: the size moved and the throughput over backup and restore together. Use it as the throughput in "Ways to move the data" for the next group.
 - A target StorageClass that binds only when a Pod uses the claim (`WaitForFirstConsumer`, the late-binding classes on VKS) stalls a Velero volume move: the restore brings claims and no Pods, so no node is ever chosen and the downloads stay `Accepted`. Either decide an Immediate-binding class of the same storage for those claims, or name the node yourself when the step says it is waiting for you: `kubectl -n <namespace> annotate pvc <claims> volume.kubernetes.io/selected-node=<worker node>`. The engine shows the command; it does not change claims.
 - A Velero move first clones every volume from its snapshot on the source, at the volume's full size; on a busy vSAN that took 30 to 45 minutes for a 20 GiB volume. The engine sets Velero's wait for the uploads (`itemOperationTimeout`) to the time the move is allowed, one day by default; a Velero installation's own default can be as short as one hour and then ends the backup as PartiallyFailed while the uploads are still running. The node agent's `--data-mover-prepare-timeout` (30 minutes by default) is a setting of the Velero installation and may also need raising.
 - The **Application stopped** step shows the `kubectl scale` commands for the group; you run them. A workload managed by an operator must be stopped through the operator.
@@ -290,7 +293,12 @@ What to know:
 - **Not restored:** claims and volumes (moved separately), Pods, ReplicaSets, Jobs, events, and anything cluster-scoped (CRDs, ClusterRoles, StorageClasses). Operators and CRDs an application needs must be on the target first.
 - The "stopped" check must be less than 30 minutes old when the target is brought up; check again if it is older.
 - **Rollback.** Once anything was restored on the target, the cutover shows the commands to remove the restored workloads there and to scale the source back to the replica counts recorded at capture. You run them; the engine deletes nothing. Data written on the target after it came up is not on the source.
-- The Velero login needs to read workloads, Services and Ingresses for this. Logins created before 1.5.0-alpha.14 lack that: run `scripts/velero-kubeconfig.sh <context> source --refresh` and `scripts/velero-kubeconfig.sh <context> target --refresh`. This applies the rules again and writes no file; the token stays the same, so the engine's kubeconfig does not change.
+- The Velero login needs to read workloads, Services and Ingresses for this. Logins created before 1.5.0-alpha.10 lack that: run `scripts/velero-kubeconfig.sh <context> source --refresh` and `scripts/velero-kubeconfig.sh <context> target --refresh`. This applies the rules again and writes no file; the token stays the same, so the engine's kubeconfig does not change.
+
+- **Workloads that something else manages.** The commands to stop the source are ordered for what the inventory shows: a Flux HelmRelease (which is how a VKS add-on installs) is suspended first, an Argo CD application is named so that you turn its automated sync off, and workloads that an operator's object owns are listed last, after the operator itself when it is in the group. Lines that start with `#` are notes, not commands.
+- **Bringing it up yourself.** The moved volumes are picked up only when the application asks for claims of the same names in the same namespaces: keep the installation's name, namespace, replica count and volume sizes. Install an operator before what it runs. An add-on form in VCF Automation defaults its target namespace to `default`; set it to the application's namespace.
+- **Cleaning up the source afterwards** is yours to do, in this order: the application, then the operator that manages it, then the claims of volumes kept by a Retain policy. An operator removed first leaves its application stuck while it is deleted.
+- "Where traffic can go" leaves out Services that exist only to be scraped (named for metrics, or with every port named so); they are listed separately.
 
 ### Adopt a VKS volume without copying (assisted)
 

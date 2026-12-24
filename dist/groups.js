@@ -66,5 +66,25 @@ function check(group,members){
  return problems;
 }
 
-root.MigrationGroups={suggest,check,namespaceOf,SCOPES};if(typeof module!=='undefined')module.exports=root.MigrationGroups;
+/**
+ * What else manages each of the given workloads (resource ids), by resource id. A workload that an
+ * operator's object owns, that Flux installs or that Argo CD syncs is put back when it is scaled by
+ * hand, so it has to be stopped through its manager. A plain Helm release is not listed: Helm does
+ * not undo a manual change.
+ */
+function managers(raw,members){
+ const want=new Set(members||[]),out={};
+ for(const r of E.normalize(raw).items){
+  if(!KINDS.includes(r.kind))continue;
+  const id=E.id(r);if(!want.has(id))continue;
+  const owner=(Array.isArray(r.metadata?.ownerReferences)?r.metadata.ownerReferences:[]).find(o=>o&&o.controller===true&&typeof o.kind==='string'&&typeof o.name==='string'&&!KINDS.includes(o.kind));
+  const flux=label(r,'helm.toolkit.fluxcd.io/name'),argo=label(r,'argocd.argoproj.io/instance');
+  if(owner)out[id]={by:'operator',kind:owner.kind,name:owner.name,namespace:r.metadata.namespace||'default'};
+  else if(flux)out[id]={by:'flux',kind:'HelmRelease',name:flux,namespace:label(r,'helm.toolkit.fluxcd.io/namespace')||r.metadata.namespace||'default'};
+  else if(argo)out[id]={by:'argocd',kind:'Application',name:argo,namespace:null};
+ }
+ return out;
+}
+
+root.MigrationGroups={suggest,check,managers,namespaceOf,SCOPES};if(typeof module!=='undefined')module.exports=root.MigrationGroups;
 })(typeof window!=='undefined'?window:globalThis);

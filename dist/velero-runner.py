@@ -186,6 +186,12 @@ def transferred(context,ns,kind,label):
     total=sum(int((i.get('status',{}).get('progress') or {}).get('totalBytes') or 0) for i in items)
     return done,total,len(items),sum(1 for i in items if i.get('status',{}).get('phase')=='Completed')
 
+def broken(context,ns,kind,label):
+    """The data movements of one backup or restore that have already failed or were cancelled: name and Velero's message."""
+    try:items=(get(context,[kind,'-n',ns,'-l',label]) or {}).get('items',[])
+    except Refused:return []
+    return [(i['metadata']['name'],str(i.get('status',{}).get('message') or '')[:200]) for i in items if i.get('status',{}).get('phase') in ('Failed','Canceled')]
+
 def size(n):
     for unit in ('B','KiB','MiB','GiB','TiB'):
         if n<1024 or unit=='TiB':return ('%.1f %s'%(n,unit)) if unit!='B' else str(int(n))+' B'
@@ -206,10 +212,13 @@ def move(r,receipt,progress_file):
                 'itemOperationTimeout':wait_for,'csiSnapshotTimeout':wait_for}}
     try:kubectl(src['context'],['create','-f','-'],json.dumps(backup))
     except Kubectl as e:raise Refused('The backup could not be created on the source'+(': a backup with this name already exists.' if 'AlreadyExists' in e.stderr else ': the Velero login is not allowed to, or Velero rejected it.'))
-    receipt['backup']=name;receipt['status']='Failed'
+    receipt['backup']=name;receipt['status']='Failed';started=time.time()
     def backing(o,phase):
         t=transferred(src['context'],sns,'datauploads.velero.io','velero.io/backup-name='+name)
         progress(progress_file,'Backup '+say(phase)+(': '+size(t[0])+' of '+size(t[1])+' uploaded, '+str(t[3])+' of '+str(t[2])+' volumes done' if t and t[2] else ''))
+        # One failed upload already decides the move: it is said now, not when Velero gives up on the rest.
+        bad=broken(src['context'],sns,'datauploads.velero.io','velero.io/backup-name='+name)
+        if bad:raise Refused('The upload of '+str(len(bad))+' volume'+('s' if len(bad)>1 else '')+' failed in Velero ('+bad[0][0]+(': '+bad[0][1] if bad[0][1] else '')+'), so this move cannot complete. Nothing was restored, and the source is unchanged. The backup '+name+' may still be running for the other volumes: delete it in Velero with a DeleteBackupRequest before moving again, or move these volumes with the direct copy.')
     done=wait_phase(src['context'],'backups.velero.io',sns,name,timeout,backing)
     status=done.get('status',{});receipt['backupPhase']=status.get('phase');receipt['backupErrors']=status.get('errors',0);receipt['backupWarnings']=status.get('warnings',0)
     if status.get('phase')=='PartiallyFailed' and status.get('backupItemOperationsFailed'):
@@ -259,6 +268,8 @@ def move(r,receipt,progress_file):
                 if hint:line+='. '+hint
             except Refused:pass
             progress(progress_file,line)
+            bad=broken(dst['context'],tns,'datadownloads.velero.io','velero.io/restore-name='+name)
+            if bad:raise Refused('The download of '+str(len(bad))+' volume'+('s' if len(bad)>1 else '')+' failed in Velero ('+bad[0][0]+(': '+bad[0][1] if bad[0][1] else '')+'), so this move cannot complete. The backup is still in S3. Delete the restore '+name+' and the claims it left on the target before moving again; a node that is short of local disk is a common cause.')
         ended=wait_phase(dst['context'],'restores.velero.io',tns,name,timeout,restoring)
     finally:
         if modifier:
@@ -277,6 +288,8 @@ def move(r,receipt,progress_file):
     if rs.get('phase')!='Completed' or missing:
         raise Refused('The restore ended as '+str(rs.get('phase'))+(' and these claims are not as expected on the target: '+', '.join(missing[:8]) if missing else '')+'. Look at it with: velero restore describe '+name+' --details')
     receipt['status']='Passed'
+    # What was moved and how long the whole move took, as a measurement for planning the next one.
+    if receipt.get('uploadedBytes') and time.time()>started:receipt['mibPerSecond']=round(receipt['uploadedBytes']/1048576/(time.time()-started),1)
 
 def execute(command,r,progress_file):
     t0=time.time()

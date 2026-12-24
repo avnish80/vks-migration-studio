@@ -138,6 +138,12 @@ def bringup(r,receipt,progress_file):
     if rs.get('phase')!='Completed':raise Refused('The restore of the objects ended as '+str(rs.get('phase'))+' ('+str(rs.get('errors',0))+' errors): some objects may be missing on the target. Look at it with: velero restore describe '+name+' --details')
     receipt['status']='Passed'
 
+def monitoring(s):
+    """Whether a Service is only there to be scraped: named for metrics, or with every port named so."""
+    names=[str(p.get('name') or '') for p in s.get('spec',{}).get('ports',[])]
+    word=lambda n:any(w in n.lower() for w in ('metrics','prometheus','exporter'))
+    return word(s['metadata']['name'].rsplit('-',1)[-1]) or (bool(names) and all(word(n) for n in names))
+
 def check(r,receipt):
     """Read-only: every workload of the group is on the target and ready, every claim Bound; and where traffic can now go."""
     dst=r['target'];workloads=[];claims=[];addresses=[];waiting=[]
@@ -156,12 +162,13 @@ def check(r,receipt):
             claims.append({'namespace':ns,'name':p['metadata']['name'],'phase':p.get('status',{}).get('phase')})
             if p.get('status',{}).get('phase')!='Bound':waiting.append(ns+'/claim '+p['metadata']['name']+' ('+str(p.get('status',{}).get('phase'))+')')
         for s in listed(dst['context'],'services',ns,'Services in '+ns):
+            mark={'monitoring':True} if monitoring(s) else {}
             if s.get('spec',{}).get('type') in ('ClusterIP','NodePort') and s.get('spec',{}).get('clusterIP') not in (None,'','None'):
                 # Reachable inside the cluster only: listed so that the operator sees what exists, never waited for.
-                addresses.append({'namespace':ns,'kind':'Service','name':s['metadata']['name'],'hosts':[],'addresses':[],'internal':s['spec'].get('type'),'ports':[p.get('port') for p in s['spec'].get('ports',[])]})
+                addresses.append({'namespace':ns,'kind':'Service','name':s['metadata']['name'],'hosts':[],'addresses':[],'internal':s['spec'].get('type'),'ports':[p.get('port') for p in s['spec'].get('ports',[])],**mark})
             if s.get('spec',{}).get('type')=='LoadBalancer':
                 where=[i.get('ip') or i.get('hostname') for i in (s.get('status',{}).get('loadBalancer',{}).get('ingress') or [])]
-                addresses.append({'namespace':ns,'kind':'Service','name':s['metadata']['name'],'hosts':[],'addresses':[w for w in where if w],'ports':[p.get('port') for p in s['spec'].get('ports',[])]})
+                addresses.append({'namespace':ns,'kind':'Service','name':s['metadata']['name'],'hosts':[],'addresses':[w for w in where if w],'ports':[p.get('port') for p in s['spec'].get('ports',[])],**mark})
                 if not any(where):waiting.append(ns+'/Service/'+s['metadata']['name']+' (no load balancer address yet)')
         for i in listed(dst['context'],'ingresses.networking.k8s.io',ns,'Ingresses in '+ns):
             where=[x.get('ip') or x.get('hostname') for x in (i.get('status',{}).get('loadBalancer',{}).get('ingress') or [])]

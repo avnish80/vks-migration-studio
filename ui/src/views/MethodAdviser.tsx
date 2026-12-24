@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 
 export interface Way { method: string; label: string; fits: number; fitsAll: boolean; aheadMinutes: number | null; downtimeMinutes: number | null; downtimePlus?: string; passes: number; notes: string[] }
-export interface Ways { copyMiBps: number; parallel: number; volumes: number; gib: number | null; methods: Way[]; shortestDowntime: string | null; leastCopying: string | null; decided: Record<string, number> }
+export interface Ways { copyMiBps: number; parallel: number; volumes: number; gib: number | null; methods: Way[]; shortestDowntime: string | null; leastCopying: string | null; decided: Record<string, number>; targetClasses?: { name: string; default: boolean }[]; decidedClasses?: string[] }
+/** The methods the Studio runs for a whole group. The others are decided per volume, on the project's Data tab. */
+const RUNS = [{ method: 'rsync-copy', label: 'Direct copy' }, { method: 'velero-kopia', label: 'Velero with S3' }];
 
 export const span = (minutes: number | null) => minutes === null ? 'unknown' : minutes < 1 ? 'none' : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min`;
 
@@ -21,14 +23,31 @@ export function slowerChoice(w: Ways): { chosen: Way; better: Way } | null {
 export function MethodAdviser({ groupId, refresh }: { groupId: string; refresh?: string }) {
   const [rate, setRate] = useState('100');
   const [ways, setWays] = useState<Ways>();
+  const [method, setMethod] = useState('');
+  const [cls, setCls] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [said, setSaid] = useState<{ ok: boolean; text: string }>();
+  const [stamp, setStamp] = useState(0);
   useEffect(() => {
     let alive = true;
     const mibps = /^[1-9][0-9]{0,5}$/.test(rate) ? rate : '100';
     api<Ways>(`/api/groups/${groupId}/methods?copyMiBps=${mibps}`).then(w => { if (alive) setWays(w); }).catch(() => { if (alive) setWays(undefined); });
     return () => { alive = false; };
-  }, [groupId, rate, refresh]);
+  }, [groupId, rate, refresh, stamp]);
   if (!ways || ways.volumes === 0 || ways.methods.length === 0) return null;
   const warn = slowerChoice(ways);
+  const classes = ways.targetClasses ?? [], decidedClasses = ways.decidedClasses ?? [];
+  const decidedMethods = Object.keys(ways.decided);
+  // What is preselected: what was decided when the volumes agree, otherwise the shortest stop the Studio can run.
+  const pickedMethod = method || (decidedMethods.length === 1 && RUNS.some(r => r.method === decidedMethods[0]) ? decidedMethods[0] ?? '' : RUNS.some(r => r.method === ways.shortestDowntime) ? ways.shortestDowntime ?? '' : 'rsync-copy');
+  const pickedClass = cls || (decidedClasses.length === 1 ? decidedClasses[0] ?? '' : classes.find(c => c.default)?.name ?? '');
+  const decide = () => {
+    setSaving(true); setSaid(undefined);
+    api<{ volumes: number; kept: number }>(`/api/groups/${groupId}/method`, { method: 'POST', body: JSON.stringify({ method: pickedMethod, ...(pickedClass ? { targetClass: pickedClass } : {}) }) })
+      .then(r => { setSaid({ ok: true, text: `Decided for ${r.volumes} volume${r.volumes === 1 ? '' : 's'}${r.kept ? `; ${r.kept} already moved kept as they are` : ''}.` }); setStamp(n => n + 1); })
+      .catch((e: unknown) => setSaid({ ok: false, text: e instanceof Error ? e.message : 'The decision could not be saved.' }))
+      .finally(() => setSaving(false));
+  };
   return (
     <section className="card" aria-label="Ways to move the data">
       <h3>Ways to move the data of this group</h3>
@@ -52,6 +71,19 @@ export function MethodAdviser({ groupId, refresh }: { groupId: string; refresh?:
           ))}
         </tbody>
       </table>
+      <h4>Decide for the whole group</h4>
+      <p className="hint">Sets the method and the StorageClass on the target for every volume of this group in one step. Nothing is copied by deciding. A single volume can still be decided differently on the project's Data tab, where zero-copy adoption is also chosen.</p>
+      <div className="filters">
+        <label htmlFor="group-method">Move all volumes with</label>
+        <select id="group-method" value={pickedMethod} onChange={e => setMethod(e.target.value)}>{RUNS.map(r => <option key={r.method} value={r.method}>{r.label}</option>)}</select>
+        <label htmlFor="group-class">StorageClass on the target</label>
+        {classes.length > 0
+          ? <select id="group-class" value={pickedClass} onChange={e => setCls(e.target.value)}><option value="">Keep what each volume has</option>{classes.map(k => <option key={k.name} value={k.name}>{k.name}{k.default ? ' (default)' : ''}</option>)}</select>
+          : <input id="group-class" value={cls} onChange={e => setCls(e.target.value)} placeholder="collect the target to list them" />}
+        <button className="btn outline" type="button" disabled={saving} onClick={decide}>Decide for all {ways.volumes} volume{ways.volumes === 1 ? '' : 's'}</button>
+      </div>
+      {decidedClasses.length > 1 && <p className="hint">The volumes are decided for different classes: {decidedClasses.join(', ')}.</p>}
+      {said && <div className={`alert ${said.ok ? 'info' : 'warn'}`} role="status">{said.text}</div>}
     </section>
   );
 }

@@ -42,4 +42,18 @@ assert.deepEqual(G.check({name:'g',scope:'namespace',namespace:'a'},['a/Deployme
 assert(G.check({name:'g',scope:'namespace',namespace:'a'},['a/Deployment/x','b/Deployment/y'])[0].includes('Not in namespace a: b/Deployment/y'));
 assert(G.check({name:'g',scope:'namespace'},[])[0].includes('needs its namespace'));
 assert(G.check({name:' ',scope:'everything'},[]).length===2);
+// Who manages a workload: an operator's object, a Flux HelmRelease or an Argo CD application. Plain Helm is not listed.
+const owned=(kind,name,ns,extra={})=>({apiVersion:'apps/v1',kind,metadata:{name,namespace:ns,...extra},spec:{template:{spec:{containers:[{name:'c',image:'x'}]}}}});
+const managedInv={kind:'List',items:[
+ owned('StatefulSet','chi-a','ch',{ownerReferences:[{apiVersion:'clickhouse.altinity.com/v1',kind:'ClickHouseInstallation',name:'clickhouse',controller:true}],labels:{'helm.toolkit.fluxcd.io/name':'ignored-when-owned'}}),
+ owned('Deployment','operator','ch',{labels:{'helm.toolkit.fluxcd.io/name':'c1-operator','helm.toolkit.fluxcd.io/namespace':'vmware-system-helm','app.kubernetes.io/managed-by':'Helm'}}),
+ owned('Deployment','web','shop',{labels:{'argocd.argoproj.io/instance':'shop'}}),
+ owned('Deployment','plain','shop',{labels:{'app.kubernetes.io/managed-by':'Helm','app.kubernetes.io/instance':'rel'},annotations:{'meta.helm.sh/release-name':'rel'}}),
+ owned('Deployment','other','shop',{ownerReferences:[{apiVersion:'x/v1',kind:'Thing',name:'t',controller:true}]}),
+]};
+assert.deepEqual(G.managers(managedInv,['ch/StatefulSet/chi-a','ch/Deployment/operator','shop/Deployment/web','shop/Deployment/plain']),{
+ 'ch/StatefulSet/chi-a':{by:'operator',kind:'ClickHouseInstallation',name:'clickhouse',namespace:'ch'},
+ 'ch/Deployment/operator':{by:'flux',kind:'HelmRelease',name:'c1-operator',namespace:'vmware-system-helm'},
+ 'shop/Deployment/web':{by:'argocd',kind:'Application',name:'shop',namespace:null}});
+assert.deepEqual(G.managers(managedInv,[]),{});
 console.log('groups ok');

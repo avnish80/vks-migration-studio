@@ -5,6 +5,7 @@ import { record } from './audit.js';
 import type { Config } from './config.js';
 import type { Core } from './core.js';
 import type { DB } from './db/index.js';
+import { getBlob } from './blobs.js';
 import { CopyError, runPython } from './copy.js';
 import { groupClaims, saveAction, type ActionKind } from './groupCopies.js';
 import { veleroContext, veleroLogins } from './groupVelero.js';
@@ -33,7 +34,7 @@ const KINDS = ['Deployment', 'StatefulSet', 'DaemonSet', 'CronJob'];
 /** How long a passed "application is stopped" check counts before the target may be brought up. */
 const FROZEN_FRESH_MS = 30 * 60 * 1000;
 type Group = { id: string; project_id: string; name: string };
-interface Address { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[] }
+interface Address { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[]; internal?: string; monitoring?: boolean }
 interface Facts {
   captures?: number; bringups?: number;
   /** Every restore that was created on the target, completed or not: what a rollback has to undo. */
@@ -70,6 +71,42 @@ async function scope(db: DB, core: Core, group: Group) {
   if (absent.length) throw new CopyError(409, `These workloads of the group are not in the latest source inventory: ${absent.slice(0, 5).join(', ')}. Collect the source again and review the group.`);
   const claims = await groupClaims(db, core, group);
   return { namespaces, workloads, claims };
+}
+
+export interface Manager { by: 'operator' | 'flux' | 'argocd'; kind: string; name: string; namespace: string | null }
+/** What else manages the group's workloads on the source, from the latest inventory. */
+export async function groupManagers(db: DB, core: Core, group: { id: string; project_id: string }): Promise<Record<string, Manager>> {
+  const s = await db.selectFrom('snapshots').select('blob_hash').where('project_id', '=', group.project_id).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+  if (!s) return {};
+  const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).execute()).map(m => m.resource_id);
+  return (core.modules.groups as { managers: (raw: unknown, members: string[]) => Record<string, Manager> }).managers(await getBlob(db, s.blob_hash), members);
+}
+
+const SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/**
+ * The commands that stop the group on the source, for the operator to run. A workload that something
+ * else manages is put back when it is only scaled, so its manager is dealt with first: a Flux
+ * HelmRelease is suspended, and what an operator runs is listed after everything else, so that an
+ * operator that is itself in the group is already stopped.
+ */
+export function stopCommands(context: string, members: string[], managed: Record<string, Manager>, namespaces: string[]): string[] {
+  const parts = members.map(id => { const [ns = '', kind = '', ...name] = id.split('/'); return { id, ns, kind, name: name.join('/') }; }).filter(w => w.kind === 'Deployment' || w.kind === 'StatefulSet');
+  if (!parts.length) return [];
+  const scale = (w: { ns: string; kind: string; name: string }) => `kubectl --context ${context} -n ${w.ns} scale ${w.kind.toLowerCase()}/${w.name} --replicas=0`;
+  const out: string[] = [];
+  const releases = new Map<string, { namespace: string; name: string }>(), apps = new Set<string>();
+  for (const w of parts) { const m = managed[w.id]; if (m?.by === 'flux' && m.namespace) releases.set(`${m.namespace}/${m.name}`, { namespace: m.namespace, name: m.name }); if (m?.by === 'argocd') apps.add(m.name); }
+  for (const r of [...releases.values()].sort((a, b) => `${a.namespace}/${a.name}`.localeCompare(`${b.namespace}/${b.name}`))) {
+    out.push(`# Flux installs part of this group from HelmRelease ${r.namespace}/${r.name} and undoes a manual change: suspend it first`);
+    if (SAFE.test(r.namespace) && SAFE.test(r.name)) out.push(`kubectl --context ${context} -n ${r.namespace} patch helmrelease ${r.name} --type merge -p '{"spec":{"suspend":true}}'`);
+  }
+  for (const a of [...apps].sort()) out.push(`# Argo CD application ${a} syncs part of this group: turn its automated sync off first, or it undoes a manual change`);
+  const owned = parts.filter(w => managed[w.id]?.by === 'operator');
+  out.push(...parts.filter(w => managed[w.id]?.by !== 'operator').map(scale));
+  const owners = [...new Set(owned.map(w => `${managed[w.id]!.kind}/${managed[w.id]!.name}`))].sort();
+  if (owned.length) out.push(`# ${owners.join(', ')}: an operator runs the workloads below and starts them again while it runs. Stop that operator first (it is stopped above if it is in this group), then:`, ...owned.map(scale));
+  out.push(...namespaces.map(ns => `kubectl --context ${context} -n ${ns} get pods --watch   # until none is left`));
+  return out;
 }
 
 const open = (db: DB, groupId: string) => db.selectFrom('cutovers').selectAll().where('group_id', '=', groupId).where('state', '=', 'Open').executeTakeFirst() as Promise<Row | undefined>;
@@ -138,6 +175,8 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
     step('check', !!f.check && !!f.bringup && f.check.at >= f.bringup.at, gate('check', source, f, data), f.check ? `${f.check.workloads} workload${f.check.workloads === 1 ? '' : 's'} ready${f.check.claims ? `, ${f.check.claims} claim${f.check.claims === 1 ? '' : 's'} Bound` : ''}` : 'Every workload ready on the target and every claim Bound.', f.check?.at),
     step('complete', row.state === 'Completed', gate('complete', source, f, data), row.state === 'Completed' ? 'You switched traffic to the target.' : 'You point DNS or the load balancer at the target, then say so here. The engine does not switch traffic.', row.state === 'Completed' ? row.closed_at ?? undefined : undefined),
   ];
+  let managed: Record<string, Manager> = {};
+  try { managed = await groupManagers(db, core, group); } catch { managed = {}; }
   let rollback: string[] = [];
   // Stopping the source is the operator's step: these are the commands for it, never run by the engine.
   // An operator-managed workload must be stopped through its operator, which would scale it back up.
@@ -145,9 +184,8 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
   if (isOpen && !f.frozen) {
     try {
       const c = await clusters(db, group.project_id);
-      const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).orderBy('resource_id').execute()).map(m => m.resource_id.split('/'));
-      stop = members.filter(([, kind]) => kind === 'Deployment' || kind === 'StatefulSet').map(([ns, kind, ...name]) => `kubectl --context ${c.source.context} -n ${ns} scale ${String(kind).toLowerCase()}/${name.join('/')} --replicas=0`);
-      if (stop.length) stop.push(...namespaces.map(ns => `kubectl --context ${c.source.context} -n ${ns} get pods --watch   # until none is left`));
+      const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).orderBy('resource_id').execute()).map(m => m.resource_id);
+      stop = stopCommands(c.source.context, members, managed, namespaces);
     } catch { stop = []; }
   }
   const restores = f.restores ?? [];
@@ -162,6 +200,7 @@ export async function cutoverView(db: DB, core: Core, group: Group) {
     } catch { rollback = []; }
   }
   return { id: row.id, state: row.state, source, startedAt: row.created_at, closedAt: row.closed_at, problem: isOpen ? scopeProblem : null, steps, addresses: f.check?.addresses ?? [], rollback, stop,
+    managed: Object.entries(managed).map(([resource, m]) => ({ resource, ...m })).sort((a, b) => a.resource.localeCompare(b.resource)),
     next: isOpen ? steps.find(s => s.status === 'ready')?.key ?? null : null };
 }
 

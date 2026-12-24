@@ -135,7 +135,8 @@ export interface SourceProfile {
 export interface GroupCutoverView {
   id: string; state: 'Open' | 'Completed' | 'RolledBack' | 'Abandoned'; source: 'velero' | 'gitops' | 'manual'; startedAt: string; closedAt: string | null; problem: string | null; next: string | null;
   stop?: string[];
+  managed?: { resource: string; by: 'operator' | 'flux' | 'argocd'; kind: string; name: string; namespace: string | null }[];
   steps: { key: string; title: string; status: 'done' | 'ready' | 'blocked' | 'not-needed'; blocked: string | null; detail: string | null; at: string | null }[];
-  addresses: { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[]; internal?: string }[];
+  addresses: { namespace: string; kind: string; name: string; hosts: string[]; addresses: string[]; ports: number[]; internal?: string; monitoring?: boolean }[];
   rollback: string[];
 }
