@@ -171,4 +171,15 @@ assert 'Name them all now: Velero runs one download per node at a time' in hint,
 assert V.say('WaitingForPluginOperationsPartiallyFailed')=='moving the remaining volume data (at least one volume failed)' and V.say('Odd')=='Odd'
 # Nothing to say once a node is named, the claim is bound, the class binds at once, or the claim is not one Velero holds back.
 assert V.waiting_for_node([claim('a','late',annotations={'volume.kubernetes.io/selected-node':'n1'}),claim('b','late',phase='Bound',volume='pv'),claim('c','now'),claim('d','late',selector=None)],BIND,'tgt')==None
+# A data movement that already failed or was cancelled is reported with Velero's own message; the rest is not.
+calls=[]
+def fake_get(context,args,what=None):
+    calls.append(args)
+    return {'items':[{'metadata':{'name':'du0'},'status':{'phase':'Completed'}},{'metadata':{'name':'du1'},'status':{'phase':'Failed','message':'no space left on device'}},{'metadata':{'name':'du2'},'status':{'phase':'Canceled'}},{'metadata':{'name':'du3'},'status':{'phase':'InProgress'}}]}
+real_get=V.get;V.get=fake_get
+assert V.broken('src-velero','velero','datauploads.velero.io','velero.io/backup-name=b')==[('du1','no space left on device'),('du2','')]
+assert calls==[['datauploads.velero.io','-n','velero','-l','velero.io/backup-name=b']]
+V.get=lambda *a,**k:{'items':[]}
+assert V.broken('src-velero','velero','datauploads.velero.io','x=y')==[]
+V.get=real_get
 print('velero runner ok')

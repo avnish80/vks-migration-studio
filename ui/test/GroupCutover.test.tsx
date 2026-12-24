@@ -16,7 +16,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('group cutover', () => {
-  const vol = (method: string) => ({ count: 1, gib: 1, decided: 1, byMethod: {}, copies: {}, items: [{ id: 'shop/PersistentVolumeClaim/data', namespace: 'shop', name: 'data', gib: 1, method, decided: true, copy: null }] });
+  const vol = (method: string) => ({ count: 1, gib: 1, decided: 1, byMethod: {}, copies: {}, items: [{ id: 'shop/PersistentVolumeClaim/data', namespace: 'shop', name: 'data', gib: 1, method, decided: true, copy: method === 'rsync-copy' ? 'Seeded' : null }] });
   const ordered = [step('capture', 'Capture the objects', 'done', { detail: 'Backup studio-cut-1-objects, 17 objects' }), step('frozen', 'Application stopped on the source', 'done'),
     step('data', 'Volumes moved', 'blocked', { blocked: 'Stop the application and check that it is stopped; then the volumes are moved from here.', detail: '0 of 1 volumes moved' }),
     step('bringup', 'Bring up on the target', 'blocked', { blocked: 'Move the group\'s volumes first (final copy or Velero move).' }), step('check', 'Target ready', 'blocked', { blocked: 'Bring the target up first.' }), step('complete', 'Traffic switched', 'blocked')];
@@ -114,5 +114,42 @@ describe('group cutover', () => {
     expect(screen.queryByText('Commands to stop it on the source')).toBeNull();
     expect(screen.getByText('ClusterIP: inside the cluster only · ports 80')).toBeTruthy();
   });
-});
 
+  it('after a failed Velero move offers the direct copy, and asks for prepared copies before a final copy', async () => {
+    const failed = { id: 'a1', kind: 'velero', state: 'Failed', at: '2026-12-24T00:00:00Z', finishedAt: null, note: 'The upload of 1 volume failed in Velero.', items: [] };
+    const { unmount } = render(<GroupCutover group={{ ...base, lastAction: failed, volumes: vol('velero-kopia'), cutover: cutover({ steps: ordered }) } as unknown as AppGroup} busy={false} run={run} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to the direct copy' }));
+    // The question is asked at the step, inside its list item.
+    expect(screen.getByRole('alertdialog', { name: 'Switch this group to the direct copy' }).closest('li')?.textContent).toContain('Volumes moved');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Switch to the direct copy' })[1]!);
+    await waitFor(() => expect(calls).toEqual([{ url: '/api/groups/g1/method', body: { method: 'rsync-copy' } }]));
+    unmount();
+    const unprepared = { ...vol('rsync-copy'), items: vol('rsync-copy').items.map(v => ({ ...v, copy: null })) };
+    render(<GroupCutover group={{ ...base, lastAction: failed, volumes: unprepared, cutover: cutover({ steps: ordered }) } as unknown as AppGroup} busy={false} run={run} />);
+    expect(screen.getByText(/1 volume has no copy prepared yet/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Run the final copy' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Switch to the direct copy' })).toBeNull();
+  });
+
+  it('says what manages the group, keeps monitoring endpoints apart, and explains the clean-up order afterwards', () => {
+    const managed = [{ resource: 'ch/StatefulSet/chi-a', by: 'operator' as const, kind: 'ClickHouseInstallation', name: 'clickhouse', namespace: 'ch' }];
+    const steps = [step('frozen', 'Application stopped on the source', 'ready'), step('bringup', 'Bring up on the target', 'blocked'), step('check', 'Target ready', 'blocked')];
+    const { unmount } = render(<GroupCutover group={{ ...base, volumes: vol('velero-kopia'), cutover: cutover({ source: 'manual', steps, managed, stop: ['# ClickHouseInstallation/clickhouse: an operator runs the workloads below'] }) } as unknown as AppGroup} busy={false} run={run} />);
+    expect(screen.getByText(/A line that starts with # names what manages part of this group/)).toBeTruthy();
+    unmount();
+    const up = [step('frozen', 'Application stopped on the source', 'done'), step('data', 'Volumes moved', 'done'), step('bringup', 'Bring up on the target', 'ready'), step('check', 'Target ready', 'blocked')];
+    const second = render(<GroupCutover group={{ ...base, volumes: vol('velero-kopia'), cutover: cutover({ source: 'manual', steps: up, managed }) } as unknown as AppGroup} busy={false} run={run} />);
+    expect(screen.getByText(/On the source ClickHouseInstallation is run by an operator: install that operator on the target first/)).toBeTruthy();
+    expect(screen.getByText(/An add-on or Helm form may default to another namespace/)).toBeTruthy();
+    second.unmount();
+    const addresses = [{ namespace: 'ch', kind: 'Service', name: 'clickhouse', hosts: [], addresses: [], ports: [8123], internal: 'ClusterIP' }, { namespace: 'ch', kind: 'Service', name: 'operator-metrics', hosts: [], addresses: [], ports: [8888], internal: 'ClusterIP', monitoring: true }];
+    const third = render(<GroupCutover group={{ ...base, cutover: cutover({ source: 'manual', steps: [step('check', 'Target ready', 'done')], addresses }) } as unknown as AppGroup} busy={false} run={run} />);
+    expect(screen.getByText('ch/Service/clickhouse')).toBeTruthy();
+    expect(screen.queryByText('ch/Service/operator-metrics')).toBeNull();
+    expect(screen.getByText('Also there, for monitoring only: ch/operator-metrics.')).toBeTruthy();
+    third.unmount();
+    render(<GroupCutover group={{ ...base, cutover: cutover({ source: 'manual', state: 'Completed', closedAt: '2026-12-24T08:00:00Z', steps: [], managed }) } as unknown as AppGroup} busy={false} run={run} />);
+    expect(screen.getByText('Cleaning up the source afterwards')).toBeTruthy();
+    expect(screen.getByText(/Remove the application first and wait until it is gone, and only then an operator that manages it/)).toBeTruthy();
+  });
+});

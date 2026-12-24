@@ -11,6 +11,8 @@ const METHOD_LABEL: Record<string, string> = {
   'rsync-copy': 'Direct copy (pv-migrate)',
   'velero-kopia': 'Velero with S3',
 };
+/** The names the rest of the Studio uses for a method, by the strategy a decision records. */
+const STRATEGY_LABEL: Record<string, string> = { 'Rsync volume copy': 'Direct copy', 'Velero/Kopia backup and restore': 'Velero with S3', 'vSphere volume adoption (FCD)': 'Zero-copy adoption', 'Cross-vCenter vMotion and adoption': 'vMotion to the target vCenter, then adoption' };
 const FIELDS: { key: string; label: string; hint?: string; long?: boolean }[] = [
   { key: 'owner', label: 'Owner', hint: 'Who decides and signs off for this data' },
   { key: 'group', label: 'Consistency group', hint: 'Volumes that must move together, for example one database' },
@@ -95,7 +97,7 @@ export function StatefulData({ projectId, snapshotId }: { projectId: string; sna
             <td><span className={`badge method-${r.method}`}>{METHOD_LABEL[r.method] ?? r.method}</span></td>
             <td>{r.decision.targetClass || r.targetClass?.name || <span className="hint">—</span>}</td>
             <td>{r.copyHours === null ? <span className="hint">—</span> : r.copyHours < 0.1 ? '< 6 min' : `${r.copyHours} h`}</td>
-            <td><span className={`badge ${r.status === 'Blocked' ? 'state-Blocked' : r.status === 'No decision' ? '' : 'state-Assessed'}`}>{r.status}</span></td>
+            <td><span className={`badge ${r.status === 'Blocked' ? 'state-Blocked' : r.status === 'No decision' ? '' : 'state-Assessed'}`}>{r.status}</span>{r.decision.strategy && <div className="hint">decided: {STRATEGY_LABEL[r.decision.strategy] ?? r.decision.strategy}</div>}</td>
           </tr>
         ))}</tbody>
       </table>
@@ -153,7 +155,7 @@ function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { pro
 
       <h3>Decision</h3>
       {row.blockers.length > 0 && <div className="alert error" role="alert"><ul className="plain">{row.blockers.map((b, i) => <li key={i}>{b}</li>)}</ul></div>}
-      {row.missing.length > 0 && row.status !== 'No decision' && <p className="hint">Still to fill in: {row.missing.join(', ')}</p>}
+      {row.missing.length > 0 && row.status !== 'No decision' && <p className="hint">Still to fill in: {row.missing.join(', ')}. These complete your own plan; a copy or a move needs only the method and the target StorageClass.</p>}
       {error && <div className="alert error" role="alert">{error}</div>}
       <form onSubmit={e => { e.preventDefault(); void save(form); }}>
         <label htmlFor="v-class">Target StorageClass</label>
@@ -165,7 +167,7 @@ function VolumePanel({ projectId, row, plan, dirtyRef, onSaved, onClose }: { pro
         <label htmlFor="v-strategy">Method</label>
         <select id="v-strategy" value={form.strategy ?? ''} onChange={e => set('strategy', e.target.value)}>
           <option value="">Not chosen</option>
-          {plan.strategies.map(s => <option key={s} value={s}>{s}{s === row.strategy ? ' (recommended)' : ''}</option>)}
+          {plan.strategies.map(s => <option key={s} value={s}>{STRATEGY_LABEL[s] ?? s}{s === row.strategy ? ' (recommended)' : ''}</option>)}
         </select>
         {FIELDS.map(f => (
           <div key={f.key}>

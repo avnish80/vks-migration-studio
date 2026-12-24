@@ -21,6 +21,14 @@ export const VELERO_STRATEGY = 'Velero/Kopia backup and restore';
 export const veleroContext = (clusterContext: string) => `${clusterContext}-velero`;
 type Group = { id: string; project_id: string; name: string };
 
+/** After this long without a change in what a move reports, the note says so. Velero itself waits much longer. */
+export const STALL_MS = 10 * 60 * 1000;
+/** What a running move reports, with a notice once it has not changed for a while. */
+export function stalledNote(text: string, idleMs: number, sourceContext: string, targetContext: string, veleroNamespace: string): string {
+  if (idleMs < STALL_MS) return text;
+  return `${text} · No change for ${Math.floor(idleMs / 60000)} minutes. Velero keeps waiting; see what it is doing with: kubectl --context ${sourceContext} -n ${veleroNamespace} get datauploads, and on the target: kubectl --context ${targetContext} -n ${veleroNamespace} get datadownloads`;
+}
+
 async function clusters(db: DB, projectId: string) {
   const p = await db.selectFrom('projects').select(['source_cluster_id', 'target_cluster_id']).where('id', '=', projectId).executeTakeFirst();
   if (!p?.source_cluster_id || !p.target_cluster_id) throw new CopyError(409, 'Choose the project\'s source and target clusters first.');
@@ -63,7 +71,7 @@ export async function requestGroupVelero(db: DB, core: Core, config: Config, job
   return id;
 }
 
-interface Receipt { status?: string; reason?: string; warning?: string; backup?: string; restore?: string; claims?: { namespace: string; name: string; uid?: string; targetUid?: string; targetClass?: string; outcome?: string }[] }
+interface Receipt { status?: string; reason?: string; warning?: string; backup?: string; restore?: string; uploadedBytes?: number | null; mibPerSecond?: number; seconds?: number; claims?: { namespace: string; name: string; uid?: string; targetUid?: string; targetClass?: string; outcome?: string }[] }
 
 export function groupVeleroHandler(db: DB, core: Core, config: Config, options: { timeoutSeconds?: number } = {}): JobHandler {
   return {
@@ -90,11 +98,15 @@ export function groupVeleroHandler(db: DB, core: Core, config: Config, options: 
           claims: claims.map(c => ({ namespace: c.namespace, name: c.name, targetClass: c.targetClass })),
         }), { mode: 0o600 });
         // While the runner works, what it reports (backup and restore progress) is shown on the group.
-        let shown = '', saving: Promise<unknown> = Promise.resolve();
+        let shown = '', changedAt = Date.now(), told = 0, saving: Promise<unknown> = Promise.resolve();
         const follow = setInterval(() => {
           let text = '';
           try { text = fs.readFileSync(progressFile, 'utf8').slice(0, 300); } catch { return; }
-          if (text && text !== shown) { shown = text; saving = saving.then(() => saveAction(db, group, 'velero', 'Running', [], `${name}: ${text}`, actionId)).catch(() => undefined); }
+          if (!text) return;
+          const idle = Date.now() - changedAt, every = Math.floor(idle / (5 * 60 * 1000));
+          if (text !== shown) { shown = text; changedAt = Date.now(); told = 0; saving = saving.then(() => saveAction(db, group, 'velero', 'Running', [], `${name}: ${text}`, actionId)).catch(() => undefined); }
+          // The same report for a long time is said, every five minutes, so that a stuck move is not mistaken for a slow one.
+          else if (idle >= STALL_MS && every !== told) { told = every; saving = saving.then(() => saveAction(db, group, 'velero', 'Running', [], `${name}: ${stalledNote(text, idle, cl.source.context, cl.target.context, config.veleroNamespace)}`, actionId)).catch(() => undefined); }
         }, 5000);
         try { await runPython(config, 'velero-runner.py', ['move', '--request', requestFile, '--out', out, '--progress', progressFile], (timeoutSeconds * 2 + 1800) * 1000, stopping); }
         finally { clearInterval(follow); await saving; }   // no late progress note may overwrite the result
@@ -115,7 +127,8 @@ export function groupVeleroHandler(db: DB, core: Core, config: Config, options: 
               options: JSON.stringify({ method: 'velero', nonRoot: false, relaxPodSecurity: true, strategy: 'loadbalancer' }), state: 'Copied', detail: null, source_claim_uid: r?.uid ?? null, target_claim_uid: r?.targetUid ?? null, seeded_at: null, created_at: now, updated_at: now }).execute();
           }
         }
-        const note = [receipt ? `Backup and restore ${receipt.backup ?? name}.` : 'The move stopped without a result. Its backup or restore may still be running in Velero.', receipt?.reason, receipt?.warning].filter(Boolean).join(' ');
+        const note = [receipt ? `Backup and restore ${receipt.backup ?? name}.` : 'The move stopped without a result. Its backup or restore may still be running in Velero.', receipt?.reason, receipt?.warning,
+          passed && receipt?.uploadedBytes && receipt.mibPerSecond ? `Measured: ${(receipt.uploadedBytes / 1024 ** 3).toFixed(1)} GiB moved at ${receipt.mibPerSecond} MiB/s over the whole move, backup and restore together.` : null].filter(Boolean).join(' ');
         await saveAction(db, group, 'velero', passed ? 'Done' : receipt?.status === 'Refused' ? 'Refused' : 'Failed', items, note, actionId);
         if (!passed) throw new JobFailure(receipt?.reason ?? 'The move failed.');
         return { restored: items.length };

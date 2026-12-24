@@ -6,7 +6,7 @@ import { StageStrip, useGroups } from './Overview';
 import { MethodAdviser } from './MethodAdviser';
 
 const ACTION: Record<string, string> = { prepare: 'Copies prepared', seed: 'First copy', final: 'Final copy', velero: 'Volumes moved with Velero', 'pilot-plan': 'Pilots planned', 'pilot-validate': 'Pilots validated', 'pilot-deploy': 'Pilots deployed',
-  'pilot-inspect': 'Pilots inspected', 'pilot-cleanup': 'Pilots cleaned up', 'cutover-capture': 'Objects captured', 'cutover-frozen': 'Stopped check', 'cutover-bringup': 'Brought up on the target', 'cutover-check': 'Target check' };
+  'pilot-inspect': 'Pilots inspected', 'pilot-cleanup': 'Pilots cleaned up', 'cutover-capture': 'Objects captured', 'cutover-frozen': 'Stopped check', 'cutover-bringup': 'Brought up on the target', 'cutover-check': 'Target check', 'cutover-deployed': 'You deployed it on the target', 'cutover-complete': 'Cutover completed' };
 const RESULT: Record<string, string> = { Running: 'running…', Done: 'done', Refused: 'refused', Failed: 'failed' };
 
 /**
