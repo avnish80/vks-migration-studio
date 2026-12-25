@@ -296,3 +296,6 @@ ol.checklist .mono { overflow-wrap: anywhere; }
 .board-next { font-size: 13px; }
 @media (max-width: 1100px) { .board { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 760px) { .board { grid-template-columns: 1fr; } }
+.board-card .stages { gap: 4px; }
+.board-card .stage { padding: 4px 0; }
+.board-card .stage-label { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
