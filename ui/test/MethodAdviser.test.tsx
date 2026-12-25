@@ -37,7 +37,7 @@ describe('method adviser', () => {
     expect(screen.getByText('1 h 17 min')).toBeTruthy();
     expect(screen.getByText('shortest stop')).toBeTruthy();
     expect(screen.getByText('least copying')).toBeTruthy();
-    expect(screen.getByText('decided for 3')).toBeTruthy();
+    expect(screen.getByText('chosen for 3')).toBeTruthy();
     expect(screen.getByText('fits 2 of 3 volumes')).toBeTruthy();
   });
 
@@ -54,8 +54,13 @@ describe('method adviser', () => {
     expect(method.value).toBe('velero-kopia');
     expect((screen.getByLabelText('StorageClass on the target') as HTMLSelectElement).value).toBe('vsan-late');
     fireEvent.change(method, { target: { value: 'rsync-copy' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Decide for all 3 volumes' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Use this method for all 3 volumes' }));
     await waitFor(() => expect(posts).toEqual([{ url: '/api/groups/g1/method', body: { method: 'rsync-copy', targetClass: 'vsan-late' } }]));
-    expect(await screen.findByText('Decided for 3 volumes.')).toBeTruthy();
+    expect(await screen.findByText('Chosen for 3 volumes. Nothing was copied.')).toBeTruthy();
+    cleanup();
+    // Once chosen, the comparison is folded away under the method's name.
+    render(<MethodAdviser groupId="g1" collapsed />);
+    expect(await screen.findByText('Method: Velero with S3')).toBeTruthy();
+    expect(screen.getByText('Method: Velero with S3').closest('details')).toBeTruthy();
   });
 });

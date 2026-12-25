@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { App } from '../src/App';
 import type { AppGroup, GroupCutoverView } from '../src/api';
-import { currentStage, nextAction, stagesOf } from '../src/groupStage';
+import { currentStage, nextStep, stagesOf } from '../src/groupStage';
+import { columnOf } from '../src/views/Overview';
+import { NextBanner } from '../src/views/GroupPage';
 import { deleteQuestion, nothingDone, showLast } from '../src/views/Groups';
 
 const group = (over: Record<string, unknown>): AppGroup => ({ id: 'g1', name: 'shop', scope: 'namespace', namespace: 'shop', namespaces: ['shop'],
@@ -20,13 +22,24 @@ describe('group stages', () => {
   it('starts at the pilot, moves to data once pilots pass, and to cutover once the volumes are moved', () => {
     const fresh = group({ volumes: volumes({ 'No copy': 2 }) });
     expect(states(fresh)).toBe('plan:done pilot:now data:later cutover:later done:later');
-    expect(nextAction(fresh)).toEqual({ text: 'Run the pilots', mine: false });
+    // One next step at a time: the pilot is offered first and can be skipped, then the method, then the sync.
+    expect(nextStep(fresh)).toMatchObject({ who: 'you', title: 'Run a pilot first (recommended)', stage: 'pilot', skippable: true });
+    const item = (method: string, decided = true) => ({ id: `shop/PersistentVolumeClaim/${method}`, namespace: 'shop', name: method, gib: 15, method, decided, copy: null });
+    const undecided = group({ volumes: { ...volumes({ 'No copy': 2 }), decided: 0, items: [item('rsync-copy', false)] } });
+    expect(nextStep(undecided, true)).toMatchObject({ who: 'you', title: 'Choose how to move the data', stage: 'data', go: 'Choose the method' });
+    expect(columnOf(undecided, nextStep(undecided, true))).toBe('ready');
+    expect(nextStep(group({ volumes: { ...volumes({ 'No copy': 2 }), items: [item('rsync-copy')] } }), true)).toMatchObject({ title: 'Start syncing the data', stage: 'data' });
+    expect(nextStep(group({ volumes: { ...volumes({ 'No copy': 2 }), items: [item('velero-kopia')] } }), true)).toMatchObject({ title: 'Begin the cutover', stage: 'cutover' });
+    expect(nextStep(group({ volumes: { ...volumes({ 'No copy': 2 }), items: [item('fcd-adoption')] } }), true)).toMatchObject({ title: 'Move the volumes', stage: 'data' });
+    const running = group({ lastAction: { id: 'a', kind: 'pilot-deploy', state: 'Running', at: '', finishedAt: null, note: null, items: [] } });
+    expect(nextStep(running)).toMatchObject({ who: 'studio', title: 'Starting the pilot is running', stage: 'pilot' });
     const piloted = group({ pilots: { Cleaned: 1 }, volumes: volumes({ Seeded: 1, Copied: 1 }) });
     expect(states(piloted)).toBe('plan:done pilot:done data:now cutover:later done:later');
     expect(stagesOf(piloted)[2]?.note).toBe('1 of 2 moved');
     const moved = group({ pilots: { Cleaned: 1 }, volumes: volumes({ Copied: 2 }) });
     expect(currentStage(moved)).toBe('cutover');
-    expect(nextAction(moved).text).toBe('Begin the cutover');
+    expect(nextStep(moved)).toMatchObject({ who: 'you', title: 'Begin the cutover', stage: 'cutover' });
+    expect(columnOf(moved, nextStep(moved))).toBe('cutover');
   });
 
   it('does not hold a group without volumes at the pilot: the pilot is advice, not a gate', () => {
@@ -34,18 +47,25 @@ describe('group stages', () => {
   });
 
   it('follows an open cutover and marks the steps that wait on the operator', () => {
-    const at = (steps: ReturnType<typeof step>[], source: 'velero' | 'gitops' = 'velero') => nextAction(group({ cutover: cutover({ source, steps }) }));
-    expect(at([step('capture', 'done'), step('frozen', 'ready'), step('data', 'blocked')])).toEqual({ text: 'You: stop the application on the source', mine: true });
-    expect(at([step('capture', 'done'), step('frozen', 'done'), step('data', 'blocked'), step('bringup', 'blocked')])).toEqual({ text: 'Move the volumes', mine: false });
-    expect(at([step('data', 'done'), step('bringup', 'ready')])).toEqual({ text: 'Bring up on the target', mine: false });
-    expect(at([step('data', 'done'), step('bringup', 'ready')], 'gitops')).toEqual({ text: 'You: deploy it on the target', mine: true });
-    expect(at([step('check', 'done'), step('complete', 'ready')])).toEqual({ text: 'You: switch traffic to the target', mine: true });
+    const at = (steps: ReturnType<typeof step>[], source: 'velero' | 'gitops' = 'velero') => nextStep(group({ cutover: cutover({ source, steps }) }));
+    // A step that needs no further choice can be taken from the banner; the others lead to their place in the list.
+    expect(at([step('capture', 'done'), step('frozen', 'ready'), step('data', 'blocked')])).toMatchObject({ who: 'you', title: 'Stop the application on the source', act: { label: 'Check that it is stopped', path: '/cutover/frozen' } });
+    const move = at([step('capture', 'done'), step('frozen', 'done'), step('data', 'blocked'), step('bringup', 'blocked')]);
+    expect(move).toMatchObject({ who: 'you', title: 'Move the data to the target', go: 'Show the step' });
+    expect(move.detail).toContain('step 3');
+    expect(move.act).toBeUndefined();
+    expect(at([step('data', 'done'), step('bringup', 'ready')])).toMatchObject({ title: 'Bring the application up on the target', act: { path: '/cutover/bringup' } });
+    const own = at([step('data', 'done'), step('bringup', 'ready')], 'gitops');
+    expect(own).toMatchObject({ who: 'you', title: 'Deploy the application on the target' });
+    expect(own.act).toBeUndefined();
+    expect(at([step('check', 'done'), step('complete', 'ready')])).toMatchObject({ who: 'you', title: 'Switch traffic to the target' });
     expect(currentStage(group({ pilots: { 'No plan': 1 }, volumes: volumes({}), cutover: cutover({ steps: [step('capture', 'ready')] }) }))).toBe('cutover');
     const done = group({ volumes: volumes({ Copied: 2 }), cutover: cutover({ state: 'Completed', closedAt: '2026-12-21T02:00:00Z' }) });
     expect(states(done)).toBe('plan:done pilot:later data:done cutover:done done:done');
     expect(stagesOf(done)[1]?.note).toBe('Skipped');
     expect(states({ ...done, pilotsPassed: 1 })).toBe('plan:done pilot:done data:done cutover:done done:done');
-    expect(nextAction(done).mine).toBe(false);
+    expect(nextStep(done)).toMatchObject({ who: 'done', title: 'This group has moved to the target' });
+    expect(columnOf(done, nextStep(done))).toBe('done');
   });
 });
 
@@ -64,7 +84,11 @@ describe('project overview', () => {
     };
     vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(routes[url] ?? { message: 'no mock' }), { status: url in routes ? 200 : 404, headers: { 'content-type': 'application/json' } })));
     render(<App />);
-    expect(await screen.findByText('You: stop the application on the source')).toBeTruthy();
+    // The board: one column per stage, each group with its one next step and whose turn it is.
+    expect(await screen.findByText('Stop the application on the source')).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Cutting over' }).textContent).toContain('shop');
+    expect(screen.getByRole('region', { name: 'Moved' }).textContent).toContain('No group here.');
+    expect(screen.getByLabelText('Only what waits on me (1)')).toBeTruthy();
     expect(screen.getByRole('tab', { name: 'Overview' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText(/1 application is not in a group yet/)).toBeTruthy();
     // The long page is gone: the application table and the cluster cards are on their own tab.
@@ -77,6 +101,11 @@ describe('project overview', () => {
     expect(screen.getAllByText('shop/Deployment/web').length).toBeGreaterThan(0);
     // Only the open stage's work is on the page; the group's definition is behind Edit group.
     expect(await screen.findByText('Cut over this group')).toBeTruthy();
+    // The next step is said above everything else, with the one button that takes it.
+    const banner = screen.getByRole('region', { name: 'Next step' });
+    expect(banner.textContent).toContain('Your turn');
+    expect(banner.textContent).toContain('Stop the application on the source');
+    expect(banner.querySelector('button')?.textContent).toBe('Check that it is stopped');
     expect(screen.queryByLabelText('Name')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Edit group' }));
     expect(await screen.findByLabelText('Name')).toBeTruthy();
@@ -127,3 +156,25 @@ describe('landing page and putting groups away', () => {
     expect(text).toContain('nothing changes on a cluster');
   });
 });
+
+describe('next step banner', () => {
+  const noop = () => undefined;
+  it('takes a step that needs no choice, leads to the others, and hides its button where the step is already open', () => {
+    const act = vi.fn(), go = vi.fn(), skip = vi.fn();
+    const { rerender } = render(<NextBanner step={{ who: 'you', title: 'Check that the target is ready', detail: 'd', stage: 'cutover', act: { label: 'Check the target', path: '/cutover/check' } }} shown="cutover" busy={false} onAct={act} onGo={go} onSkip={skip} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Check the target' }));
+    expect(act).toHaveBeenCalledWith('/cutover/check');
+    rerender(<NextBanner step={{ who: 'you', title: 'Run a pilot first (recommended)', detail: 'd', stage: 'pilot', go: 'Open the pilot', skippable: true }} shown="data" busy={false} onAct={act} onGo={go} onSkip={skip} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open the pilot' }));
+    expect(go).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Skip the pilot' }));
+    expect(skip).toHaveBeenCalled();
+    rerender(<NextBanner step={{ who: 'you', title: 'Choose how to move the data', detail: 'd', stage: 'data', go: 'Choose the method' }} shown="data" busy={false} onAct={noop} onGo={noop} onSkip={noop} />);
+    expect(screen.queryByRole('button')).toBeNull();   // the stage below holds the one main button
+    rerender(<NextBanner step={{ who: 'studio', title: 'The first copy is running', detail: 'd', stage: 'data' }} shown="cutover" busy={false} error="No login." onAct={noop} onGo={noop} onSkip={noop} />);
+    expect(screen.getByText('The Studio is working')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe('No login.');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+});
+

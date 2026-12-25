@@ -55,7 +55,7 @@ describe('group cutover', () => {
     unmount();
     const mixed = { ...vol('rsync-copy'), items: [...vol('rsync-copy').items, ...vol('velero-kopia').items] };
     render(<GroupCutover group={{ ...base, volumes: mixed, cutover: cutover({ steps: ordered }) } as unknown as AppGroup} busy={false} run={run} />);
-    expect(screen.getByText(/decided for different methods/)).toBeTruthy();
+    expect(screen.getByText(/have different methods, or one that is run a volume at a time/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Run the final copy' })).toBeNull();
   });
 
@@ -78,7 +78,12 @@ describe('group cutover', () => {
     expect(screen.getByText(/192\.0\.2\.50 · ports 443/)).toBeTruthy();
     expect(screen.getByText(/scale deployment\/web --replicas=3/)).toBeTruthy();
     expect(screen.queryByText('Abandon this cutover')).toBeNull();
-    expect(screen.getByText('Record the rollback')).toBeTruthy();
+    // The way back is on the page all the time, not folded away.
+    expect(screen.getByText('Record the rollback').closest('details')).toBeNull();
+    expect(screen.getByRole('region', { name: 'Going back' }).textContent).toContain('If you need to go back');
+    // One step is open at a time.
+    expect(document.querySelectorAll('ol.checklist > li[aria-current="step"]').length).toBe(1);
+    expect(document.querySelector('ol.checklist > li[aria-current="step"]')?.textContent).toContain('Traffic switched');
     fireEvent.click(screen.getByRole('button', { name: 'Complete the cutover' }));
     expect(calls).toEqual([]);
     fireEvent.click(screen.getByRole('button', { name: 'Traffic goes to the target: complete' }));
@@ -126,9 +131,15 @@ describe('group cutover', () => {
     unmount();
     const unprepared = { ...vol('rsync-copy'), items: vol('rsync-copy').items.map(v => ({ ...v, copy: null })) };
     render(<GroupCutover group={{ ...base, lastAction: failed, volumes: unprepared, cutover: cutover({ steps: ordered }) } as unknown as AppGroup} busy={false} run={run} />);
-    expect(screen.getByText(/1 volume has no copy prepared yet/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Run the final copy' })).toBeNull();
+    // A volume that was never synced is made ready and copied in one step, from here.
+    expect(screen.getByText(/1 volume was not synced before, so it is copied in full now/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Switch to the direct copy' })).toBeNull();
+    calls = [];
+    fireEvent.change(screen.getByLabelText('How the copy Pods run'), { target: { value: 'nonRoot' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run the final copy' }));
+    expect(calls).toEqual([]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Run the final copy' })[1]!);
+    await waitFor(() => expect(calls).toEqual([{ url: '/api/groups/g1/copies/prepare', body: { nonRoot: true, relaxPodSecurity: false } }, { url: '/api/groups/g1/copies/final', body: { confirmGroup: 'shop', writersStopped: true } }]));
   });
 
   it('says what manages the group, keeps monitoring endpoints apart, and explains the clean-up order afterwards', () => {

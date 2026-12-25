@@ -46,12 +46,12 @@ export function SyncPanel({ group, busy, run }: { group: AppGroup; busy: boolean
             <option value="root">As root (the namespaces already allow it)</option>
             <option value="nonRoot">Without root (ownership not preserved; owner-only files not copied)</option>
           </select>
-          <div className="actions"><button className="btn" type="button" disabled={busy} onClick={() => void run(post('', { intervalMinutes: every, nonRoot: mode === 'nonRoot', relaxPodSecurity: mode === 'relax' }))}>Keep in sync</button></div>
+          <div className="actions"><button className="btn" type="button" disabled={busy} onClick={() => void run(post('', { intervalMinutes: every, nonRoot: mode === 'nonRoot', relaxPodSecurity: mode === 'relax' }))}>Start syncing</button><span className="hint">Creates the copies and starts the first pass. It changes nothing on the source apart from temporary copy Pods{mode === 'relax' ? ' and the Pod Security label, which is put back after each pass' : ''}.</span></div>
         </>
       ) : (
         <>
           <p role="status"><strong>{moved ? 'Finished: every volume has had its final copy.' : syncLine(s)}</strong></p>
-          {!moved && <p className="hint">{INTERVALS.find(i => i.v === s.intervalMinutes)?.t.replace(/^./, c => c.toUpperCase()) ?? `Every ${s.intervalMinutes} minutes`}. A live copy is not consistent on its own: the final copy, with the application stopped, is what makes the target usable. When you are ready, begin the cutover.</p>}
+          {!moved && <p className="hint">{INTERVALS.find(i => i.v === s.intervalMinutes)?.t.replace(/^./, c => c.toUpperCase()) ?? `Every ${s.intervalMinutes} minutes`}. A live copy is not consistent on its own: the final copy, with the application stopped, is what makes the target usable. When you are ready, begin the cutover: its final copy sends only what changed since the last pass.</p>}
           <table>
             <thead><tr><th>Volume</th><th>Target is</th><th>Last pass took</th><th>Next</th></tr></thead>
             <tbody>{s.volumes.map(v => (
@@ -65,7 +65,7 @@ export function SyncPanel({ group, busy, run }: { group: AppGroup; busy: boolean
           <div className="actions">
             {!moved && !s.held && <button className="btn outline" type="button" disabled={busy} onClick={() => void run(post('/resume'))}>{s.state === 'Paused' ? 'Resume' : 'Sync now'}</button>}{' '}
             {!moved && s.state === 'On' && <button className="btn outline" type="button" disabled={busy} onClick={() => void run(post('/pause'))}>Pause</button>}{' '}
-            <button className="btn outline" type="button" disabled={busy} title="Copies stay as they are; nothing is deleted" onClick={() => void run(post('/stop'))}>Stop syncing</button>
+            <button className="btn outline" type="button" disabled={busy} title="What was copied stays on the target; nothing is deleted" onClick={() => void run(post('/stop'))}>Stop syncing</button>
           </div>
         </>
       )}

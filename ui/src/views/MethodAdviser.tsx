@@ -5,8 +5,8 @@ export interface Way { method: string; label: string; fits: number; fitsAll: boo
 export interface Ways { copyMiBps: number; parallel: number; volumes: number; gib: number | null; methods: Way[]; shortestDowntime: string | null; leastCopying: string | null; decided: Record<string, number>; targetClasses?: { name: string; default: boolean }[]; decidedClasses?: string[]; workloads?: WorkloadWay[] }
 export interface WorkloadWay { workload: string; volumes: number; gib: number | null; way: string; decided: boolean; downtime: string; why: string; less: string | null }
 const WAY: Record<string, string> = { redeploy: 'Deploy again', 'rsync-copy': 'Keep in sync, then switch', 'velero-kopia': 'Velero with S3', 'fcd-adoption': 'Zero-copy adoption', 'vmotion-adoption': 'vMotion, then adoption', 'app-replication': 'Application replication', mixed: 'Several methods' };
-/** The methods the Studio runs for a whole group. The others are decided per volume, on the project's Data tab. */
-const RUNS = [{ method: 'rsync-copy', label: 'Direct copy' }, { method: 'velero-kopia', label: 'Velero with S3' }];
+/** The methods the Studio runs for a whole group. The others are decided per volume, on the project's Volumes tab. */
+const RUNS = [{ method: 'rsync-copy', label: 'Keep in sync, then switch (direct copy)' }, { method: 'velero-kopia', label: 'Velero with S3' }];
 
 export const span = (minutes: number | null) => minutes === null ? 'unknown' : minutes < 1 ? 'none' : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min`;
 
@@ -22,7 +22,7 @@ export function slowerChoice(w: Ways): { chosen: Way; better: Way } | null {
  * Ways to move this group's volumes, side by side: how long the copying takes and how much of it
  * falls inside the downtime. Planning figures from sizes and an assumed throughput; nothing is run.
  */
-export function MethodAdviser({ groupId, refresh, onDecided }: { groupId: string; refresh?: string; /** Called once a decision is saved. */ onDecided?: () => void }) {
+export function MethodAdviser({ groupId, refresh, onDecided, collapsed }: { groupId: string; refresh?: string; /** The choice is made: the comparison is folded away until it is asked for. */ collapsed?: boolean; /** Called once a decision is saved. */ onDecided?: () => void }) {
   const [rate, setRate] = useState('100');
   const [ways, setWays] = useState<Ways>();
   const [method, setMethod] = useState('');
@@ -46,26 +46,26 @@ export function MethodAdviser({ groupId, refresh, onDecided }: { groupId: string
   const decide = () => {
     setSaving(true); setSaid(undefined);
     api<{ volumes: number; kept: number }>(`/api/groups/${groupId}/method`, { method: 'POST', body: JSON.stringify({ method: pickedMethod, ...(pickedClass ? { targetClass: pickedClass } : {}) }) })
-      .then(r => { setSaid({ ok: true, text: `Decided for ${r.volumes} volume${r.volumes === 1 ? '' : 's'}${r.kept ? `; ${r.kept} already moved kept as they are` : ''}.` }); setStamp(n => n + 1); onDecided?.(); })
-      .catch((e: unknown) => setSaid({ ok: false, text: e instanceof Error ? e.message : 'The decision could not be saved.' }))
+      .then(r => { setSaid({ ok: true, text: `Chosen for ${r.volumes} volume${r.volumes === 1 ? '' : 's'}${r.kept ? `; ${r.kept} already moved kept as they are` : ''}. Nothing was copied.` }); setStamp(n => n + 1); onDecided?.(); })
+      .catch((e: unknown) => setSaid({ ok: false, text: e instanceof Error ? e.message : 'The choice could not be saved.' }))
       .finally(() => setSaving(false));
   };
-  return (
-    <section className="card" aria-label="Ways to move the data">
+  const body = (
+    <>
       <h3>Ways to move the data of this group</h3>
       <p className="hint">{ways.volumes} volume{ways.volumes === 1 ? '' : 's'}{ways.gib !== null ? `, ${ways.gib} GiB as provisioned` : ''}. Estimates, not measurements: they assume the whole size is copied at the throughput below. A volume that is mostly empty copies faster; a clone on the source may not.</p>
       <div className="filters">
         <label htmlFor="adviser-rate">Throughput (MiB/s)</label>
         <input id="adviser-rate" inputMode="numeric" value={rate} onChange={e => setRate(e.target.value)} style={{ width: '6em' }} />
       </div>
-      {warn && <div className="alert warn" role="status">Most of these volumes are decided as <strong>{warn.chosen.label}</strong>: about {span(warn.chosen.downtimeMinutes)} with the application stopped. <strong>{warn.better.label}</strong> fits every volume and stops it for about {span(warn.better.downtimeMinutes)}{warn.better.downtimePlus ? ` plus ${warn.better.downtimePlus}` : ''}.</div>}
+      {warn && <div className="alert warn" role="status">Most of these volumes are set to <strong>{warn.chosen.label}</strong>: about {span(warn.chosen.downtimeMinutes)} with the application stopped. <strong>{warn.better.label}</strong> fits every volume and stops it for about {span(warn.better.downtimeMinutes)}{warn.better.downtimePlus ? ` plus ${warn.better.downtimePlus}` : ''}.</div>}
       <table className="spaced">
         <thead><tr><th>Method</th><th>Copying before the stop</th><th>Application stopped for</th><th>What it involves</th></tr></thead>
         <tbody>
           {ways.methods.map(m => (
             <tr key={m.method}>
               <td><strong>{m.label}</strong>
-                <div className="hint">{[m.method === ways.shortestDowntime ? 'shortest stop' : '', m.method === ways.leastCopying ? 'least copying' : '', ways.decided[m.method] ? `decided for ${ways.decided[m.method]}` : '', m.fitsAll ? '' : `fits ${m.fits} of ${ways.volumes} volumes`].filter(Boolean).join(' \u00b7 ')}</div></td>
+                <div className="hint">{[m.method === ways.shortestDowntime ? 'shortest stop' : '', m.method === ways.leastCopying ? 'least copying' : '', ways.decided[m.method] ? `chosen for ${ways.decided[m.method]}` : '', m.fitsAll ? '' : `fits ${m.fits} of ${ways.volumes} volumes`].filter(Boolean).join(' \u00b7 ')}</div></td>
               <td>{m.fitsAll && m.downtimeMinutes !== null ? span(m.aheadMinutes) : '\u2014'}</td>
               <td>{!m.fitsAll ? '\u2014' : m.downtimeMinutes === null ? 'depends on the application' : `about ${span(m.downtimeMinutes)}${m.downtimePlus ? `, plus ${m.downtimePlus}` : ''}`}</td>
               <td><ul className="plain hint">{m.notes.map(n => <li key={n}>{n}</li>)}</ul></td>
@@ -83,8 +83,8 @@ export function MethodAdviser({ groupId, refresh, onDecided }: { groupId: string
           </table>
         </>
       )}
-      <h4>Decide for the whole group</h4>
-      <p className="hint">Sets the method and the StorageClass on the target for every volume of this group in one step. Nothing is copied by deciding. A single volume can still be decided differently on the project's Data tab, where zero-copy adoption is also chosen.</p>
+      <h4>Choose for the whole group</h4>
+      <p className="hint">Sets the method and the StorageClass on the target for every volume of this group in one step. Choosing copies nothing and changes nothing on a cluster. A single volume can still be given another method on the project's Volumes tab, where zero-copy adoption is also chosen.</p>
       <div className="filters">
         <label htmlFor="group-method">Move all volumes with</label>
         <select id="group-method" value={pickedMethod} onChange={e => setMethod(e.target.value)}>{RUNS.map(r => <option key={r.method} value={r.method}>{r.label}</option>)}</select>
@@ -92,10 +92,14 @@ export function MethodAdviser({ groupId, refresh, onDecided }: { groupId: string
         {classes.length > 0
           ? <select id="group-class" value={pickedClass} onChange={e => setCls(e.target.value)}><option value="">Keep what each volume has</option>{classes.map(k => <option key={k.name} value={k.name}>{k.name}{k.default ? ' (default)' : ''}</option>)}</select>
           : <input id="group-class" value={cls} onChange={e => setCls(e.target.value)} placeholder="collect the target to list them" />}
-        <button className="btn outline" type="button" disabled={saving} onClick={decide}>Decide for all {ways.volumes} volume{ways.volumes === 1 ? '' : 's'}</button>
+        <button className={collapsed ? 'btn outline' : 'btn'} type="button" disabled={saving} onClick={decide}>Use this method for all {ways.volumes} volume{ways.volumes === 1 ? '' : 's'}</button>
       </div>
-      {decidedClasses.length > 1 && <p className="hint">The volumes are decided for different classes: {decidedClasses.join(', ')}.</p>}
+      {decidedClasses.length > 1 && <p className="hint">The volumes have different classes: {decidedClasses.join(', ')}.</p>}
       {said && <div className={`alert ${said.ok ? 'info' : 'warn'}`} role="status">{said.text}</div>}
-    </section>
+    </>
   );
+  const chosen = decidedMethods.map(k => RUNS.find(r => r.method === k)?.label ?? ways.methods.find(m => m.method === k)?.label ?? k).join(', ');
+  return collapsed
+    ? <details className="card" aria-label="Ways to move the data"><summary><strong>Method: {chosen || 'chosen'}</strong> <span className="hint">compare the methods or change the choice</span></summary>{body}</details>
+    : <section className="card" aria-label="Ways to move the data">{body}</section>;
 }

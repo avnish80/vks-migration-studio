@@ -3,9 +3,9 @@ import { api, type AppGroup } from '../api';
 import { behind } from './SyncPanel';
 
 const SOURCES: { value: 'velero' | 'gitops' | 'manual'; label: string; hint: string }[] = [
-  { value: 'velero', label: 'Velero restores the objects', hint: 'The engine backs up the namespaces\' objects while the application runs and restores them on the target after the data. Secrets and configuration go through your S3 bucket, never through the engine.' },
-  { value: 'gitops', label: 'GitOps deploys it', hint: 'You sync the application to the target with Argo CD or Flux. The engine deploys nothing; it checks the result.' },
-  { value: 'manual', label: 'I deploy it myself', hint: 'You apply the manifests on the target. The engine deploys nothing; it checks the result.' },
+  { value: 'velero', label: 'The Studio brings it up, with Velero', hint: 'It backs up the namespaces\' objects while the application runs and restores them on the target after the data. Secrets and configuration go through your S3 bucket, never through the Studio. The group must cover its whole namespaces.' },
+  { value: 'gitops', label: 'GitOps deploys it', hint: 'You sync the application to the target with Argo CD or Flux. The Studio deploys nothing; it checks the result.' },
+  { value: 'manual', label: 'I deploy it myself', hint: 'You apply the manifests on the target. The Studio deploys nothing; it checks the result.' },
 ];
 const STATE: Record<string, string> = { Open: 'in progress', Completed: 'completed', RolledBack: 'rolled back', Abandoned: 'abandoned' };
 const RUN: Record<string, string> = { capture: 'Capture the objects', frozen: 'Check that it is stopped', bringup: 'Bring up on the target', check: 'Check the target' };
@@ -25,6 +25,7 @@ function Again({ closed, children }: { closed: boolean; children: ReactNode }) {
 export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: boolean; run: (work: () => Promise<unknown>, done?: () => void) => Promise<void> }) {
   const [source, setSource] = useState<'velero' | 'gitops' | 'manual'>('velero');
   const [ask, setAsk] = useState<Ask>();
+  const [mode, setMode] = useState<'relax' | 'root' | 'nonRoot'>('relax');
   const c = group.cutover ?? null, open = c?.state === 'Open';
   const last = group.lastAction ?? null, running = last?.state === 'Running';
   const post = (path: string, body?: object) => api(`/api/groups/${group.id}${path}`, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -56,7 +57,7 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
   return (
     <section aria-label="Cutover">
       <h3>Cut over this group</h3>
-      <p className="hint">The real move. When Velero brings the target up, the group must cover its whole namespaces; when you deploy it yourself it may be a part of them. You stop the application on the source and switch traffic; the engine checks, moves and brings up, and changes nothing on the source apart from Velero backups.</p>
+      <p className="hint">The real move, one step at a time. You stop the application on the source and switch traffic; the Studio checks, moves the data and, if you choose so, brings the application up. It stops nothing, deletes nothing and switches no traffic.</p>
       {c && !open && <p>Last cutover: {STATE[c.state] ?? c.state}{c.closedAt ? ` · ${new Date(c.closedAt).toLocaleString()}` : ''}</p>}
       {c?.state === 'Completed' && (
         <details>
@@ -76,19 +77,21 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
           <fieldset><legend>How the application gets onto the target</legend>
             {SOURCES.map(s => <label key={s.value} className="check"><input type="radio" name="cutover-source" checked={source === s.value} onChange={() => setSource(s.value)} /> {s.label} <span className="hint">{s.hint}</span></label>)}
           </fieldset>
-          <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => void run(() => post('/cutover', { source }))}>Begin cutover</button></div>
+          <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => void run(() => post('/cutover', { source }))}>Begin cutover</button><span className="hint">Beginning changes nothing on either cluster: it opens the list of steps. The downtime starts only when you stop the application.</span></div>
         </Again>
       )}
       {c && open && (
         <>
           {c.problem && <div className="alert warn" role="status">{c.problem}</div>}
-          <ol className="findings">
+          <ol className="checklist">
             {c.steps.map(s => {
               const act = mine(s.key), isNext = s.status === 'ready';
+              // The step that is open now: the one that is ready, or the data once the application is stopped.
+              const now = isNext || (s.key === 'data' && s.status === 'blocked' && step('frozen')?.status === 'done');
               const again = s.status === 'done' && (s.key === 'frozen' || s.key === 'check');
               return (
-                <li key={s.key}>
-                  <strong>{s.title}</strong> <span className={`badge ${s.status === 'done' ? 'ok' : ''}`}>{s.status === 'done' ? 'done' : s.status === 'not-needed' ? 'not needed' : isNext ? 'next' : 'waiting'}</span>
+                <li key={s.key} className={s.status === 'done' || s.status === 'not-needed' ? 'done' : now ? 'now' : 'later'} aria-current={now ? 'step' : undefined}>
+                  <strong>{s.title}</strong> <span className={`badge ${s.status === 'done' ? 'ok' : now ? 'warn' : ''}`}>{s.status === 'done' ? 'done' : s.status === 'not-needed' ? 'not needed' : now ? 'now' : 'later'}</span>
                   {s.at && <span className="hint"> {new Date(s.at).toLocaleString()}</span>}
                   <p className="hint">{s.status !== 'done' && s.blocked && !(s.key === 'data' && move && step('frozen')?.status === 'done') ? s.blocked : s.detail}</p>
                   {act?.state === 'Running' && <p role="status">Running… {act.note}</p>}
@@ -106,7 +109,7 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
                   {s.key === 'bringup' && isNext && c.source !== 'velero' && (group.volumes?.count ?? 0) > 0 && (
                     <p className="hint">The moved volumes are picked up only when the application asks for claims of the same names, in the same namespaces: keep the installation's name, namespace, replica count and volume sizes as on the source. {operators.length > 0 ? `On the source ${operators.join(', ')} ${operators.length > 1 ? 'are' : 'is'} run by an operator: install that operator on the target first and wait until it runs, then the application. ` : ''}An add-on or Helm form may default to another namespace; check it before you install. Afterwards the claims on the target must still be the same ones, not new and empty.</p>
                   )}
-                  {s.key === 'data' && s.status !== 'done' && finishing === 0 && unfinished.length > 0 && <div className="alert warn" role="status">The final copy failed for {unfinished.join(', ')}. The reason and the log are with the volume, on the project's Data tab. Run the final copy again when it is solved.</div>}
+                  {s.key === 'data' && s.status !== 'done' && finishing === 0 && unfinished.length > 0 && <div className="alert warn" role="status">The final copy failed for {unfinished.join(', ')}. The reason and the log are with the volume, on the project's Volumes tab. Run the final copy again when it is solved.</div>}
                   {s.key === 'data' && s.status !== 'done' && finishing === 0 && group.sync && move?.path === '/copies/final' && <p className="hint">{group.sync.asOf ? `Kept in sync: the target is ${behind(group.sync.asOf)}. The final copy sends only what changed since.` : 'The first pass has not finished for every volume: the final copy will have to copy the rest while the application is stopped.'}</p>}
                   {RUN[s.key] && (isNext || again) && !(s.key === 'bringup' && c.source !== 'velero') && (
                     <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => void run(() => post(`/cutover/${s.key}`))}>{again ? `${RUN[s.key]} again` : RUN[s.key]}</button></div>
@@ -115,16 +118,25 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
                     ? finishing > 0
                       ? <p role="status">Final copy running: {finishing} volume{finishing === 1 ? '' : 's'} still to finish. Leave the application stopped, and do not start it on the target yet.</p>
                       : unprepared > 0 && move.path === '/copies/final'
-                      ? <p className="hint">{unprepared} volume{unprepared === 1 ? ' has' : 's have'} no copy prepared yet. Prepare the copies on this group's Data stage (the data logins are needed), then come back here for the final copy.</p>
+                      ? <>
+                          <p className="hint">{unprepared} volume{unprepared === 1 ? ' was' : 's were'} not synced before, so {unprepared === 1 ? 'it is' : 'they are'} copied in full now, while the application is stopped. The data logins for these namespaces are needed.</p>
+                          <label htmlFor="cutover-copy-mode">How the copy Pods run</label>
+                          <select id="cutover-copy-mode" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
+                            <option value="relax">As root, relax Pod Security for the copy and put it back</option>
+                            <option value="root">As root (the namespaces already allow it)</option>
+                            <option value="nonRoot">Without root (ownership not preserved; owner-only files not copied)</option>
+                          </select>
+                          <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => setAsk({ at: 'data', title: move.label, text: 'Every volume of the group is copied to the target. The Studio checked that the application is stopped on the source; it must stay stopped.', yes: move.label, work: async () => { await post('/copies/prepare', { nonRoot: mode === 'nonRoot', relaxPodSecurity: mode === 'relax' }); await post(move.path, { confirmGroup: group.name, writersStopped: true }); } })}>{move.label}</button></div>
+                        </>
                       : copying > 0 && move.path === '/copies/final'
                       ? <p role="status">{copying} volume{copying === 1 ? ' is' : 's are'} still being copied. The final copy can start when that pass has finished; leave the application stopped.</p>
-                      : <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'data', title: move.label, text: `${move.text} The engine checked that the application is stopped on the source; it must stay stopped.`, yes: move.label, work: () => post(move.path, { confirmGroup: group.name, writersStopped: true }) })}>{move.label}</button></div>
-                    : <p className="hint">The volumes of this group are decided for different methods. Move them from the copy and Velero blocks of this group, then come back here.</p>)}
+                      : <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => setAsk({ at: 'data', title: move.label, text: `${move.text} The Studio checked that the application is stopped on the source; it must stay stopped.`, yes: move.label, work: () => post(move.path, { confirmGroup: group.name, writersStopped: true }) })}>{move.label}</button></div>
+                    : <p className="hint">The volumes of this group have different methods, or one that is run a volume at a time. Move each one from the project's Volumes tab, then come back here.</p>)}
                   {s.key === 'data' && s.status === 'blocked' && move?.path === '/velero' && act?.kind === 'velero' && (act.state === 'Failed' || act.state === 'Refused') && step('frozen')?.status === 'done' && (
-                    <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'data', title: 'Switch this group to the direct copy', text: 'Every volume of the group that has not been moved is decided as a direct copy instead of Velero, with the same target StorageClass. Nothing is copied yet: you then prepare the copies on the Data stage and run the final copy from here. First delete the failed backup or restore in Velero, and any claims a restore left on the target; the direct copy needs the data logins for these namespaces.', yes: 'Switch to the direct copy', work: () => post('/method', { method: 'rsync-copy' }) })}>Switch to the direct copy</button></div>
+                    <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'data', title: 'Switch this group to the direct copy', text: 'Every volume of the group that has not been moved is decided as a direct copy instead of Velero, with the same target StorageClass. Nothing is copied yet: you then run the final copy from this step. First delete the failed backup or restore in Velero, and any claims a restore left on the target; the direct copy needs the data logins for these namespaces.', yes: 'Switch to the direct copy', work: () => post('/method', { method: 'rsync-copy' }) })}>Switch to the direct copy</button></div>
                   )}
                   {s.key === 'bringup' && isNext && c.source !== 'velero' && (
-                    <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'bringup', title: 'The application is deployed on the target', text: 'Say this once you have synced or applied the application on the target. The engine then checks that it is ready there.', yes: 'I deployed it on the target', work: () => post('/cutover/deployed', { confirmGroup: group.name }) })}>I deployed it on the target</button></div>
+                    <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => setAsk({ at: 'bringup', title: 'The application is deployed on the target', text: 'Say this once you have synced or applied the application on the target. The engine then checks that it is ready there.', yes: 'I deployed it on the target', work: () => post('/cutover/deployed', { confirmGroup: group.name }) })}>I deployed it on the target</button></div>
                   )}
                   {s.key === 'complete' && isNext && (
                     <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => setAsk({ at: 'complete', title: 'Complete the cutover', text: 'Say this once DNS or the load balancer points at the target and traffic goes there. The cutover is then closed.', yes: 'Traffic goes to the target: complete', work: () => post('/cutover/complete', { confirmGroup: group.name, trafficSwitched: true }) })}>Complete the cutover</button></div>
@@ -143,16 +155,21 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
             })}
           </ol>
           {running && !c.steps.some(s => mine(s.key)) && <p className="hint">Another action for this group is running; the steps wait for it.</p>}
-          {c.rollback.length > 0 ? (
-            <details>
-              <summary>Roll back</summary>
-              <p className="hint">The engine does not delete anything on the target or start anything on the source. Run these yourself, in this order. They remove what runs; Services, ConfigMaps, Secrets and the volumes restored on the target stay there until you delete them. Whatever was written on the target since it came up is not on the source.</p>
-              <pre className="mono">{c.rollback.join('\n')}</pre>
-              <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'end', title: 'Record the rollback', text: 'Say this once you have removed the application from the target and started it on the source again. The cutover is then closed as rolled back.', yes: 'I rolled it back', work: () => post('/cutover/rollback', { confirmGroup: group.name, sourceRestarted: true }) })}>Record the rollback</button></div>
-            </details>
-          ) : (
-            <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'end', title: 'Abandon this cutover', text: 'Nothing was restored on the target, so there is nothing to undo there. A captured backup stays in Velero until it expires.', yes: 'Abandon it', work: () => post('/cutover/abandon', { confirmGroup: group.name }) })}>Abandon this cutover</button></div>
-          )}
+          <section className="go-back" aria-label="Going back">
+            <h4>If you need to go back</h4>
+            {c.rollback.length > 0 ? (
+              <>
+                <p className="hint">Run these yourself, in this order; the Studio deletes nothing on the target and starts nothing on the source. They remove what runs on the target; Services, ConfigMaps, Secrets and the volumes there stay until you delete them. Whatever was written on the target since it came up is not on the source.</p>
+                <pre className="mono">{c.rollback.join('\n')}</pre>
+                <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'end', title: 'Record the rollback', text: 'Say this once you have removed the application from the target and started it on the source again. The cutover is then closed as rolled back.', yes: 'I rolled it back', work: () => post('/cutover/rollback', { confirmGroup: group.name, sourceRestarted: true }) })}>Record the rollback</button></div>
+              </>
+            ) : (
+              <>
+                <p className="hint">Nothing runs on the target yet, so there is nothing to undo there. {step('frozen')?.status === 'done' ? 'Start the application on the source again, then abandon the cutover.' : 'The application still runs on the source: abandoning only closes this list.'} A captured backup stays in Velero until it expires; what was copied stays on the target.</p>
+                <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'end', title: 'Abandon this cutover', text: 'Nothing was restored on the target, so there is nothing to undo there. A captured backup stays in Velero until it expires.', yes: 'Abandon it', work: () => post('/cutover/abandon', { confirmGroup: group.name }) })}>Abandon this cutover</button></div>
+              </>
+            )}
+          </section>
           {ask?.at === 'end' && dialog}
         </>
       )}

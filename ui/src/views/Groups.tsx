@@ -1,17 +1,19 @@
 import { SyncPanel } from './SyncPanel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatTime } from '../time';
+import { COPY_WORDS } from '../groupStage';
 import { GroupCutover } from './GroupCutover';
+import { GroupPilot } from './GroupPilot';
 import { api, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
 
-const METHOD_LABEL: Record<string, string> = { 'app-replication': 'application replication', 'fcd-adoption': 'zero-copy', 'vmotion-adoption': 'vMotion + adoption', 'rsync-copy': 'direct copy', 'velero-kopia': 'Velero' };
+const METHOD_LABEL: Record<string, string> = { 'app-replication': 'application replication', 'fcd-adoption': 'zero-copy adoption', 'vmotion-adoption': 'vMotion, then adoption', 'rsync-copy': 'keep in sync', 'velero-kopia': 'Velero' };
 const scopeText = (g: { scope: string; namespace: string | null; namespaces: string[] }) =>
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
 
-const ACTION_LABEL: Record<string, string> = { sync: 'Keep in sync', prepare: 'Prepare copies', seed: 'First copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'pilot-plan': 'Plan pilots', 'pilot-validate': 'Validate pilots', 'pilot-deploy': 'Deploy pilots', 'pilot-inspect': 'Inspect pilots', 'pilot-cleanup': 'Clean up pilots' };
+const ACTION_LABEL: Record<string, string> = { sync: 'Sync', prepare: 'Getting the copies ready', seed: 'Copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'pilot-plan': 'Pilot: plan', 'pilot-validate': 'Pilot: check the target', 'pilot-deploy': 'Pilot: start on the target', 'pilot-inspect': 'Pilot: look at the target', 'pilot-cleanup': 'Pilot: clean up' };
 const PILOT_BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
-const OUTCOME_LABEL: Record<string, string> = { created: 'copy prepared', planned: 'planned', blocked: 'plan has blockers', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed', restored: 'restored on the target', failed: 'failed' };
+const OUTCOME_LABEL: Record<string, string> = { created: 'ready to copy', planned: 'planned', blocked: 'something to solve first', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed', restored: 'restored on the target', failed: 'failed' };
 
 interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; namespace: string; members: Set<string> }
 
@@ -66,13 +68,6 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
     return () => clearInterval(t);
   }, [active, load]);
   const [mode, setMode] = useState<'root' | 'relax' | 'nonRoot'>('relax');
-  const [confirm, setConfirm] = useState('');
-  const [stopped, setStopped] = useState(false);
-  const [prereq, setPrereq] = useState(false);
-  const [pilotConfirm, setPilotConfirm] = useState('');
-  const [external, setExternal] = useState(false);
-  const [veleroConfirm, setVeleroConfirm] = useState('');
-  const [veleroStopped, setVeleroStopped] = useState(false);
 
   const run = async (work: () => Promise<unknown>, done?: () => void) => {
     setBusy(true); setError(undefined);
@@ -104,7 +99,11 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
     : { name: '', scope: 'namespace', namespace: namespaces[0] ?? '', members: new Set() });
   const paged = page ? list.items.find(g => g.id === page.groupId) : undefined;
   const editing = paged ?? (draft?.id ? list.items.find(g => g.id === draft.id) : undefined);
-  const show = (part: GroupPageStage) => !page || page.stage === part;
+  // A group is worked on from its own page; the list of groups only defines them.
+  const show = (part: GroupPageStage) => page ? page.stage === part : part === 'edit';
+  const methods = [...new Set((editing?.volumes.items ?? []).map(v => v.method))];
+  const allDecided = !!editing && editing.volumes.count > 0 && editing.volumes.decided >= editing.volumes.count;
+  const direct = methods.length === 1 && methods[0] === 'rsync-copy', velero = methods.length === 1 && methods[0] === 'velero-kopia', mixed = methods.length > 1;
   // In a one-namespace group only that namespace's workloads can be chosen; members outside it stay listed so they can be removed.
   const choices = draft ? applications.filter(w => draft.scope === 'multi' || w.namespace === draft.namespace || draft.members.has(w.resource)) : [];
   const outside = draft && draft.scope === 'namespace' ? [...draft.members].filter(m => m.split('/')[0] !== draft.namespace) : [];
@@ -116,7 +115,7 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
       {error && <div className="alert error" role="alert">{error}</div>}
       {!page && list.items.length > 0 && (
         <table className="spaced">
-          <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Pilots</th><th>Volumes</th><th>Copies</th><th></th></tr></thead>
+          <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Pilots</th><th>Volumes</th><th>Data</th><th></th></tr></thead>
           <tbody>
             {list.items.filter(g => !g.archivedAt).map(g => (
               <tr key={g.id}>
@@ -124,8 +123,8 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
                 <td>{scopeText(g)}</td>
                 <td>{g.summary.workloads}{g.summary.blocked ? <span className="text-danger"> · {g.summary.blocked} blocked</span> : ''}{g.summary.review ? ` · ${g.summary.review} to review` : ''}{g.summary.missing ? <span className="text-danger"> · {g.summary.missing} no longer in the inventory</span> : ''}</td>
                 <td>{Object.keys(g.pilots ?? {}).length === 0 ? '—' : counts(g.pilots ?? {}, k => k === 'No plan' ? 'not planned' : k)}</td>
-                <td>{g.volumes.count === 0 ? '—' : <>{g.volumes.count} · {g.volumes.gib} GiB<div className="hint">{g.volumes.decided} of {g.volumes.count} decided · {counts(g.volumes.byMethod, k => METHOD_LABEL[k] ?? k)}</div></>}</td>
-                <td>{g.volumes.count === 0 ? '—' : counts(g.volumes.copies, k => k === 'No copy' ? 'not started' : k)}</td>
+                <td>{g.volumes.count === 0 ? '—' : <>{g.volumes.count} · {g.volumes.gib} GiB<div className="hint">{g.volumes.decided} of {g.volumes.count} with a method · {counts(g.volumes.byMethod, k => METHOD_LABEL[k] ?? k)}</div></>}</td>
+                <td>{g.volumes.count === 0 ? '—' : counts(g.volumes.copies, k => k === 'No copy' ? 'not started' : COPY_WORDS[k] ?? k)}</td>
                 <td>{onOpen ? <button className="link" type="button" aria-label={`Open group ${g.name}`} onClick={() => onOpen(g.id)}>Open</button>
                   : <button className="link" type="button" aria-label={`Edit group ${g.name}`} onClick={() => edit(g)}>Edit</button>}</td>
               </tr>
@@ -197,50 +196,44 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
             ))}
           </fieldset>
           </>)}
-          {editing && editing.volumes.items.length > 0 && show('data') && (
-            <>
-              <h3>Volumes of this group</h3>
-              <ul className="plain">{editing.volumes.items.map(v => <li key={v.id}>{v.namespace}/{v.name} <span className="hint">{v.gib ?? '?'} GiB · {METHOD_LABEL[v.method] ?? v.method}{v.suggested ? ' (suggested)' : ''}{v.decided ? ' · decided' : ' · no decision'}{v.copy ? ` · copy: ${v.copy}` : ''}</span></li>)}</ul>
-              {editing.logins.some(l => l.present === false) && (
-                <div className="alert stack warn"><p>Data logins still to create for copies (one per namespace and side):</p>
-                  <ul className="plain">{editing.logins.filter(l => l.present === false).map(l => <li key={`${l.namespace}/${l.side}`}><code>{l.command}</code></li>)}</ul></div>
-              )}
-            </>
+          {editing && show('data') && editing.cutover?.state !== 'Completed' && editing.logins.some(l => l.present === false) && (
+            <div className="alert stack warn"><p>Before anything can be copied, create these data logins (one per namespace and side) and add them to the engine's kubeconfig:</p>
+              <ul className="plain">{editing.logins.filter(l => l.present === false).map(l => <li key={`${l.namespace}/${l.side}`}><code>{l.command}</code></li>)}</ul></div>
           )}
           {editing && editing.lastAction && showLast(editing.lastAction.kind, page?.stage) && (
             <div className={`alert stack ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' || nothingDone(editing.lastAction) ? 'warn' : 'info'}`} role="status">
-              <p>Last action: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : nothingDone(editing.lastAction) ? 'nothing was done' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'refused, nothing was changed'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
+              <p>Last: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : nothingDone(editing.lastAction) ? 'nothing was done' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'refused, nothing was changed'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
               <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
           )}
-          {editing && show('pilot') && editing.members.some(m => m.present) && editing.cutover?.state !== 'Open' && (
-            <section aria-label="Pilots for this group">
-              <h3>Pilots for this group</h3>
-              <p className="hint">Takes the same pilot step for every workload that is ready for it; the others are listed with the reason. Each workload keeps its own plan, run and evidence, and its own choices (image digests, smoke test) are made on the workload. The pilot login named for each namespace is used when the engine has it.</p>
-              <ul className="plain">{editing.members.filter(m => m.present).map(m => <li key={m.resource}>{m.namespace}/{m.name} <span className="hint">{m.run ? m.run.state : m.plan ? (m.plan.blockers ? 'plan has blockers' : 'planned') : 'not planned'}</span></li>)}</ul>
-              <div className="actions">
-                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/plan`, { method: 'POST', body: '{}' }))}>Plan pilots</button>
-                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/inspect`, { method: 'POST', body: '{}' }))}>Inspect pilots</button>
-              </div>
-              <label className="check"><input type="checkbox" checked={prereq} onChange={e => setPrereq(e.target.checked)} /> The prerequisites listed in each plan are in place on the target</label>
-              <div className="actions">
-                <button className="btn outline" type="button" disabled={busy || !prereq} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/validate`, { method: 'POST', body: JSON.stringify({ acknowledgePrerequisites: true }) }))}>Validate pilots</button>
-              </div>
-              <label htmlFor="group-pilot-confirm">Type {editing.name} to deploy or clean up</label>
-              <input id="group-pilot-confirm" value={pilotConfirm} onChange={e => setPilotConfirm(e.target.value)} autoComplete="off" />
-              <label className="check"><input type="checkbox" checked={external} onChange={e => setExternal(e.target.checked)} /> For clean-up: external effects (data written, messages sent) have been reviewed with the owners</label>
-              <div className="actions">
-                <button className="btn outline" type="button" disabled={busy || pilotConfirm !== editing.name} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/deploy`, { method: 'POST', body: JSON.stringify({ confirmGroup: pilotConfirm }) }))}>Deploy pilots</button>
-                <button className="btn outline" type="button" disabled={busy || pilotConfirm !== editing.name || !external} onClick={() => void run(() => api(`/api/groups/${editing.id}/pilots/cleanup`, { method: 'POST', body: JSON.stringify({ confirmGroup: pilotConfirm, acknowledgeExternalState: true }) }))}>Clean up pilots</button>
-              </div>
+          {editing && show('pilot') && (editing.cutover?.state === 'Open'
+            ? <p className="hint">A cutover of this group is in progress. A pilot would use the names the cutover brings up, so it waits until the cutover is closed.</p>
+            : <GroupPilot group={editing} busy={busy} run={run} />)}
+          {editing && show('data') && editing.volumes.count === 0 && <p className="hint">This group has no volumes, so there is no data to move. Its next stage is the cutover.</p>}
+          {editing && show('data') && editing.cutover?.state === 'Completed' && editing.volumes.count > 0 && <p className="hint">This group was cut over: its data is on the target, and the application writes there now. Nothing is copied to it any more. To move it once more, begin a new cutover first.</p>}
+          {editing && show('data') && editing.cutover?.state !== 'Completed' && (editing.sync || editing.volumes.items.some(v => v.method === 'rsync-copy' && v.decided)) && <SyncPanel group={editing} busy={busy} run={run} />}
+          {editing && show('data') && editing.volumes.count > 0 && !allDecided && !editing.sync && editing.cutover?.state !== 'Completed' && <p className="hint">Choose how the data moves first, in the comparison above. What the chosen method needs then appears here.</p>}
+          {editing && show('data') && editing.cutover?.state !== 'Completed' && allDecided && velero && (
+            <section aria-label="Move with Velero">
+              <h3>These volumes move inside the cutover</h3>
+              <p>With Velero there is nothing to copy before. Once the application is stopped, the cutover backs up every claim of the group's namespaces to S3 and restores the claims on the target with the StorageClass you chose. The application is stopped for the whole move.</p>
+              {(list.veleroLogins ?? []).some(l => !l.present) && (
+                <div className="alert stack warn"><p>Create these Velero logins first and add them to the engine's kubeconfig:</p>
+                  <ul className="plain">{(list.veleroLogins ?? []).filter(l => !l.present).map(l => <li key={l.side}><code>{l.command}</code></li>)}</ul></div>
+              )}
+              <p className="hint">Needs Velero with data movement on both clusters and the read-only backup location on the target (scripts/velero-source-location.sh, once).</p>
             </section>
           )}
-          {editing && show('data') && editing.cutover?.state !== 'Completed' && (editing.sync || editing.volumes.items.some(v => v.method === 'rsync-copy' && v.decided)) && <SyncPanel group={editing} busy={busy} run={run} />}
-          {editing && show('data') && editing.cutover?.state === 'Completed' && editing.volumes.count > 0 && <p className="hint">This group was cut over: its data is on the target, and the application writes there now. Nothing is copied to it any more. To move it once more, begin a new cutover first.</p>}
-          {editing && show('data') && editing.cutover?.state !== 'Completed' && editing.volumes.items.some(v => v.method === 'rsync-copy') && (
-            <section aria-label="Copies for this group">
-              <h3>Copy by hand</h3>
-              <p className="hint">The same copies, one step at a time, when you do not want them repeated for you. For the volumes whose decision is a direct copy (Rsync volume copy). Each claim keeps its own copy, attempts and log under Stateful data. Root copies in one namespace run one after another.</p>
+          {editing && show('data') && editing.cutover?.state !== 'Completed' && allDecided && !direct && !velero && (
+            <section aria-label="Volumes moved one by one">
+              <h3>These volumes are moved one by one</h3>
+              <p>{mixed ? 'The volumes of this group were given different methods.' : `The method chosen for this group (${METHOD_LABEL[methods[0] ?? ''] ?? methods[0]}) is run for one volume at a time.`} Open each volume on the project's Volumes tab; the cutover goes on once they are all moved.</p>
+            </section>
+          )}
+          {editing && show('data') && editing.cutover?.state !== 'Completed' && editing.volumes.items.some(v => v.method === 'rsync-copy' && v.decided) && !editing.sync && (
+            <details>
+              <summary>More options: copy once, without a schedule</summary>
+              <p className="hint">For a single copy while the application runs, when you do not want it repeated. The final copy, with the application stopped, is always run from the cutover. The source volumes are mounted read-only and never changed.</p>
               <label htmlFor="group-copy-mode">How the copy Pods run</label>
               <select id="group-copy-mode" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
                 <option value="relax">As root, relax Pod Security for each copy and put it back</option>
@@ -248,35 +241,9 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
                 <option value="nonRoot">Without root (ownership not preserved; owner-only files not copied)</option>
               </select>
               <div className="actions">
-                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/copies/prepare`, { method: 'POST', body: JSON.stringify({ nonRoot: mode === 'nonRoot', relaxPodSecurity: mode === 'relax' }) }))}>Prepare copies</button>
-                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(() => api(`/api/groups/${editing.id}/copies/seed`, { method: 'POST', body: '{}' }))}>Copy now, applications running</button>
+                <button className="btn outline" type="button" disabled={busy} onClick={() => void run(async () => { await api(`/api/groups/${editing.id}/copies/prepare`, { method: 'POST', body: JSON.stringify({ nonRoot: mode === 'nonRoot', relaxPodSecurity: mode === 'relax' }) }); await api(`/api/groups/${editing.id}/copies/seed`, { method: 'POST', body: '{}' }); })}>Copy once now</button>
               </div>
-              <h3>Final copy for the group</h3>
-              <p className="hint">Scale every application of the group to zero on the source first. Every claim is checked; if a Pod still uses any of them, nothing is started.</p>
-              <label htmlFor="group-confirm">Type {editing.name} to confirm</label>
-              <input id="group-confirm" value={confirm} onChange={e => setConfirm(e.target.value)} autoComplete="off" />
-              <label className="check"><input type="checkbox" checked={stopped} onChange={e => setStopped(e.target.checked)} /> Every application of this group is stopped on the source and will not be started there again</label>
-              <div className="actions">
-                <button className="btn outline" type="button" disabled={busy || confirm !== editing.name || !stopped || editing.lastAction?.state === 'Running'} onClick={() => void run(() => api(`/api/groups/${editing.id}/copies/final`, { method: 'POST', body: JSON.stringify({ confirmGroup: confirm, writersStopped: stopped }) }), () => { setConfirm(''); setStopped(false); })}>Run final copy for the group</button>
-              </div>
-            </section>
-          )}
-          {editing && show('data') && editing.volumes.items.some(v => v.method === 'velero-kopia') && editing.cutover?.state !== 'Open' && editing.cutover?.state !== 'Completed' && (
-            <section aria-label="Move with Velero">
-              <h3>Move this group's volumes with Velero</h3>
-              <p className="hint">In a cutover this move is started from the cutover's own step, "Volumes moved", once the application is checked as stopped: begin the cutover on the Cut over stage. Use this button only to move the volumes outside a cutover; the namespaces must then already exist on the target.</p>
-              <p className="hint">For groups whose volumes are all decided as Velero with S3. One shot: with the applications stopped, the source backs up every claim in the group's namespaces and moves the data to S3; the target then restores the claims (not the workloads) with the StorageClass you chose. Velero works by namespace, so every claim in those namespaces must be part of the group. Needs Velero with data movement on both clusters, the read-only backup location on the target (scripts/velero-source-location.sh, once), and a Velero login on each cluster.</p>
-              {(list.veleroLogins ?? []).some(l => !l.present) && (
-                <div className="alert stack warn"><p>Velero logins still to create and add to the engine's kubeconfig:</p>
-                  <ul className="plain">{(list.veleroLogins ?? []).filter(l => !l.present).map(l => <li key={l.side}><code>{l.command}</code></li>)}</ul></div>
-              )}
-              <label htmlFor="group-velero-confirm">Type {editing.name} to confirm</label>
-              <input id="group-velero-confirm" value={veleroConfirm} onChange={e => setVeleroConfirm(e.target.value)} autoComplete="off" />
-              <label className="check"><input type="checkbox" checked={veleroStopped} onChange={e => setVeleroStopped(e.target.checked)} /> Every application of this group is stopped on the source and will not be started there again (Velero move)</label>
-              <div className="actions">
-                <button className="btn outline" type="button" disabled={busy || veleroConfirm !== editing.name || !veleroStopped || editing.lastAction?.state === 'Running'} onClick={() => void run(() => api(`/api/groups/${editing.id}/velero`, { method: 'POST', body: JSON.stringify({ confirmGroup: veleroConfirm, writersStopped: veleroStopped }) }), () => { setVeleroConfirm(''); setVeleroStopped(false); })}>Back up and restore with Velero</button>
-              </div>
-            </section>
+            </details>
           )}
           {editing && show('cutover') && <GroupCutover group={editing} busy={busy} run={run} />}
           {show('edit') && <div className="actions">
