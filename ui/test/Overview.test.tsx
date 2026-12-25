@@ -44,6 +44,12 @@ describe('group stages', () => {
 
   it('does not hold a group without volumes at the pilot: the pilot is advice, not a gate', () => {
     expect(states(group({}))).toBe('plan:done pilot:later data:done cutover:now done:later');
+    // The next step agrees with the strip, and still says that a pilot can be run.
+    const bare = nextStep(group({}));
+    expect(bare).toMatchObject({ who: 'you', title: 'Begin the cutover', stage: 'cutover' });
+    expect(bare.detail).toContain('A pilot first is optional');
+    expect(columnOf(group({}), bare)).toBe('cutover');
+    expect(nextStep(group({ pilots: { NeedsRecovery: 1 } }))).toMatchObject({ title: 'The pilot needs you', stage: 'pilot' });
   });
 
   it('follows an open cutover and marks the steps that wait on the operator', () => {

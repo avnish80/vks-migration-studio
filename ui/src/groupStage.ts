@@ -91,7 +91,8 @@ export function nextStep(g: AppGroup, skipped = false): NextStep {
   const dataDone = g.volumes.count === 0 || moved >= g.volumes.count;
   const started = !!g.sync || moved > 0 || items.some(v => v.copy);
   const back = c?.state === 'RolledBack' ? 'The last cutover was rolled back. ' : '';
-  if (pilot?.state !== 'done' && !skipped && !started) {
+  // The same rule as the stage strip: a group with nothing to copy is not held at the pilot, though one that runs or failed is shown.
+  if (pilot?.state !== 'done' && !skipped && !started && (!dataDone || pilot?.note === 'Running' || pilot?.note === 'Needs attention')) {
     if (pilot?.note === 'Running') return { who: 'studio', title: 'The pilot is running', detail: 'One copy of each workload is tried on the target, without its data and without traffic.', stage: 'pilot' };
     if (pilot?.note === 'Needs attention') return { who: 'you', title: 'The pilot needs you', detail: 'At least one workload did not get through. Its reason is on the pilot.', stage: 'pilot', go: 'Open the pilot', skippable: true };
     return { who: 'you', title: 'Run a pilot first (recommended)', detail: 'A pilot starts one copy of each workload on the target, without its data and without traffic, to find problems before the real move. It can be skipped.', stage: 'pilot', go: 'Open the pilot', skippable: true };
@@ -109,5 +110,5 @@ export function nextStep(g: AppGroup, skipped = false): NextStep {
     if (methods.length === 1 && methods[0] === 'velero-kopia') return { who: 'you', title: 'Begin the cutover', detail: `${back}These volumes move with Velero inside the cutover, once the application is stopped. There is nothing to copy before.`, stage: 'cutover', go: 'Open the cutover' };
     return { who: 'you', title: 'Move the volumes', detail: 'The volumes of this group use methods that are run one volume at a time. Open each one on the project\'s Volumes tab.', stage: 'data', go: 'Show the volumes' };
   }
-  return { who: 'you', title: 'Begin the cutover', detail: `${back}${g.volumes.count === 0 ? 'This group has no volumes: the cutover stops it on the source and brings it up on the target.' : 'The data is on the target.'}`, stage: 'cutover', go: 'Open the cutover' };
+  return { who: 'you', title: 'Begin the cutover', detail: `${back}${g.volumes.count === 0 ? 'This group has no volumes: the cutover stops it on the source and brings it up on the target.' : 'The data is on the target.'}${pilot?.state !== 'done' && !skipped ? ' A pilot first is optional; it is on the Pilot stage.' : ''}`, stage: 'cutover', go: 'Open the cutover' };
 }
