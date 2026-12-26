@@ -6,7 +6,7 @@ import { StageStrip, useGroups } from './Overview';
 import { MethodAdviser } from './MethodAdviser';
 
 const ACTION: Record<string, string> = { sync: 'Sync', prepare: 'Copies made ready', seed: 'Copy', final: 'Final copy', velero: 'Volumes moved with Velero', 'pilot-plan': 'Pilot planned', 'pilot-validate': 'Pilot: target checked', 'pilot-deploy': 'Pilot started on the target',
-  'pilot-inspect': 'Pilot looked at', 'pilot-cleanup': 'Pilot cleaned up', 'cutover-capture': 'Objects captured', 'cutover-frozen': 'Stopped check', 'cutover-bringup': 'Brought up on the target', 'cutover-check': 'Target check', 'cutover-deployed': 'You deployed it on the target', 'cutover-complete': 'Cutover completed' };
+  'rehearsal-up': 'Rehearsal', 'rehearsal-check': 'Rehearsal looked at again', 'rehearsal-ended': 'Rehearsal ended', 'pilot-inspect': 'Pilot looked at', 'pilot-cleanup': 'Pilot cleaned up', 'cutover-capture': 'Objects captured', 'cutover-frozen': 'Stopped check', 'cutover-bringup': 'Brought up on the target', 'cutover-check': 'Target check', 'cutover-deployed': 'You deployed it on the target', 'cutover-complete': 'Cutover completed' };
 const RESULT: Record<string, string> = { Running: 'running…', Done: 'done', Refused: 'refused', Failed: 'failed' };
 
 const WHO: Record<NextStep['who'], string> = { you: 'Your turn', studio: 'The Studio is working', done: 'Done' };
@@ -78,7 +78,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
       <div className="split">
         <div className="split-main" id="stage-work">
           {!chosenAll && adviser}
-          <Groups projectId={projectId} snapshotId={snapshotId} applications={applications} page={{ groupId, stage }} onClose={onBack} signal={JSON.stringify([stamp, group.volumes.items.map(v => [v.decided, v.method, v.copy]), group.sync ?? null, group.cutover?.state ?? null, last?.id ?? null, last?.state ?? null])} />
+          <Groups projectId={projectId} snapshotId={snapshotId} applications={applications} page={{ groupId, stage }} onClose={onBack} signal={JSON.stringify([stamp, group.volumes.items.map(v => [v.decided, v.method, v.copy]), group.sync ?? null, group.cutover?.state ?? null, group.rehearsal?.state ?? null, last?.id ?? null, last?.state ?? null])} />
           {chosenAll && adviser}
         </div>
         <aside className="split-side">

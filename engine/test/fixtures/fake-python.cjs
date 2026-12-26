@@ -34,6 +34,22 @@ if (script.endsWith('cutover-runner.py')) {
   fs.writeFileSync(o('--out'), JSON.stringify(receipt));
   process.exit(ok ? 0 : 1);
 }
+if (script.endsWith('rehearsal-runner.py')) {
+  // Test double for the rehearsal runner: scenario.rehearsal maps a step to 'Refused', 'Failed' or (for up and check) 'NotReady'; anything else passes.
+  const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };
+  const sc = fs.existsSync(path.join(dir, 'scenario.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'), 'utf8')) : {};
+  const request = JSON.parse(fs.readFileSync(o('--request'), 'utf8'));
+  fs.writeFileSync(path.join(dir, 'rehearsal-' + mode + '-request.json'), JSON.stringify(request));
+  const bad = (sc.rehearsal || {})[mode], want = bad === 'Refused' || bad === 'Failed' ? bad : 'Passed', ok = want === 'Passed', ready = ok && bad !== 'NotReady';
+  const sides = request.namespaces.map(n => n + '-rehearsal');
+  const reasons = { up: want === 'Failed' ? 'Copy of the claims into app-rehearsal ended as PartiallyFailed (2 errors).' : 'Namespace app-rehearsal already exists on the target.', check: 'The cluster did not answer.', ended: 'Still on the target: app-rehearsal.' };
+  const receipt = { kind: 'RehearsalResult', command: mode, status: want, namespaces: sides, ...(ok ? {} : { reason: reasons[mode] }),
+    ...(mode === 'up' && want !== 'Refused' ? { started: true, backup: request.name + '-objects', ...(request.claims.length ? { dataBackup: request.name + '-data' } : {}), restores: [request.name + '-data'].concat(ok ? [request.name + '-up'] : []) } : {}),
+    ...(mode !== 'ended' && ok ? { ready, workloads: request.workloads, ...(ready ? (mode === 'up' ? { readySeconds: 130 } : {}) : { waiting: 'Not ready yet in the rehearsal: app-rehearsal/Deployment/web (0 of 1 ready).' }) } : {}) };
+  if (o('--progress')) fs.writeFileSync(o('--progress'), 'Snapshot of the claims on the target: in progress');
+  fs.writeFileSync(o('--out'), JSON.stringify(receipt));
+  process.exit(ok ? 0 : 1);
+}
 if (script.endsWith('data-runner.py')) {
   // Test double for the volume copy runner: the receipt follows scenario.json's "copy" (a list plays one entry per call).
   const o = k => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };

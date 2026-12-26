@@ -99,6 +99,7 @@ export interface AppGroup {
   volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null }[] };
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   cutover?: GroupCutoverView | null;
+  rehearsal?: GroupRehearsalView | null;
   sync?: GroupSync | null;
   archivedAt?: string | null;
   pilotsPassed?: number;
@@ -137,6 +138,11 @@ export interface SourceProfile {
   coverage?: string[]; truncated?: boolean;
 }
 
+/** A rehearsal of the group's cutover in side namespaces on the target. Open until its state is Ended. */
+export interface GroupRehearsalView {
+  id: string; state: 'Starting' | 'Ready' | 'NotReady' | 'Failed' | 'Ended'; startedAt: string; closedAt: string | null; namespaces: string[];
+  ready: { at: string; seconds: number | null } | null; waiting: string | null; reason: string | null; workloads: number | null; nothingLeft: boolean; look: string[]; cleanup: string[];
+}
 export interface GroupCutoverView {
   id: string; state: 'Open' | 'Completed' | 'RolledBack' | 'Abandoned'; source: 'velero' | 'gitops' | 'manual'; startedAt: string; closedAt: string | null; problem: string | null; next: string | null;
   stop?: string[];

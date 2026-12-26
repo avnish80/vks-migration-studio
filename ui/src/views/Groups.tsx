@@ -4,6 +4,7 @@ import { formatTime } from '../time';
 import { COPY_WORDS } from '../groupStage';
 import { GroupCutover } from './GroupCutover';
 import { GroupPilot } from './GroupPilot';
+import { GroupRehearsal } from './GroupRehearsal';
 import { api, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
 
 const METHOD_LABEL: Record<string, string> = { 'app-replication': 'application replication', 'fcd-adoption': 'zero-copy adoption', 'vmotion-adoption': 'vMotion, then adoption', 'rsync-copy': 'keep in sync', 'velero-kopia': 'Velero' };
@@ -11,7 +12,7 @@ const scopeText = (g: { scope: string; namespace: string | null; namespaces: str
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
 
-const ACTION_LABEL: Record<string, string> = { sync: 'Sync', prepare: 'Getting the copies ready', seed: 'Copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'pilot-plan': 'Pilot: plan', 'pilot-validate': 'Pilot: check the target', 'pilot-deploy': 'Pilot: start on the target', 'pilot-inspect': 'Pilot: look at the target', 'pilot-cleanup': 'Pilot: clean up' };
+const ACTION_LABEL: Record<string, string> = { sync: 'Sync', prepare: 'Getting the copies ready', seed: 'Copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'rehearsal-up': 'Rehearsal: start', 'rehearsal-check': 'Rehearsal: look again', 'rehearsal-ended': 'Rehearsal: check that it is gone', 'pilot-plan': 'Pilot: plan', 'pilot-validate': 'Pilot: check the target', 'pilot-deploy': 'Pilot: start on the target', 'pilot-inspect': 'Pilot: look at the target', 'pilot-cleanup': 'Pilot: clean up' };
 const PILOT_BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
 const OUTCOME_LABEL: Record<string, string> = { created: 'ready to copy', planned: 'planned', blocked: 'something to solve first', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed', restored: 'restored on the target', failed: 'failed' };
 
@@ -32,7 +33,7 @@ export const nothingDone = (a: { kind?: string; state: string; items: { outcome:
 /** On a group's page the last action is shown with the stage it belongs to; the cutover reports at its own steps. */
 export function showLast(kind: string, stage: GroupPageStage | undefined): boolean {
   if (!stage) return true;
-  const of = kind.startsWith('cutover-') ? 'cutover' : kind.startsWith('pilot-') ? 'pilot' : 'data';
+  const of = kind.startsWith('cutover-') || kind.startsWith('rehearsal-') ? 'cutover' : kind.startsWith('pilot-') ? 'pilot' : 'data';
   return stage !== 'cutover' && stage !== 'edit' && of === stage;
 }
 
@@ -61,7 +62,7 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
   }, [projectId]);
   useEffect(() => { void load(); }, [load, snapshotId, signal]);
   // While a group action or one of its copies runs, follow it.
-  const active = !!list?.items.some(g => g.lastAction?.state === 'Running' || (g.sync?.state === 'On' && !g.sync.held) || 'Seeding' in g.volumes.copies || 'Finalizing' in g.volumes.copies || PILOT_BUSY.some(s => s in (g.pilots ?? {})));
+  const active = !!list?.items.some(g => g.lastAction?.state === 'Running' || g.rehearsal?.state === 'Starting' || (g.sync?.state === 'On' && !g.sync.held) || 'Seeding' in g.volumes.copies || 'Finalizing' in g.volumes.copies || PILOT_BUSY.some(s => s in (g.pilots ?? {})));
   useEffect(() => {
     if (!active) return;
     const t = setInterval(() => { void load(); }, 4000);
@@ -245,7 +246,8 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
               </div>
             </details>
           )}
-          {editing && show('cutover') && <GroupCutover group={editing} busy={busy} run={run} />}
+          {editing && show('cutover') && editing.cutover?.state !== 'Open' && editing.cutover?.state !== 'Completed' && <GroupRehearsal group={editing} busy={busy} run={run} />}
+          {editing && show('cutover') && <GroupCutover group={editing} busy={busy} run={run} held={editing.rehearsal && editing.rehearsal.state !== 'Ended' ? 'A rehearsal of this group is on the target. End it above; then the cutover can begin.' : undefined} />}
           {show('edit') && <div className="actions">
             <button className="btn" type="submit" disabled={busy || !draft.name.trim() || outside.length > 0}>{draft.id ? 'Save group' : 'Create group'}</button>
             {!page && <button className="btn outline" type="button" onClick={() => setDraft(undefined)}>Cancel</button>}

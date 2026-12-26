@@ -12,6 +12,7 @@ import { copyHandler, recoverCopies } from './copy.js';
 import { groupFinalHandler, recoverGroupActions } from './groupCopies.js';
 import { groupVeleroHandler } from './groupVelero.js';
 import { groupCutoverHandler } from './groupCutover.js';
+import { groupRehearsalHandler } from './rehearsal.js';
 import { startSyncLoop } from './sync.js';
 
 async function main(): Promise<void> {
@@ -24,7 +25,7 @@ async function main(): Promise<void> {
   const { token, created } = loadOrCreateToken(config.dataDir, config.token);
   const jobs = new JobRunner(db, { collect: collectHandler(db, core, config), pilot: pilotHandler(db, config) });
   const copyJobs = new JobRunner(db, { copy: copyHandler(db, config), 'group-velero': groupVeleroHandler(db, core, config) }, 500, config.copyParallel);
-  const groupJobs = new JobRunner(db, { 'group-final': groupFinalHandler(db, core, config, () => copyJobs), 'group-cutover': groupCutoverHandler(db, core, config) }, 500, 4);
+  const groupJobs = new JobRunner(db, { 'group-final': groupFinalHandler(db, core, config, () => copyJobs), 'group-cutover': groupCutoverHandler(db, core, config), 'group-rehearsal': groupRehearsalHandler(db, config) }, 500, 4);
   await recoverGroupActions(db);
   const interrupted = await recoverCopies(db, config);
   if (interrupted) process.stdout.write(`${interrupted} volume copy(ies) were interrupted by a restart and are marked failed.\n`);

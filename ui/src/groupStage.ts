@@ -57,16 +57,23 @@ export function skipPilot(groupId: string, skip: boolean): void {
  */
 export interface NextStep { who: 'you' | 'studio' | 'done'; title: string; detail: string; stage: 'pilot' | 'data' | 'cutover'; act?: { label: string; path: string }; go?: string; skippable?: boolean }
 const RUNNING: Record<string, string> = { sync: 'A sync pass', prepare: 'Preparing the copies', seed: 'A copy', final: 'The final copy', velero: 'The move with Velero', 'cutover-capture': 'Capturing the objects', 'cutover-frozen': 'The check that the source is stopped',
-  'cutover-bringup': 'Bringing up the target', 'cutover-check': 'The check of the target', 'pilot-plan': 'Planning the pilot', 'pilot-validate': 'The pilot\'s checks', 'pilot-deploy': 'Starting the pilot', 'pilot-inspect': 'Looking at the pilot', 'pilot-cleanup': 'Cleaning up the pilot' };
+  'cutover-bringup': 'Bringing up the target', 'cutover-check': 'The check of the target', 'rehearsal-up': 'Starting the rehearsal', 'rehearsal-check': 'Looking at the rehearsal', 'rehearsal-ended': 'The check that the rehearsal is gone', 'pilot-plan': 'Planning the pilot', 'pilot-validate': 'The pilot\'s checks', 'pilot-deploy': 'Starting the pilot', 'pilot-inspect': 'Looking at the pilot', 'pilot-cleanup': 'Cleaning up the pilot' };
 
 export function nextStep(g: AppGroup, skipped = false): NextStep {
   const c = g.cutover ?? null, items = g.volumes.items ?? [], last = g.lastAction;
   const open = c?.state === 'Open';
   if (last?.state === 'Running') {
-    const stage = last.kind.startsWith('cutover-') || (open && (last.kind === 'final' || last.kind === 'velero')) ? 'cutover' : last.kind.startsWith('pilot-') ? 'pilot' : 'data';
+    const stage = last.kind.startsWith('cutover-') || last.kind.startsWith('rehearsal-') || (open && (last.kind === 'final' || last.kind === 'velero')) ? 'cutover' : last.kind.startsWith('pilot-') ? 'pilot' : 'data';
     return { who: 'studio', title: `${RUNNING[last.kind] ?? 'An action'} is running`, detail: last.note || 'Nothing is needed from you now. This page follows it.', stage };
   }
   if (c?.state === 'Completed') return { who: 'done', title: 'This group has moved to the target', detail: `The cutover was completed${c.closedAt ? ` on ${new Date(c.closedAt).toLocaleDateString()}` : ''}. What is left is cleaning up the source, when you are sure.`, stage: 'cutover' };
+  const reh = g.rehearsal ?? null;
+  if (reh && reh.state !== 'Ended' && !open) {
+    const where = reh.namespaces.join(', ');
+    if (reh.state === 'Starting') return { who: 'studio', title: 'The rehearsal is starting', detail: 'The group is brought up a second time on the target, in side namespaces and cut off from the network. The application keeps running on the source.', stage: 'cutover' };
+    if (reh.state === 'Ready') return { who: 'you', title: 'The rehearsal passed: look at it, then end it', detail: `It runs in ${where}${reh.ready?.seconds != null ? ` and came up in ${reh.ready.seconds < 90 ? `${reh.ready.seconds} s` : `${Math.round(reh.ready.seconds / 60)} min`}` : ''}. The cutover can begin once you have removed it.`, stage: 'cutover', go: 'Show the rehearsal' };
+    return { who: 'you', title: reh.state === 'NotReady' ? 'The rehearsal is up but not ready' : 'The rehearsal could not be brought up', detail: `${reh.waiting ?? reh.reason ?? ''} Look at it in ${where}, then end it.`.trim(), stage: 'cutover', go: 'Show the rehearsal' };
+  }
   const stages = stagesOf(g), pilot = stages[1], moved = g.volumes.copies['Copied'] ?? 0;
   if (c && open) {
     const n = (key: string) => c.steps.findIndex(s => s.key === key) + 1, status = (key: string) => c.steps.find(s => s.key === key)?.status;
@@ -104,7 +111,7 @@ export function nextStep(g: AppGroup, skipped = false): NextStep {
     if (g.sync) {
       if (g.sync.state === 'Paused' || g.sync.volumes.some(v => v.stuck)) return { who: 'you', title: 'The sync needs you', detail: g.sync.note ?? 'It is paused, or a volume failed several times in a row.', stage: 'data', go: 'Look at the sync' };
       if (!g.sync.asOf) return { who: 'studio', title: 'The first copy is running', detail: 'It copies everything and takes the longest. The application keeps running on the source.', stage: 'data' };
-      return { who: 'you', title: 'Begin the cutover when you are ready', detail: `The target is ${behind(g.sync.asOf)} and is kept up to date. The cutover stops the application only for the last changes.`, stage: 'cutover', go: 'Open the cutover' };
+      return { who: 'you', title: 'Begin the cutover when you are ready', detail: `The target is ${behind(g.sync.asOf)} and is kept up to date. The cutover stops the application only for the last changes.${reh?.ready ? '' : ' You can rehearse it first, without downtime.'}`, stage: 'cutover', go: 'Open the cutover' };
     }
     if (methods.length === 1 && methods[0] === 'rsync-copy') return { who: 'you', title: 'Start syncing the data', detail: `${size} are copied to the target now and again on a schedule, while the application keeps running.`, stage: 'data', go: 'Set up the sync' };
     if (methods.length === 1 && methods[0] === 'velero-kopia') return { who: 'you', title: 'Begin the cutover', detail: `${back}These volumes move with Velero inside the cutover, once the application is stopped. There is nothing to copy before.`, stage: 'cutover', go: 'Open the cutover' };

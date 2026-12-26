@@ -35,7 +35,7 @@ describe('start-up', () => {
   it('migrates a file database idempotently', async () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'studio-db-')), 'studio.db');
     let db = openDatabase(file);
-    expect(await migrate(db)).toEqual(['001_initial', '002_inventory', '003_pilots', '004_platform', '005_storage', '006_copies', '007_groups', '008_group_actions', '009_copy_verification', '010_cutovers', '011_group_archive', '012_group_syncs']);
+    expect(await migrate(db)).toEqual(['001_initial', '002_inventory', '003_pilots', '004_platform', '005_storage', '006_copies', '007_groups', '008_group_actions', '009_copy_verification', '010_cutovers', '011_group_archive', '012_group_syncs', '013_rehearsals']);
     await db.destroy();
     db = openDatabase(file);
     expect(await migrate(db)).toEqual([]);

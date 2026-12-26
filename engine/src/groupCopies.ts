@@ -15,7 +15,7 @@ import { JobFailure, type JobHandler, type JobRunner } from './jobs.js';
  */
 
 export interface ActionItem { claimId: string; namespace: string; claim: string; outcome: 'created' | 'started' | 'skipped' | 'refused' | 'ready' | 'planned' | 'blocked' | 'restored' | 'failed'; message: string | null }
-export type ActionKind = 'sync' | 'prepare' | 'seed' | 'final' | 'pilot-plan' | 'pilot-validate' | 'pilot-deploy' | 'pilot-inspect' | 'pilot-cleanup' | 'velero' | 'cutover-capture' | 'cutover-frozen' | 'cutover-bringup' | 'cutover-check';
+export type ActionKind = 'sync' | 'prepare' | 'seed' | 'final' | 'pilot-plan' | 'pilot-validate' | 'pilot-deploy' | 'pilot-inspect' | 'pilot-cleanup' | 'velero' | 'cutover-capture' | 'cutover-frozen' | 'cutover-bringup' | 'cutover-check' | 'rehearsal-up' | 'rehearsal-check' | 'rehearsal-ended';
 const OPEN_RESTING = ['Ready', 'Seeded', 'SeedFailed', 'FinalFailed'];
 const message = (e: unknown) => e instanceof CopyError ? e.message : 'The request failed.';
 
@@ -143,11 +143,11 @@ export function groupFinalHandler(db: DB, core: Core, config: Config, runner: ()
 /** After a restart: a group action that was still checking is closed; copies it already started keep their own state. */
 export async function recoverGroupActions(db: DB): Promise<void> {
   const now = new Date().toISOString();
-  await db.updateTable('jobs').set({ state: 'Failed', error: 'The engine stopped during the group action.', lease_owner: null, lease_until: null, updated_at: now }).where('type', 'in', ['group-final', 'group-velero', 'group-cutover']).where('state', '=', 'Running').execute();
-  const queued = new Set((await db.selectFrom('jobs').select('payload').where('type', 'in', ['group-final', 'group-velero', 'group-cutover']).where('state', '=', 'Queued').execute()).map(j => (JSON.parse(j.payload) as { actionId: string }).actionId));
+  await db.updateTable('jobs').set({ state: 'Failed', error: 'The engine stopped during the group action.', lease_owner: null, lease_until: null, updated_at: now }).where('type', 'in', ['group-final', 'group-velero', 'group-cutover', 'group-rehearsal']).where('state', '=', 'Running').execute();
+  const queued = new Set((await db.selectFrom('jobs').select('payload').where('type', 'in', ['group-final', 'group-velero', 'group-cutover', 'group-rehearsal']).where('state', '=', 'Queued').execute()).map(j => (JSON.parse(j.payload) as { actionId: string }).actionId));
   for (const a of await db.selectFrom('group_actions').select(['id', 'kind']).where('state', '=', 'Running').execute()) {
     if (queued.has(a.id)) continue;
-    const velero = a.kind === 'velero' || a.kind.startsWith('cutover-');
+    const velero = a.kind === 'velero' || a.kind.startsWith('cutover-') || a.kind.startsWith('rehearsal-');
     await db.updateTable('group_actions').set({ state: velero ? 'Failed' : 'Refused', result: JSON.stringify({ items: [], note: velero ? 'The engine stopped during the move. Its backup or restore may still be running in Velero: look at "velero backup get" on the source and "velero restore get" on the target before moving again.' : 'The engine stopped while the group was being checked. Look at each copy, then run the action again.' }), finished_at: now }).where('id', '=', a.id).execute();
   }
 }

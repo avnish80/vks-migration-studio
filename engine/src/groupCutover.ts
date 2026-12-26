@@ -51,7 +51,7 @@ interface Facts {
 }
 interface Row { id: string; group_id: string; project_id: string; source: string; state: string; facts: string; created_at: string; updated_at: string; closed_at: string | null }
 
-async function clusters(db: DB, projectId: string) {
+export async function clusters(db: DB, projectId: string) {
   const p = await db.selectFrom('projects').select(['source_cluster_id', 'target_cluster_id']).where('id', '=', projectId).executeTakeFirst();
   if (!p?.source_cluster_id || !p.target_cluster_id) throw new CopyError(409, 'Choose the project\'s source and target clusters first.');
   const rows = await db.selectFrom('clusters').select(['id', 'context_name', 'observed_uid']).where('id', 'in', [p.source_cluster_id, p.target_cluster_id]).where('retired_at', 'is', null).execute();
@@ -61,7 +61,7 @@ async function clusters(db: DB, projectId: string) {
 }
 
 /** The group's namespaces, workloads and claims, and whether it is only part of its namespaces (refused when Velero brings the target up). */
-async function scope(db: DB, core: Core, group: Group, source: CutoverSource) {
+export async function scope(db: DB, core: Core, group: Group, source: CutoverSource) {
   const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', group.id).execute()).map(m => m.resource_id);
   if (!members.length) throw new CopyError(409, 'This group has no workloads.');
   const workloads = members.map(m => { const [namespace, kind, ...name] = m.split('/'); return { namespace: namespace ?? '', kind: kind ?? '', name: name.join('/') }; });

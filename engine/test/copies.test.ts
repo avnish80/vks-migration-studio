@@ -617,6 +617,92 @@ describe('volume copies', () => {
     expect((await call('POST', '/api/projects/nope/workloads/remove-gone', {})).statusCode).toBe(404);
   });
 
+  it('rehearses a group in side namespaces on the synced data, and holds the cutover until the rehearsal is ended', async () => {
+    const pid = await project();
+    fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app', 'lab-source-velero', 'lab-target-velero']));
+    const members = ['app/Deployment/web', 'app/StatefulSet/db'];
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members })).json().id;
+    const view = async () => (await call('GET', `/api/projects/${pid}/groups`)).json().items[0];
+    const action = async () => { for (let i = 0; i < 200; i++) { const a = (await view()).lastAction; if (a.state !== 'Running') return a; await new Promise(r => setTimeout(r, 25)); } throw new Error('action did not finish'); };
+    const start = (body: object = { confirmGroup: 'shop', secondCopyUnderstood: true }) => call('POST', `/api/groups/${gid}/rehearsal`, body);
+    expect((await view()).rehearsal).toBeNull();
+    // It starts a second copy of the application: that is said and confirmed, like any step that changes a cluster.
+    expect((await start({ confirmGroup: 'nope', secondCopyUnderstood: true })).statusCode).toBe(400);
+    expect((await start({ confirmGroup: 'shop' })).json().message).toContain('a second copy of the application');
+    // It runs on what a copy has already put on the target.
+    const early = await start();
+    expect(early.statusCode).toBe(409);
+    expect(early.json().message).toContain('have none there yet: app/uploads');
+    await call('POST', `/api/groups/${gid}/copies/prepare`, {}); await call('POST', `/api/groups/${gid}/copies/seed`); await action();
+    const copy = (await call('GET', `/api/projects/${pid}/copies`)).json().items[0];
+    expect((await settled(copy.id)).state).toBe('Seeded');
+
+    expect((await start()).statusCode).toBe(202);
+    expect(await action()).toMatchObject({ kind: 'rehearsal-up', state: 'Done' });
+    const request = JSON.parse(fs.readFileSync(path.join(dir, 'rehearsal-up-request.json'), 'utf8'));
+    expect(request).toMatchObject({ kind: 'RehearsalRequest', namespaces: ['app'], claims: [{ namespace: 'app', name: 'uploads' }], source: { context: 'lab-source-velero' }, target: { context: 'lab-target-velero' } });
+    expect(request.name).toMatch(/^studio-reh-[a-f0-9]{8}-[a-f0-9]{6}$/);
+    expect(request.workloads.map((w: { name: string }) => w.name).sort()).toEqual(['db', 'web']);
+    let r = (await view()).rehearsal;
+    expect(r).toMatchObject({ state: 'Ready', namespaces: ['app-rehearsal'], ready: { seconds: 130 }, waiting: null, workloads: 2 });
+    // The way to look at it and to remove it are commands for the operator: the engine deletes nothing.
+    expect(r.look).toEqual(['kubectl --context lab-target -n app-rehearsal get pods,pvc']);
+    expect(r.cleanup[0]).toBe('kubectl --context lab-target delete namespace app-rehearsal');
+    expect(r.cleanup[r.cleanup.length - 1]).toBe(`velero --kubecontext lab-target backup delete ${request.name}-data --confirm`);
+    // While it is on the target: no second one, no cutover, and the group is not deleted.
+    expect((await start()).json().message).toContain('already has a rehearsal');
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).json().message).toContain('End it before the cutover begins');
+    expect((await call('DELETE', `/api/groups/${gid}`)).json().message).toContain('A rehearsal of this group is still on the target');
+    // Ending it is only believed once the side namespaces are gone.
+    scenario({ rehearsal: { ended: 'Refused' } });
+    await call('POST', `/api/groups/${gid}/rehearsal/ended`);
+    expect(await action()).toMatchObject({ kind: 'rehearsal-ended', state: 'Refused', note: 'Still on the target: app-rehearsal.' });
+    expect((await view()).rehearsal.state).toBe('Ready');
+    scenario({});
+    await call('POST', `/api/groups/${gid}/rehearsal/ended`);
+    expect((await action()).state).toBe('Done');
+    r = (await view()).rehearsal;
+    expect(r).toMatchObject({ state: 'Ended', ready: { seconds: 130 }, cleanup: [] });
+    expect(r.closedAt).toBeTruthy();
+    expect((await call('POST', `/api/groups/${gid}/rehearsal/check`)).json().message).toBe('This group has no rehearsal.');
+
+    // One that does not come up is a finding: it stays to be looked at, and can be looked at again.
+    scenario({ rehearsal: { up: 'NotReady' } });
+    await start(); expect((await action()).state).toBe('Done');
+    r = (await view()).rehearsal;
+    expect(r).toMatchObject({ state: 'NotReady', ready: null });
+    expect(r.waiting).toContain('app-rehearsal/Deployment/web (0 of 1 ready)');
+    scenario({});
+    await call('POST', `/api/groups/${gid}/rehearsal/check`); expect((await action()).state).toBe('Done');
+    expect((await view()).rehearsal).toMatchObject({ state: 'Ready', waiting: null, ready: { seconds: null } });
+    await call('POST', `/api/groups/${gid}/rehearsal/ended`); await action();
+
+    // Refused before anything was created: nothing to remove, and the way is free again.
+    scenario({ rehearsal: { up: 'Refused' } });
+    await start(); expect((await action()).state).toBe('Refused');
+    expect((await view()).rehearsal).toMatchObject({ state: 'Ended', nothingLeft: true, reason: 'Namespace app-rehearsal already exists on the target.' });
+    // Failed part of the way: what was created is on the target until the operator removed it.
+    scenario({ rehearsal: { up: 'Failed' } });
+    await start(); expect((await action()).state).toBe('Failed');
+    r = (await view()).rehearsal;
+    expect(r).toMatchObject({ state: 'Failed', nothingLeft: false });
+    expect(r.reason).toContain('PartiallyFailed');
+    expect(r.cleanup.length).toBeGreaterThan(0);
+    expect((await call('POST', `/api/groups/${gid}/rehearsal/check`)).json().message).toContain('was not brought up completely');
+    scenario({});
+    await call('POST', `/api/groups/${gid}/rehearsal/ended`); await action();
+    expect((await view()).rehearsal.state).toBe('Ended');
+    // With the rehearsal ended the cutover begins, and from then on there is nothing to rehearse.
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(201);
+    expect((await start()).json().message).toContain('A rehearsal comes before the cutover');
+    // A group that is only part of its namespace cannot be rehearsed: Velero works by namespace.
+    await call('POST', `/api/groups/${gid}/cutover/abandon`, { confirmGroup: 'shop' });
+    await call('PUT', `/api/groups/${gid}`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web'] });
+    const part = (await start()).json().message;
+    expect(part).toContain('workloads that are not in this group: app/StatefulSet/db');
+    expect(part).not.toContain('GitOps');
+  });
+
   it('refuses to start without both data logins and says how to create them', async () => {
     const pid = await project();
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));

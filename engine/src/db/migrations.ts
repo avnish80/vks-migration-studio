@@ -317,6 +317,23 @@ const groupSyncs: Migration = {
   },
 };
 
-export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions, '009_copy_verification': copyVerification, '010_cutovers': cutovers, '011_group_archive': groupArchive, '012_group_syncs': groupSyncs };
+const rehearsals: Migration = {
+  async up(db: Kysely<any>) {
+    // One record per rehearsal of a group's cutover: where it runs on the target, and what it found.
+    await db.schema.createTable('rehearsals')
+      .addColumn('id', 'text', c => c.primaryKey())
+      .addColumn('group_id', 'text', c => c.notNull())
+      .addColumn('project_id', 'text', c => c.notNull().references('projects.id'))
+      .addColumn('state', 'text', c => c.notNull())
+      .addColumn('facts', 'text', c => c.notNull())
+      .addColumn('created_at', 'text', c => c.notNull())
+      .addColumn('updated_at', 'text', c => c.notNull())
+      .addColumn('closed_at', 'text')
+      .execute();
+    await db.schema.createIndex('rehearsals_group').on('rehearsals').columns(['group_id', 'created_at']).execute();
+  },
+};
+
+export const migrations: Record<string, Migration> = { '001_initial': initial, '002_inventory': inventory, '003_pilots': pilots, '004_platform': platform, '005_storage': storage, '006_copies': copies, '007_groups': groups, '008_group_actions': groupActions, '009_copy_verification': copyVerification, '010_cutovers': cutovers, '011_group_archive': groupArchive, '012_group_syncs': groupSyncs, '013_rehearsals': rehearsals };
 
 export const provider: MigrationProvider = { getMigrations: async () => migrations };
