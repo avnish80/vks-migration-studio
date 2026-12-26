@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.19` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.19`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.20` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.20`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.19
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.20
 docker exec vks-studio cat /data/token
 ```
 
@@ -314,6 +314,58 @@ Progress and the result per claim are shown on the group. `STUDIO_VELERO_NAMESPA
 `velero`) and `STUDIO_VELERO_SOURCE_LOCATION` (when the source has several backup locations) adjust
 it. The backup is kept for seven days and then expires. This method has unit tests but no
 end-to-end test in CI; treat the first move on a new platform as a rehearsal.
+
+### Rehearse a cutover (no downtime)
+
+Before the real cutover, a group can be brought up on the target once as a trial, while the
+application keeps running on the source. A rehearsal answers two questions: does the application
+come up on the target, and how long does that take. On the group's **Cutover** stage, **Start a
+rehearsal**:
+
+1. One Velero backup of the namespaces' objects on the source, as a cutover's capture takes it. It
+   expires after a day.
+2. On the target, Velero snapshots the claims the sync has put there (CSI snapshots; no volume data
+   goes to S3) and restores them as new claims into `<namespace>-rehearsal`. The group's real
+   namespaces and claims on the target are not touched, and the sync goes on afterwards.
+3. Each side namespace gets one NetworkPolicy before anything runs in it: its Pods reach each other
+   and DNS, and nothing else reaches them. The rehearsed application has the real configuration and
+   Secrets and must not reach the systems the running application uses.
+4. The objects are restored into the side namespaces, without Ingresses, HTTPProxies, Gateway and
+   mesh routes, certificates and the source's NetworkPolicies, and the Studio waits up to 15 minutes
+   for every workload to be ready. It reports how long that took.
+
+You then look at it with your own login, delete the side namespaces with the command shown, and
+press **I removed it: check**. The Studio deletes nothing; while a rehearsal is on the target, the
+cutover does not begin.
+
+What it needs:
+
+- The group covers its whole namespaces (Velero works by namespace), and its volumes are kept in
+  sync with at least one pass done. Volumes that move with Velero arrive only during the cutover, so
+  such a group cannot be rehearsed.
+- Velero on both clusters with the Velero logins, a writable backup location of the target's own,
+  and a VolumeSnapshotClass on the target for the volumes' CSI driver.
+- Two more permissions for the target's Velero login, once:
+  `scripts/velero-kubeconfig.sh <target-context> target --refresh`. It may then create Backups on the
+  target and create (not change or delete) NetworkPolicies.
+- A network plug-in that enforces NetworkPolicies on the target. Antrea on VKS does. The Studio
+  cannot test this: on a cluster that ignores NetworkPolicies, a rehearsal is not cut off.
+
+What to expect:
+
+- The data is as of the last sync pass, which copied while the application was running. A database
+  may run its crash recovery when it starts, and in rare cases refuse a copy taken mid-write. The
+  real cutover copies again after the application has stopped.
+- Whatever the application reaches outside its own namespaces does not answer in a rehearsal. An
+  application that is not ready without such a dependency shows as "up but not ready"; its logs say
+  what it waits for.
+- In a group of several namespaces the parts reach each other, but under the side namespaces' names:
+  a part that calls another by its full name (`db.shop-db.svc`) does not find it.
+- A LoadBalancer Service in the rehearsal is given an address by the target, but the NetworkPolicy
+  lets no traffic in. It goes when the side namespace is deleted.
+- Velero creates the snapshot objects for the copied claims, which are cluster-scoped. They, and the
+  snapshots, are removed when the snapshot backup expires after a day, or at once with the
+  `velero backup delete` command shown with the rehearsal.
 
 ### Cut over a group
 

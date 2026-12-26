@@ -12,6 +12,7 @@ import { CopyError, dataContext } from '../copy.js';
 import { groupClaims, lastActions, recentActions, prepareGroupCopies, requestGroupFinal, seedGroupCopies } from '../groupCopies.js';
 import type { JobRunner } from '../jobs.js';
 import { requestGroupVelero, veleroLogins } from '../groupVelero.js';
+import { openRehearsal, rehearsalView, requestRehearsalStep, startRehearsal } from '../rehearsal.js';
 import { confirmCutover, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
 import { PilotError } from '../pilot.js';
 import { groupPilotStep, pilotMembers, type PilotStep } from '../groupPilots.js';
@@ -42,6 +43,7 @@ const bodySchema = { type: 'object', additionalProperties: false, required: ['na
 async function inProgress(db: DB, groupId: string): Promise<string | null> {
   const open = await db.selectFrom('cutovers').select('id').where('group_id', '=', groupId).where('state', '=', 'Open').executeTakeFirst();
   if (open) return 'A cutover of this group is open.';
+  if (await openRehearsal(db, groupId)) return 'A rehearsal of this group is still on the target.';
   const running = await db.selectFrom('group_actions').select('id').where('group_id', '=', groupId).where('state', '=', 'Running').executeTakeFirst();
   return running ? 'An action of this group is still running.' : null;
 }
@@ -141,6 +143,8 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     for (const g of rows) pilots.set(g.id, await pilotMembers(db, g));
     const cutovers = new Map<string, Awaited<ReturnType<typeof cutoverView>>>();
     for (const g of rows) cutovers.set(g.id, await cutoverView(db, core, g));
+    const rehearsals = new Map<string, Awaited<ReturnType<typeof rehearsalView>>>();
+    for (const g of rows) rehearsals.set(g.id, await rehearsalView(db, g));
     const syncs = new Map<string, Awaited<ReturnType<typeof syncView>>>();
     for (const g of rows) syncs.set(g.id, await syncView(db, g.id));
     const grouped = new Set(memberRows.map(m => m.resource_id));
@@ -178,7 +182,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
             byMethod: count(methodOf), copies: count(v => copyOf(g.id, v.id) ?? 'No copy'),
             items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyOf(g.id, v.id) })),
           },
-          cutover: cutovers.get(g.id) ?? null, sync: syncs.get(g.id) ?? null,
+          cutover: cutovers.get(g.id) ?? null, rehearsal: rehearsals.get(g.id) ?? null, sync: syncs.get(g.id) ?? null,
           logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
             const cluster = clusters[side];
             const context = cluster ? dataContext(cluster, ns) : null;
@@ -317,9 +321,27 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     schema: { body: { type: 'object', additionalProperties: false, required: ['source'], properties: { source: { type: 'string', enum: ['velero', 'gitops', 'manual'] } } } },
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    if (await openRehearsal(db, g.id)) return reply.code(409).send({ error: 'Conflict', message: 'A rehearsal of this group is still on the target. End it before the cutover begins.' });
     try { return reply.code(201).send({ id: await startCutover(db, core, g, request.body.source) }); }
     catch (e) { return fail(reply, e); }
   });
+
+  /** A rehearsal of the cutover: the group is brought up in side namespaces on the target, on a copy of the synced data, cut off from the network. */
+  app.post<{ Params: { gid: string }; Body: { confirmGroup?: string; secondCopyUnderstood?: boolean } }>('/api/groups/:gid/rehearsal', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, secondCopyUnderstood: { type: 'boolean' } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    try { return reply.code(202).send({ id: await startRehearsal(db, core, config, groupJobs, g, request.body ?? {}) }); }
+    catch (e) { return fail(reply, e); }
+  });
+  /** Looks at the rehearsal again, or verifies that the operator removed its side namespaces. */
+  for (const step of ['check', 'ended'] as const) {
+    app.post<{ Params: { gid: string } }>(`/api/groups/:gid/rehearsal/${step}`, async (request, reply) => {
+      const g = await group(request.params.gid); if (!g) return noGroup(reply);
+      try { return reply.code(202).send({ id: await requestRehearsalStep(db, config, groupJobs, g, step) }); }
+      catch (e) { return fail(reply, e); }
+    });
+  }
 
   /** The cutover steps that need a cluster. Each checks that the steps before it are done. */
   for (const step of ['capture', 'frozen', 'bringup', 'check'] as const) {
@@ -350,6 +372,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     await db.transaction().execute(async trx => {
       await trx.deleteFrom('group_actions').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('cutovers').where('group_id', '=', g.id).execute();
+      await trx.deleteFrom('rehearsals').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('group_syncs').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('group_members').where('group_id', '=', g.id).execute();
       await trx.deleteFrom('groups').where('id', '=', g.id).execute();

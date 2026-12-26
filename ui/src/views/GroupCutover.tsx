@@ -22,7 +22,7 @@ function Again({ closed, children }: { closed: boolean; children: ReactNode }) {
  * listed; steps that change something ask first. The engine stops nothing on the source and
  * switches no traffic.
  */
-export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: boolean; run: (work: () => Promise<unknown>, done?: () => void) => Promise<void> }) {
+export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy: boolean; /** Why a cutover cannot begin right now, when something else has to end first. */ held?: string; run: (work: () => Promise<unknown>, done?: () => void) => Promise<void> }) {
   const [source, setSource] = useState<'velero' | 'gitops' | 'manual'>('velero');
   const [ask, setAsk] = useState<Ask>();
   const [mode, setMode] = useState<'relax' | 'root' | 'nonRoot'>('relax');
@@ -72,7 +72,8 @@ export function GroupCutover({ group, busy, run }: { group: AppGroup; busy: bool
           <pre className="mono">{c.rollback.join('\n')}</pre>
         </details>
       )}
-      {!open && (
+      {!open && held && <p className="hint">{held}</p>}
+      {!open && !held && (
         <Again closed={c?.state === 'Completed'}>
           <fieldset><legend>How the application gets onto the target</legend>
             {SOURCES.map(s => <label key={s.value} className="check"><input type="radio" name="cutover-source" checked={source === s.value} onChange={() => setSource(s.value)} /> {s.label} <span className="hint">{s.hint}</span></label>)}
