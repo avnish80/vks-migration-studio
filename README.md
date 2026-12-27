@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.20` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.20`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0-alpha.21` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.21`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.20
+  ghcr.io/avnish80/vks-migration-studio:1.5.0-alpha.21
 docker exec vks-studio cat /data/token
 ```
 
@@ -258,6 +258,13 @@ rollback or an abandoned cutover an earlier copy is out of date, since the appli
 source again. The stopped check reads each claim's identity from the cluster for this. Once the
 application is brought up on the target, and after the cutover, the engine refuses every copy to it.
 
+**Moving a group once more.** After a completed cutover the engine copies nothing to the target, so
+a group cannot be synced again by accident. To repeat a test, or after an application was taken
+back to the source, use **Start over** on the group's Cutover stage: you confirm that the
+application no longer runs on the target; the completed cutover stays on record as started over,
+and the group counts as not moved. Its volumes on the target stay, and the next copy brings them up
+to date.
+
 **Workloads that are gone.** What an earlier inventory had and the last one has not is listed under
 *No longer on the source* on the Applications tab. It is not counted and takes no part in a cutover.
 *Remove* deletes the Studio's record of it, with its pilot plans and evidence; nothing changes on a
@@ -365,7 +372,7 @@ What to expect:
   lets no traffic in. It goes when the side namespace is deleted.
 - Velero creates the snapshot objects for the copied claims, which are cluster-scoped. They, and the
   snapshots, are removed when the snapshot backup expires after a day, or at once with the
-  `velero backup delete` command shown with the rehearsal.
+  command shown with the rehearsal, which asks Velero to delete the backup and needs only `kubectl`.
 
 ### Cut over a group
 

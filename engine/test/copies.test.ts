@@ -590,6 +590,20 @@ describe('volume copies', () => {
     // Comparing changes nothing and stays possible.
     expect((await call('POST', `/api/copies/${(await newest()).id}/verify`, {})).statusCode).toBe(202);
     await settled((await newest()).id);
+
+    // Starting over: the completed cutover stays on record, and the group counts as not moved again.
+    expect((await call('POST', `/api/groups/${gid}/cutover/start-over`, { confirmGroup: 'nope', targetRemoved: true })).statusCode).toBe(400);
+    expect((await call('POST', `/api/groups/${gid}/cutover/start-over`, { confirmGroup: 'shop' })).json().message).toContain('no longer runs on the target');
+    expect((await call('POST', `/api/groups/${gid}/cutover/start-over`, { confirmGroup: 'shop', targetRemoved: true })).statusCode).toBe(200);
+    const over = await view();
+    expect(over.cutover.state).toBe('StartedOver');
+    expect(over.cutover.closedAt).toBeTruthy();
+    expect(over.volumes.copies).toEqual({ 'No copy': 1 });
+    expect((await call('POST', `/api/groups/${gid}/copies/prepare`, {})).json().items[0].outcome).toBe('created');
+    expect((await call('POST', `/api/groups/${gid}/cutover/start-over`, { confirmGroup: 'shop', targetRemoved: true })).json().message).toContain('Only a group whose last cutover was completed');
+    // And it can be cut over again, with its data moved anew.
+    expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'manual' })).statusCode).toBe(201);
+    expect((await data()).detail).toBe('0 of 1 volumes moved');
   });
 
   it('leaves workloads that are gone from the source out of a cutover, and forgets them when asked', async () => {
@@ -648,7 +662,8 @@ describe('volume copies', () => {
     // The way to look at it and to remove it are commands for the operator: the engine deletes nothing.
     expect(r.look).toEqual(['kubectl --context lab-target -n app-rehearsal get pods,pvc']);
     expect(r.cleanup[0]).toBe('kubectl --context lab-target delete namespace app-rehearsal');
-    expect(r.cleanup[r.cleanup.length - 1]).toBe(`velero --kubecontext lab-target backup delete ${request.name}-data --confirm`);
+    // Removing the snapshots needs no extra tool: a request to Velero, made with kubectl.
+    expect(r.cleanup[r.cleanup.length - 1]).toBe(`kubectl --context lab-target -n velero create -f - <<< '{"apiVersion":"velero.io/v1","kind":"DeleteBackupRequest","metadata":{"generateName":"studio-reh-delete-"},"spec":{"backupName":"${request.name}-data"}}'`);
     // While it is on the target: no second one, no cutover, and the group is not deleted.
     expect((await start()).json().message).toContain('already has a rehearsal');
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).json().message).toContain('End it before the cutover begins');

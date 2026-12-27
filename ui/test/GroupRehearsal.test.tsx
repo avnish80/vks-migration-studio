@@ -86,4 +86,21 @@ describe('group rehearsal', () => {
     rerender(<GroupCutover group={group()} busy={false} run={run} />);
     expect(screen.getByRole('button', { name: 'Begin cutover' })).toBeTruthy();
   });
+
+  it('starts a cut-over group over only on the operator\'s word that the target is free', async () => {
+    const done = { id: 'c1', state: 'Completed', source: 'manual', startedAt: '2026-12-24T09:00:00Z', closedAt: '2026-12-24T10:00:00Z', problem: null, next: null, steps: [], addresses: [], rollback: [] };
+    const { rerender } = render(<GroupCutover group={group({ cutover: done })} busy={false} run={run} />);
+    // A completed group is not cut over again on top of itself: it is started over first.
+    expect(screen.queryByRole('button', { name: 'Begin cutover' })).toBeNull();
+    const again = screen.getByRole('button', { name: 'Start over' }) as HTMLButtonElement;
+    expect(again.disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText(/The application no longer runs on the target/));
+    fireEvent.click(again);
+    await waitFor(() => expect(calls).toEqual([{ url: '/api/groups/g1/cutover/start-over', body: { confirmGroup: 'shop', targetRemoved: true } }]));
+    rerender(<GroupCutover group={group({ cutover: { ...done, state: 'StartedOver' } })} busy={false} run={run} />);
+    expect(screen.getByText(/Last cutover: completed, then started over/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Begin cutover' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Start over' })).toBeNull();
+    expect(nextStep(group({ cutover: { ...done, state: 'StartedOver' } })).title).toBe('Begin the cutover');
+  });
 });

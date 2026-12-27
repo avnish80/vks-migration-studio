@@ -233,6 +233,28 @@ export async function requestCutoverStep(db: DB, core: Core, config: Config, job
   return id;
 }
 
+/**
+ * Starts a group over after a completed cutover, to move it once more from the beginning (a test
+ * run to repeat, or an application that was taken back to the source). The completed cutover stays
+ * on record as started over; from then on the group counts as not moved: its earlier copies are out
+ * of date, and it can be synced, rehearsed and cut over again. Nothing changes on a cluster: that the
+ * application no longer runs on the target is the operator's word, as with a rollback.
+ */
+export async function startOver(db: DB, group: Group, body: { confirmGroup?: string; targetRemoved?: boolean }) {
+  const row = await db.selectFrom('cutovers').selectAll().where('group_id', '=', group.id).orderBy('created_at', 'desc').limit(1).executeTakeFirst();
+  if (!row || row.state !== 'Completed') throw new CopyError(409, 'Only a group whose last cutover was completed can be started over.');
+  await busy(db, group.id);
+  if (body.confirmGroup !== group.name) throw new CopyError(400, `Type the group name (${group.name}) to confirm.`);
+  if (body.targetRemoved !== true) throw new CopyError(400, 'Confirm that the application no longer runs on the target and runs on the source again.');
+  const now = new Date().toISOString();
+  await db.transaction().execute(async trx => {
+    await trx.updateTable('cutovers').set({ state: 'StartedOver', updated_at: now }).where('id', '=', row.id).where('state', '=', 'Completed').execute();
+    // A sync left from before the cutover would begin to copy by itself the moment the target is free again.
+    await trx.deleteFrom('group_syncs').where('group_id', '=', group.id).execute();
+  });
+  await record(db, 'group.cutover.started-over', `project/${group.project_id}`, { group: group.id, name: group.name, cutover: row.id });
+}
+
 /** The operator's own steps: they deployed the target themselves, switched traffic, rolled back, or gave up before bringing up. */
 export async function confirmCutover(db: DB, core: Core, group: Group, what: 'deployed' | 'complete' | 'rollback' | 'abandon', body: { confirmGroup?: string; trafficSwitched?: boolean; sourceRestarted?: boolean }) {
   const row = await open(db, group.id);

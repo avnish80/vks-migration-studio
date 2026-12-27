@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import { api, type AppGroup } from '../api';
 import { behind } from './SyncPanel';
 
@@ -7,15 +7,12 @@ const SOURCES: { value: 'velero' | 'gitops' | 'manual'; label: string; hint: str
   { value: 'gitops', label: 'GitOps deploys it', hint: 'You sync the application to the target with Argo CD or Flux. The Studio deploys nothing; it checks the result.' },
   { value: 'manual', label: 'I deploy it myself', hint: 'You apply the manifests on the target. The Studio deploys nothing; it checks the result.' },
 ];
-const STATE: Record<string, string> = { Open: 'in progress', Completed: 'completed', RolledBack: 'rolled back', Abandoned: 'abandoned' };
+const STATE: Record<string, string> = { Open: 'in progress', Completed: 'completed', RolledBack: 'rolled back', Abandoned: 'abandoned', StartedOver: 'completed, then started over' };
 const RUN: Record<string, string> = { capture: 'Capture the objects', frozen: 'Check that it is stopped', bringup: 'Bring up on the target', check: 'Check the target' };
 /** A question before a step that changes something. It is asked where the step is listed (`at`), not at the end of the page. */
 interface Ask { at: string; title: string; text: string; yes: string; work: () => Promise<unknown> }
 
 /** After a completed cutover, beginning another one is kept out of the way. */
-function Again({ closed, children }: { closed: boolean; children: ReactNode }) {
-  return closed ? <details><summary>Cut over this group again</summary>{children}</details> : <>{children}</>;
-}
 
 /**
  * Cutover of a group: the real move, as one sequence. Each step is run, and reports, where it is
@@ -26,6 +23,7 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
   const [source, setSource] = useState<'velero' | 'gitops' | 'manual'>('velero');
   const [ask, setAsk] = useState<Ask>();
   const [mode, setMode] = useState<'relax' | 'root' | 'nonRoot'>('relax');
+  const [removed, setRemoved] = useState(false);
   const c = group.cutover ?? null, open = c?.state === 'Open';
   const last = group.lastAction ?? null, running = last?.state === 'Running';
   const post = (path: string, body?: object) => api(`/api/groups/${group.id}${path}`, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -73,13 +71,21 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
         </details>
       )}
       {!open && held && <p className="hint">{held}</p>}
-      {!open && !held && (
-        <Again closed={c?.state === 'Completed'}>
+      {!open && !held && c?.state !== 'Completed' && (
+        <>
           <fieldset><legend>How the application gets onto the target</legend>
             {SOURCES.map(s => <label key={s.value} className="check"><input type="radio" name="cutover-source" checked={source === s.value} onChange={() => setSource(s.value)} /> {s.label} <span className="hint">{s.hint}</span></label>)}
           </fieldset>
           <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => void run(() => post('/cutover', { source }))}>Begin cutover</button><span className="hint">Beginning changes nothing on either cluster: it opens the list of steps. The downtime starts only when you stop the application.</span></div>
-        </Again>
+        </>
+      )}
+      {c?.state === 'Completed' && (
+        <section aria-label="Start over">
+          <h4>Move this group once more</h4>
+          <p className="hint">For a test you want to repeat, or an application that was taken back to the source. Starting over keeps the completed cutover on record and treats the group as not moved: what was copied before is out of date, and the group can be synced, rehearsed and cut over again from the beginning. It changes nothing on a cluster.</p>
+          <label className="check"><input type="checkbox" checked={removed} onChange={e => setRemoved(e.target.checked)} /> The application no longer runs on the target, and runs on the source again</label>
+          <div className="actions"><button className="btn outline" type="button" disabled={!idle || !removed} onClick={() => void run(() => post('/cutover/start-over', { confirmGroup: group.name, targetRemoved: true }), () => setRemoved(false))}>Start over</button><span className="hint">The volumes on the target stay; the next copy brings them up to date and removes what is no longer on the source.</span></div>
+        </section>
       )}
       {c && open && (
         <>

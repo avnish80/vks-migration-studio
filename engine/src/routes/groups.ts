@@ -13,7 +13,7 @@ import { groupClaims, lastActions, recentActions, prepareGroupCopies, requestGro
 import type { JobRunner } from '../jobs.js';
 import { requestGroupVelero, veleroLogins } from '../groupVelero.js';
 import { openRehearsal, rehearsalView, requestRehearsalStep, startRehearsal } from '../rehearsal.js';
-import { confirmCutover, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
+import { confirmCutover, startOver, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
 import { PilotError } from '../pilot.js';
 import { groupPilotStep, pilotMembers, type PilotStep } from '../groupPilots.js';
 import { listContexts } from '../kube.js';
@@ -55,7 +55,7 @@ function withOwnSteps(actions: Activity[], cutover: Awaited<ReturnType<typeof cu
   const own: Activity[] = [];
   const up = cutover.steps.find(s => s.key === 'bringup');
   if (cutover.source !== 'velero' && up?.status === 'done' && up.at) own.push({ id: `${cutover.id}-deployed`, kind: 'cutover-deployed', state: 'Done', at: up.at, note: up.detail });
-  if (cutover.state === 'Completed' && cutover.closedAt) own.push({ id: `${cutover.id}-complete`, kind: 'cutover-complete', state: 'Done', at: cutover.closedAt, note: 'You switched traffic to the target.' });
+  if ((cutover.state === 'Completed' || cutover.state === 'StartedOver') && cutover.closedAt) own.push({ id: `${cutover.id}-complete`, kind: 'cutover-complete', state: 'Done', at: cutover.closedAt, note: 'You switched traffic to the target.' });
   return own.length ? [...actions, ...own].sort((a, b) => b.at.localeCompare(a.at)) : actions;
 }
 
@@ -144,7 +144,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const cutovers = new Map<string, Awaited<ReturnType<typeof cutoverView>>>();
     for (const g of rows) cutovers.set(g.id, await cutoverView(db, core, g));
     const rehearsals = new Map<string, Awaited<ReturnType<typeof rehearsalView>>>();
-    for (const g of rows) rehearsals.set(g.id, await rehearsalView(db, g));
+    for (const g of rows) rehearsals.set(g.id, await rehearsalView(db, g, config.veleroNamespace));
     const syncs = new Map<string, Awaited<ReturnType<typeof syncView>>>();
     for (const g of rows) syncs.set(g.id, await syncView(db, g.id));
     const grouped = new Set(memberRows.map(m => m.resource_id));
@@ -323,6 +323,15 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
     if (await openRehearsal(db, g.id)) return reply.code(409).send({ error: 'Conflict', message: 'A rehearsal of this group is still on the target. End it before the cutover begins.' });
     try { return reply.code(201).send({ id: await startCutover(db, core, g, request.body.source) }); }
+    catch (e) { return fail(reply, e); }
+  });
+
+  /** After a completed cutover: the group is moved once more from the beginning. */
+  app.post<{ Params: { gid: string }; Body: { confirmGroup?: string; targetRemoved?: boolean } }>('/api/groups/:gid/cutover/start-over', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, targetRemoved: { type: 'boolean' } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    try { await startOver(db, g, request.body ?? {}); return { ok: true }; }
     catch (e) { return fail(reply, e); }
   });
 

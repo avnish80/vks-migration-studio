@@ -53,7 +53,7 @@ export async function movedClaims(db: DB, projectId: string, claims: { id: strin
 export async function targetInUse(db: DB, groupId: string): Promise<string | null> {
   // One that was given up before it touched the target changes nothing: what counts is the one before it.
   const cut = await db.selectFrom('cutovers').select(['state', 'facts']).where('group_id', '=', groupId).where('state', '!=', 'Abandoned').orderBy('created_at', 'desc').limit(1).executeTakeFirst();
-  if (cut?.state === 'Completed') return 'The group was cut over: the target holds data of its own, and a copy would put old data over it. To move it once more, begin a new cutover first.';
+  if (cut?.state === 'Completed') return 'The group was cut over: the target holds data of its own, and a copy would put old data over it. To move it once more from the beginning, start the group over on its Cutover stage.';
   if (cut?.state !== 'Open') return null;
   // A restore that did not complete may have started Pods all the same.
   try { const f = JSON.parse(cut.facts) as { bringup?: unknown; restores?: unknown[] }; return f.bringup || f.restores?.length ? 'The application was brought up on the target: a copy would put old data over what it writes there.' : null; }

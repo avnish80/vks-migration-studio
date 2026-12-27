@@ -24,7 +24,7 @@ interface Draft { id?: string; name: string; scope: 'namespace' | 'multi'; names
  */
 /** What deleting a group removes, said before it is removed. Nothing on a cluster is touched. */
 export function deleteQuestion(g: AppGroup | undefined): string {
-  const record = g?.cutover ? ` This group has a cutover on record (${g.cutover.state === 'Completed' ? 'completed' : g.cutover.state === 'RolledBack' ? 'rolled back' : g.cutover.state.toLowerCase()}): its steps and rollback commands are removed too. Archive the group instead to keep them.` : '';
+  const record = g?.cutover ? ` This group has a cutover on record (${g.cutover.state === 'Completed' ? 'completed' : g.cutover.state === 'RolledBack' ? 'rolled back' : g.cutover.state === 'StartedOver' ? 'completed, then started over' : g.cutover.state.toLowerCase()}): its steps and rollback commands are removed too. Archive the group instead to keep them.` : '';
   return `Delete this group? Its history is removed from the Studio.${record} Its workloads, plans, decisions and copies stay, and nothing changes on a cluster.`;
 }
 
@@ -204,7 +204,7 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
           {editing && editing.lastAction && showLast(editing.lastAction.kind, page?.stage) && (
             <div className={`alert stack ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' || nothingDone(editing.lastAction) ? 'warn' : 'info'}`} role="status">
               <p>Last: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : nothingDone(editing.lastAction) ? 'nothing was done' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'refused, nothing was changed'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
-              <ul className="plain">{editing.lastAction.items.map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
+              <ul className="plain">{editing.lastAction.items.filter(i => !(editing.lastAction?.kind === 'sync' && i.outcome === 'created' && !i.message)).map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
           )}
           {editing && show('pilot') && (editing.cutover?.state === 'Open'

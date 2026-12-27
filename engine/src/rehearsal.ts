@@ -57,7 +57,7 @@ async function busy(db: DB, groupId: string) {
 }
 
 /** The rehearsal as the group views show it. */
-export async function rehearsalView(db: DB, group: Group) {
+export async function rehearsalView(db: DB, group: Group, veleroNamespace = 'velero') {
   const row = await settled(db, await latest(db, group.id));
   if (!row) return null;
   const f = facts(row), namespaces = f.namespaces ?? [];
@@ -68,7 +68,7 @@ export async function rehearsalView(db: DB, group: Group) {
       look = namespaces.map(ns => `kubectl --context ${c.target.context} -n ${ns} get pods,pvc`);
       commands = [
         ...namespaces.map(ns => `kubectl --context ${c.target.context} delete namespace ${ns}`),
-        ...(f.dataBackup ? [`# The snapshots Velero took of the claims expire by themselves after a day. To remove them now:`, `velero --kubecontext ${c.target.context} backup delete ${f.dataBackup} --confirm`] : []),
+        ...(f.dataBackup ? [`# The snapshots Velero took of the claims expire by themselves after a day. To remove them now:`, `kubectl --context ${c.target.context} -n ${veleroNamespace} create -f - <<< '${JSON.stringify({ apiVersion: 'velero.io/v1', kind: 'DeleteBackupRequest', metadata: { generateName: 'studio-reh-delete-' }, spec: { backupName: f.dataBackup } })}'`] : []),
       ];
     } catch { commands = []; look = []; }
   }
