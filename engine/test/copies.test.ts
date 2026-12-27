@@ -631,6 +631,36 @@ describe('volume copies', () => {
     expect((await call('POST', '/api/projects/nope/workloads/remove-gone', {})).statusCode).toBe(404);
   });
 
+  it('says whether the target is ready for a group, from the two inventories alone', async () => {
+    const pid = await project();
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] })).json().id;
+    const ready = async () => (await call('GET', `/api/groups/${gid}/readiness`)).json();
+    const by = (r: { checks: { id: string; status: string; detail: string; fix?: string }[] }, id: string) => r.checks.find(c => c.id === id);
+    let r = await ready();
+    expect(r).toMatchObject({ target: true, source: true, workloads: 2, namespaces: ['app'], ready: true });
+    expect(r.sourceAsOf).toBeTruthy(); expect(r.targetAsOf).toBeTruthy();
+    // The class chosen for the group's volume is on the target; the Pods' security needs are named with the target's context.
+    expect(by(r, 'storage-class')).toMatchObject({ status: 'pass' });
+    expect(by(r, 'pod-security:app')).toMatchObject({ status: 'review' });
+    expect(by(r, 'pod-security:app')?.fix).toContain('kubectl --context lab-target label namespace app pod-security.kubernetes.io/enforce=baseline');
+    expect(by(r, 'cluster-access')).toMatchObject({ status: 'pass' });
+    // Something the target lacks: an operator's API, and a right that reaches beyond the namespace.
+    const more = { ...source, items: [...source.items.map(i => i.metadata.name === 'db' ? { ...i, metadata: { ...i.metadata, ownerReferences: [{ apiVersion: 'db.example.com/v1', kind: 'Database', name: 'main', controller: true }] } } : i),
+      { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: { name: 'app-nodes' }, roleRef: { kind: 'ClusterRole', name: 'node-reader' }, subjects: [{ kind: 'ServiceAccount', namespace: 'app', name: 'default' }] }] };
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: more });
+    r = await ready();
+    expect(r.ready).toBe(false);
+    expect(r.summary.missing).toBe(2);
+    expect(by(r, 'operator:db.example.com/v1/Database')).toMatchObject({ status: 'missing' });
+    expect(by(r, 'cluster-access')?.fix).toContain('kubectl --context lab-source get clusterrolebinding app-nodes clusterrole/node-reader -o yaml');
+    // The chosen class is no longer on the target: seen as soon as its inventory is collected again.
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: { kind: 'List', items: [{ apiVersion: 'storage.k8s.io/v1', kind: 'StorageClass', metadata: { name: 'other' }, provisioner: 'csi.vsphere.vmware.com' }] } });
+    r = await ready();
+    expect(by(r, 'storage-class')).toMatchObject({ status: 'missing' });
+    expect(by(r, 'storage-class')?.detail).toContain('app/uploads → vsan');
+    expect((await call('GET', '/api/groups/nope/readiness')).statusCode).toBe(404);
+  });
+
   it('rehearses a group in side namespaces on the synced data, and holds the cutover until the rehearsal is ended', async () => {
     const pid = await project();
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app', 'lab-source-velero', 'lab-target-velero']));

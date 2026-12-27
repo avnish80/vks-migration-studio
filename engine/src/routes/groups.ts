@@ -13,7 +13,7 @@ import { groupClaims, lastActions, recentActions, prepareGroupCopies, requestGro
 import type { JobRunner } from '../jobs.js';
 import { requestGroupVelero, veleroLogins } from '../groupVelero.js';
 import { openRehearsal, rehearsalView, requestRehearsalStep, startRehearsal } from '../rehearsal.js';
-import { confirmCutover, startOver, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
+import { clusters, confirmCutover, startOver, cutoverView, requestCutoverStep, startCutover, type CutoverStep } from '../groupCutover.js';
 import { PilotError } from '../pilot.js';
 import { groupPilotStep, pilotMembers, type PilotStep } from '../groupPilots.js';
 import { listContexts } from '../kube.js';
@@ -324,6 +324,30 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     if (await openRehearsal(db, g.id)) return reply.code(409).send({ error: 'Conflict', message: 'A rehearsal of this group is still on the target. End it before the cutover begins.' });
     try { return reply.code(201).send({ id: await startCutover(db, core, g, request.body.source) }); }
     catch (e) { return fail(reply, e); }
+  });
+
+  /**
+   * Is the target ready for this group? What the group's workloads need, from the latest source
+   * inventory, compared with the latest target inventory. Read-only: no cluster is asked anything.
+   */
+  app.get<{ Params: { gid: string } }>('/api/groups/:gid/readiness', async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    const snap = (side: 'source' | 'target') => db.selectFrom('snapshots').select(['blob_hash', 'stored_at']).where('project_id', '=', g.project_id).where('side', '=', side).orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+    const [s, t] = [await snap('source'), await snap('target')];
+    const none = { target: !!t, namespaces: [], workloads: 0, checks: [], summary: { pass: 0, missing: 0, review: 0, note: 0 }, ready: false };
+    if (!s) return { ...none, source: false, sourceAsOf: null, targetAsOf: t?.stored_at ?? null };
+    const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', g.id).execute()).map(m => m.resource_id);
+    const claims = await groupClaims(db, core, g), chosen = new Map<string, string>();
+    if (claims.length) for (const d of await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', g.project_id).where('claim_id', 'in', claims.map(c => c.id)).execute()) {
+      try { const c = (JSON.parse(d.decision) as { targetClass?: unknown }).targetClass; if (typeof c === 'string' && c) chosen.set(d.claim_id, c); } catch { /* an unreadable decision counts as none */ }
+    }
+    let contexts: { sourceContext?: string; targetContext?: string } = {};
+    try { const c = await clusters(db, g.project_id); contexts = { sourceContext: c.source.context, targetContext: c.target.context }; } catch { contexts = {}; }
+    const readiness = core.modules.readiness as { check: (source: unknown, target: unknown, members: string[], options: unknown) => Record<string, unknown> };
+    try {
+      const result = readiness.check(await getBlob(db, s.blob_hash), t ? await getBlob(db, t.blob_hash) : null, members, { ...contexts, claims: claims.map(c => ({ namespace: c.namespace, name: c.name, targetClass: chosen.get(c.id) ?? null })) });
+      return { ...result, source: true, sourceAsOf: s.stored_at, targetAsOf: t?.stored_at ?? null };
+    } catch { return reply.code(422).send({ error: 'Unprocessable', message: 'An inventory could not be read for the comparison. Collect it again.' }); }
   });
 
   /** After a completed cutover: the group is moved once more from the beginning. */
