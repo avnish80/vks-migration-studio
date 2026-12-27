@@ -138,6 +138,9 @@ export interface SourceProfile {
   coverage?: string[]; truncated?: boolean;
 }
 
+/** Whether the target has what a group needs, from the two inventories. */
+export interface ReadinessCheck { id: string; area: 'Platform' | 'Storage' | 'Network' | 'Security'; title: string; status: 'pass' | 'missing' | 'review' | 'note'; detail: string; fix?: string }
+export interface GroupReadinessView { source: boolean; target: boolean; namespaces: string[]; workloads: number; checks: ReadinessCheck[]; summary: { pass: number; missing: number; review: number; note: number }; ready: boolean; sourceAsOf: string | null; targetAsOf: string | null }
 /** A rehearsal of the group's cutover in side namespaces on the target. Open until its state is Ended. */
 export interface GroupRehearsalView {
   id: string; state: 'Starting' | 'Ready' | 'NotReady' | 'Failed' | 'Ended'; startedAt: string; closedAt: string | null; namespaces: string[];

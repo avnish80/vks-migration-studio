@@ -3,6 +3,7 @@ import { api, type Workload } from '../api';
 import { COPY_WORDS, METHOD_WORDS, nextStep, pilotSkipped, skipPilot, type NextStep } from '../groupStage';
 import { Groups, type GroupPageStage } from './Groups';
 import { StageStrip, useGroups } from './Overview';
+import { GroupReadiness } from './GroupReadiness';
 import { MethodAdviser } from './MethodAdviser';
 
 const ACTION: Record<string, string> = { sync: 'Sync', prepare: 'Copies made ready', seed: 'Copy', final: 'Final copy', velero: 'Volumes moved with Velero', 'pilot-plan': 'Pilot planned', 'pilot-validate': 'Pilot: target checked', 'pilot-deploy': 'Pilot started on the target',
@@ -75,6 +76,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
       {group.archivedAt && <div className="alert info" role="status">This group was archived on {new Date(group.archivedAt).toLocaleDateString()}. Its record is kept; restore it from Edit group to work on it again.</div>}
       <NextBanner step={step} shown={stage} busy={busy} error={error} onAct={act} onGo={() => show(step.stage)} onSkip={() => { skipPilot(group.id, true); setChosen(undefined); setStamp(n => n + 1); }} />
       <div className="card"><StageStrip group={group} selected={stage} onSelect={setChosen} /></div>
+      {!cutOver && <GroupReadiness groupId={groupId} refresh={snapshotId} />}
       <div className="split">
         <div className="split-main" id="stage-work">
           {!chosenAll && adviser}

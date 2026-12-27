@@ -299,3 +299,12 @@ ol.checklist .mono { overflow-wrap: anywhere; }
 .board-card .stages { gap: 4px; }
 .board-card .stage { padding: 4px 0; }
 .board-card .stage-label { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Ready for the target? */
+.badge.danger { border-color: var(--danger, #c21d00); color: var(--danger, #c21d00); }
+.readiness > summary { cursor: pointer; }
+.readiness h4 { margin: 14px 0 4px; }
+.readiness-list > li { padding: 8px 0; border-bottom: 1px solid var(--border-soft); }
+.readiness-list > li.pass, .readiness-list > li.note { color: var(--muted); }
+.readiness-list p { margin: 4px 0 0; }
+.readiness-fix { overflow-wrap: anywhere; font-size: 12px; }

@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.5.0` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.5.0`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.6.0-alpha.1` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.1`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.5.0
+  ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.1
 docker exec vks-studio cat /data/token
 ```
 
@@ -321,6 +321,25 @@ Progress and the result per claim are shown on the group. `STUDIO_VELERO_NAMESPA
 `velero`) and `STUDIO_VELERO_SOURCE_LOCATION` (when the source has several backup locations) adjust
 it. The backup is kept for seven days and then expires. This method has unit tests but no
 end-to-end test in CI; treat the first move on a new platform as a rehearsal.
+
+### Ready for the target?
+
+Every group's page has a list, **Ready for the target?**, that compares what the group's workloads
+need (from the source inventory) with what the target has (from the target inventory). It asks no
+cluster anything and changes nothing. Each line is *missing* (the group would not come up, or would
+come up less protected), *to confirm* (an inventory cannot tell), *fine*, or a note.
+
+| Area | What is checked |
+| --- | --- |
+| Platform | Operators: a workload an operator created needs that operator's API on the target. Other custom objects in the group's namespaces the target could not store. Node selectors against the target's node labels. Node affinity, special hardware, priority and runtime classes are named for you to confirm. |
+| Storage | The StorageClass chosen for each volume exists on the target. |
+| Network | Ingress and Gateway classes. A note that addresses change, inbound and outbound. |
+| Security | **Cluster-wide access:** ClusterRoleBindings of the group's service accounts, and ClusterRoles its RoleBindings use; a cutover moves nothing cluster-scoped. **Pod Security:** the level the Pods need against what the target namespace enforces. **Network isolation:** standard NetworkPolicies travel, a plug-in's own (Calico, Cilium, OVN) do not. **Outside secret stores:** ClusterSecretStores the group's ExternalSecrets read from. **Admission policies** the target enforces and the source does not. |
+
+Security here means parity: the move must not leave the application less protected than it was. It
+is not a vulnerability scan. The Studio reads no Secrets, so it cannot check pull secrets or keys;
+and it sees objects, not traffic, so it cannot know which outside systems an application calls.
+After you change something on the target, collect the target inventory again.
 
 ### Rehearse a cutover (no downtime)
 
