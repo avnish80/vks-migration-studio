@@ -144,7 +144,7 @@ export interface GroupRehearsalView {
   ready: { at: string; seconds: number | null } | null; waiting: string | null; reason: string | null; workloads: number | null; nothingLeft: boolean; look: string[]; cleanup: string[];
 }
 export interface GroupCutoverView {
-  id: string; state: 'Open' | 'Completed' | 'RolledBack' | 'Abandoned'; source: 'velero' | 'gitops' | 'manual'; startedAt: string; closedAt: string | null; problem: string | null; next: string | null;
+  id: string; state: 'Open' | 'Completed' | 'RolledBack' | 'Abandoned' | 'StartedOver'; source: 'velero' | 'gitops' | 'manual'; startedAt: string; closedAt: string | null; problem: string | null; next: string | null;
   stop?: string[];
   /** The group is only part of its namespaces. */
   partial?: boolean;

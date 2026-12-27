@@ -99,13 +99,14 @@ describe('group cutover', () => {
     await waitFor(() => expect(calls).toEqual([{ url: '/api/groups/g1/cutover/deployed', body: { confirmGroup: 'shop' } }]));
   });
 
-  it('shows how the last cutover ended, keeps its rollback commands for reference, and offers a new one', () => {
+  it('shows how the last cutover ended, keeps its rollback commands for reference, and offers to start over', () => {
     render(<GroupCutover group={{ ...base, cutover: cutover({ state: 'Completed', closedAt: '2026-12-21T02:00:00Z', rollback: ['kubectl --context lab-source -n shop scale deployment/web --replicas=3'] }) } as AppGroup} busy={false} run={run} />);
     expect(screen.getByText(/Last cutover: completed/)).toBeTruthy();
     expect(screen.getByText('Rollback commands of the last cutover, for reference')).toBeTruthy();
     expect(screen.getByText(/scale deployment\/web --replicas=3/)).toBeTruthy();
     expect(screen.queryByText('Record the rollback')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Begin cutover' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Begin cutover' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Start over' })).toBeTruthy();
   });
 
   it('gives the commands to stop the source at the step that needs them, and lists a Service that is reachable inside the cluster only', () => {
