@@ -635,14 +635,15 @@ describe('volume copies', () => {
     const pid = await project();
     const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] })).json().id;
     const ready = async () => (await call('GET', `/api/groups/${gid}/readiness`)).json();
-    const by = (r: { checks: { id: string; status: string; detail: string; fix?: string }[] }, id: string) => r.checks.find(c => c.id === id);
+    const by = (r: { checks: { id: string; status: string; detail: string; fix?: string; commands?: string[] }[] }, id: string) => r.checks.find(c => c.id === id);
     let r = await ready();
     expect(r).toMatchObject({ target: true, source: true, workloads: 2, namespaces: ['app'], ready: true });
     expect(r.sourceAsOf).toBeTruthy(); expect(r.targetAsOf).toBeTruthy();
     // The class chosen for the group's volume is on the target; the Pods' security needs are named with the target's context.
     expect(by(r, 'storage-class')).toMatchObject({ status: 'pass' });
     expect(by(r, 'pod-security:app')).toMatchObject({ status: 'review' });
-    expect(by(r, 'pod-security:app')?.fix).toContain('kubectl --context lab-target label namespace app pod-security.kubernetes.io/enforce=baseline');
+    expect(by(r, 'pod-security:app')?.commands).toEqual(['kubectl --context lab-target label namespace app pod-security.kubernetes.io/enforce=baseline --overwrite']);
+    expect(by(r, 'pod-security:app')?.fix).not.toContain('kubectl');
     expect(by(r, 'cluster-access')).toMatchObject({ status: 'pass' });
     // Something the target lacks: an operator's API, and a right that reaches beyond the namespace.
     const more = { ...source, items: [...source.items.map(i => i.metadata.name === 'db' ? { ...i, metadata: { ...i.metadata, ownerReferences: [{ apiVersion: 'db.example.com/v1', kind: 'Database', name: 'main', controller: true }] } } : i),
@@ -652,13 +653,43 @@ describe('volume copies', () => {
     expect(r.ready).toBe(false);
     expect(r.summary.missing).toBe(2);
     expect(by(r, 'operator:db.example.com/v1/Database')).toMatchObject({ status: 'missing' });
-    expect(by(r, 'cluster-access')?.fix).toContain('kubectl --context lab-source get clusterrolebinding app-nodes clusterrole/node-reader -o yaml');
+    expect(by(r, 'cluster-access')?.commands).toEqual(['kubectl --context lab-source get clusterrolebinding app-nodes clusterrole/node-reader -o yaml']);
     // The chosen class is no longer on the target: seen as soon as its inventory is collected again.
     await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: { kind: 'List', items: [{ apiVersion: 'storage.k8s.io/v1', kind: 'StorageClass', metadata: { name: 'other' }, provisioner: 'csi.vsphere.vmware.com' }] } });
     r = await ready();
     expect(by(r, 'storage-class')).toMatchObject({ status: 'missing' });
     expect(by(r, 'storage-class')?.detail).toContain('app/uploads → vsan');
     expect((await call('GET', '/api/groups/nope/readiness')).statusCode).toBe(404);
+  });
+
+  it('gives a group its network plan: entry points, where they point, and the DNS records to change', async () => {
+    const pid = await project();
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop front', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] })).json().id;
+    const plan = async () => (await call('GET', `/api/groups/${gid}/network`)).json();
+    // Nothing reaches the group from outside yet.
+    let p = await plan();
+    expect(p).toMatchObject({ source: true, namespaces: ['app'], entries: [], records: [], targetSeenAt: null });
+    expect(p.warnings.map((w: { id: string }) => w.id)).toEqual(['outbound']);
+    const reached = { ...source, items: [...source.items,
+      { apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', metadata: { namespace: 'app', name: 'web', annotations: { 'nginx.ingress.kubernetes.io/rewrite-target': '/' } }, spec: { ingressClassName: 'nginx', rules: [{ host: 'shop.example.com' }], tls: [{ secretName: 'shop-tls', hosts: ['shop.example.com'] }] }, observedAddresses: ['10.20.0.8'] },
+      { apiVersion: 'v1', kind: 'Service', metadata: { namespace: 'app', name: 'api' }, spec: { type: 'LoadBalancer', loadBalancerIP: '10.20.0.50', selector: { app: 'web' }, ports: [{ port: 443 }] }, observedAddresses: ['10.20.0.50'] },
+      { apiVersion: 'v1', kind: 'Service', metadata: { namespace: 'elsewhere', name: 'x' }, spec: { type: 'LoadBalancer', ports: [{ port: 80 }] }, observedAddresses: ['10.9.9.9'] }] };
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: reached });
+    p = await plan();
+    expect(p.entries.map((e: { id: string }) => e.id)).toEqual(['app/Ingress/web', 'app/Service/api']);
+    expect(p.entries[0]).toMatchObject({ how: 'Ingress', hosts: ['shop.example.com'], class: 'nginx', source: ['10.20.0.8'], target: null, tls: ['shop-tls'] });
+    expect(p.records).toEqual([{ host: 'shop.example.com', now: ['10.20.0.8'], then: null, type: 'A', through: 'app/Ingress/web' }]);
+    expect(p.warnings.map((w: { id: string }) => w.id).sort()).toEqual(['annotations:app/web', 'fixed:app/api', 'nameless', 'outbound', 'tls']);
+    expect(p.summary).toEqual({ entries: 2, hosts: 1, outbound: 0, known: 0 });
+    expect(p.sourceAsOf).toBeTruthy();
+    // The same table for a change request.
+    const csv = await call('GET', `/api/groups/${gid}/network?format=csv`);
+    expect(csv.statusCode).toBe(200);
+    expect(csv.headers['content-type']).toContain('text/csv');
+    expect(csv.headers['content-disposition']).toBe('attachment; filename="network-plan-shop-front.csv"');
+    expect(csv.body.split('\r\n')).toEqual(['"Host name","Record type","Points to now","Will point to","Entry point"', '"shop.example.com","A","10.20.0.8","known after the target check","app/Ingress/web"', '"(no host name)","","10.20.0.50","known after the target check","app/Service/api"', '']);
+    expect((await call('GET', `/api/groups/${gid}/network?format=xml`)).statusCode).toBe(400);
+    expect((await call('GET', '/api/groups/nope/network')).statusCode).toBe(404);
   });
 
   it('rehearses a group in side namespaces on the synced data, and holds the cutover until the rehearsal is ended', async () => {

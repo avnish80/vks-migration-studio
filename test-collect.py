@@ -20,6 +20,8 @@ FAKE=textwrap.dedent('''\
     if kind.startswith('routes.route'):out([{'apiVersion':'route.openshift.io/v1','kind':'Route','metadata':{'name':'web','namespace':'app'},'spec':{'host':'web.example.com','to':{'name':'web'},'tls':{'termination':'edge','key':'ROUTE_PRIVATE_KEY','certificate':'ROUTE_CERT','caCertificate':'ROUTE_CA','destinationCACertificate':'ROUTE_DEST_CA'}}}])
     if kind.startswith('buildconfigs.build'):out([{'apiVersion':'build.openshift.io/v1','kind':'BuildConfig','metadata':{'name':'web','namespace':'app'},'spec':{'triggers':[{'type':'GitHub','github':{'secret':'BC_HOOK_SECRET'}},{'type':'Generic','generic':{'secret':'BC_GENERIC_SECRET','allowEnv':True}}],'source':{'dockerfile':'FROM x\\nENV TOKEN=BC_DOCKERFILE_TOKEN','git':{'uri':'https://builder:BC_GIT_PASSWORD@git.example.com/acme/web.git','httpsProxy':'http://u:BC_PROXY_PW@proxy:3128'}},'strategy':{'type':'Docker','dockerStrategy':{'env':[{'name':'T','value':'BC_ENV_VALUE'}]}},'output':{'to':{'kind':'ImageStreamTag','name':'web:latest'}}}}])
     if kind=='deployments':out([{'apiVersion':'apps/v1','kind':'Deployment','metadata':{'name':'web','namespace':'app'},'spec':{'selector':{'matchExpressions':[{'key':'tier','operator':'In','values':['web']}]},'template':{'spec':{'containers':[{'name':'web','image':'nginx','env':[{'name':'PW','value':'ENV_PW'}]}]}}}}])
+    if kind=='services':out([{'apiVersion':'v1','kind':'Service','metadata':{'name':'web','namespace':'app'},'spec':{'type':'LoadBalancer','ports':[{'port':443}]},'status':{'loadBalancer':{'ingress':[{'ip':'10.20.0.7'},{'hostname':'lb.example.com'},{'ip':'bad address; rm'}]},'conditions':[{'message':'SVC_STATUS_MESSAGE'}]}},{'apiVersion':'v1','kind':'Service','metadata':{'name':'db','namespace':'app'},'spec':{'type':'ClusterIP'},'status':{'loadBalancer':{'ingress':[{'ip':'10.9.9.9'}]}}}])
+    if kind=='ingresses':out([{'apiVersion':'networking.k8s.io/v1','kind':'Ingress','metadata':{'name':'web','namespace':'app'},'spec':{'rules':[{'host':'web.example.com'}]},'status':{'loadBalancer':{'ingress':[{'ip':'10.20.0.8'}]}}},{'apiVersion':'networking.k8s.io/v1','kind':'Ingress','metadata':{'name':'new','namespace':'app'},'spec':{},'status':{'loadBalancer':{}}}])
     out([])
 ''')
 class Collector(unittest.TestCase):
@@ -46,7 +48,14 @@ class Collector(unittest.TestCase):
         self.assertEqual(by['BuildConfig']['spec']['source']['git'],{'uri':'https://git.example.com/acme/web.git'})
         self.assertEqual(by['BuildConfig']['spec']['triggers'],[{'type':'GitHub','github':{}},{'type':'Generic','generic':{'allowEnv':True}}])
         self.assertEqual(by['BuildConfig']['spec']['output']['to']['name'],'web:latest')
-        self.assertEqual(inv['collection']['collectorVersion'],'0.5.0')
+        self.assertEqual(inv['collection']['collectorVersion'],'0.6.0')
+    def test_only_the_addresses_of_entry_points_survive_from_status(self):
+        raw,inv=self.run_collector();by={(i['kind'],i['metadata']['name']):i for i in inv['items']}
+        self.assertEqual(by[('Service','web')]['observedAddresses'],['10.20.0.7','lb.example.com'],'what is not an address is dropped')
+        self.assertNotIn('observedAddresses',by[('Service','db')],'only a LoadBalancer Service is reached from outside')
+        self.assertEqual(by[('Ingress','web')]['observedAddresses'],['10.20.0.8'])
+        self.assertEqual(by[('Ingress','new')]['observedAddresses'],[],'no address yet is known, not unknown')
+        self.assertNotIn('status',by[('Service','web')]);self.assertNotIn('SVC_STATUS_MESSAGE',raw);self.assertNotIn('10.9.9.9',raw)
 class Browser(unittest.TestCase):
     def test_engine_applies_the_same_redaction(self):
         script='''const E=require('./dist/engine.js');const inv=E.normalize({items:[

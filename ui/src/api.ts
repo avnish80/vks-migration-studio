@@ -139,7 +139,10 @@ export interface SourceProfile {
 }
 
 /** Whether the target has what a group needs, from the two inventories. */
-export interface ReadinessCheck { id: string; area: 'Platform' | 'Storage' | 'Network' | 'Security'; title: string; status: 'pass' | 'missing' | 'review' | 'note'; detail: string; fix?: string }
+export interface ReadinessCheck { id: string; area: 'Platform' | 'Storage' | 'Network' | 'Security'; title: string; status: 'pass' | 'missing' | 'review' | 'note'; detail: string; /** What to do, in words. */ fix?: string; /** Commands the operator may run; nothing else is shown as one. */ commands?: string[] }
+export interface NetworkEntry { id: string; namespace: string; kind: string; name: string; how: string; hosts: string[]; ports: number[]; tls: string[]; class: string | null; source: string[]; target: string[] | null; notes: string[] }
+export interface NetworkRecord { host: string; now: string[]; then: string[] | null; type: 'A' | 'CNAME'; through: string }
+export interface GroupNetworkView { source: boolean; sourceAsOf: string | null; targetSeenAt: string | null; namespaces: string[]; observed: boolean; entries: NetworkEntry[]; records: NetworkRecord[]; outbound: { namespace: string; name: string; how: string; to: string }[]; warnings: { id: string; title: string; detail: string }[]; summary: { entries: number; hosts: number; outbound: number; known: number } }
 export interface GroupReadinessView { source: boolean; target: boolean; namespaces: string[]; workloads: number; checks: ReadinessCheck[]; summary: { pass: number; missing: number; review: number; note: number }; ready: boolean; sourceAsOf: string | null; targetAsOf: string | null }
 /** A rehearsal of the group's cutover in side namespaces on the target. Open until its state is Ended. */
 export interface GroupRehearsalView {

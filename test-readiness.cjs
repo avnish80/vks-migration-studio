@@ -46,9 +46,23 @@ assert.strictEqual(by(r,'operators').status,'pass');
 const proxy={apiVersion:'projectcontour.io/v1',kind:'HTTPProxy',metadata:meta('shop','web'),spec:{}};
 const scaled={apiVersion:'keda.sh/v1alpha1',kind:'ScaledObject',metadata:meta('shop','web'),spec:{}};
 r=R.check(inv([...base,proxy,scaled,{...proxy,metadata:meta('other','x')}]),inv(target),members);
-c=by(r,'api:projectcontour.io/v1/HTTPProxy');assert.deepStrictEqual([c.status,c.area],['missing','Network']);assert.match(c.detail,/1 HTTPProxy object in/);
-assert.deepStrictEqual([by(r,'api:keda.sh/v1alpha1/ScaledObject').status,by(r,'api:keda.sh/v1alpha1/ScaledObject').area],['missing','Platform']);
-assert.strictEqual(by(R.check(inv([...base,proxy]),inv([...target,crd('projectcontour.io','HTTPProxy')]),members),'api:projectcontour.io/v1/HTTPProxy').status,'pass');
+c=by(r,'api:Contour');assert.deepStrictEqual([c.status,c.area,c.title],['missing','Network','Contour']);assert.match(c.detail,/^1 HTTPProxy in the group's namespaces, and the target does not serve projectcontour\.io\/v1\. It would be skipped/);
+assert.match(c.fix,/^Install Contour on the target before the cutover, or plan how these routes/);assert.strictEqual(c.commands,undefined,'advice is not a command');
+assert.deepStrictEqual([by(r,'api:KEDA').status,by(r,'api:KEDA').area],['missing','Platform']);
+assert.strictEqual(by(R.check(inv([...base,proxy]),inv([...target,crd('projectcontour.io','HTTPProxy')]),members),'api:Contour').status,'pass');
+// One line per product, however many of its kinds the group has.
+const vs={apiVersion:'networking.istio.io/v1',kind:'VirtualService',metadata:meta('shop','web'),spec:{}},igw={apiVersion:'networking.istio.io/v1',kind:'Gateway',metadata:meta('shop','gw'),spec:{}},pa={apiVersion:'security.istio.io/v1',kind:'PeerAuthentication',metadata:meta('shop','mtls'),spec:{}};
+r=R.check(inv([...base,vs,{...vs,metadata:meta('shop','api')},igw,pa]),inv(target),members);
+assert.strictEqual(r.checks.filter(x=>x.id.startsWith('api:')).length,1);c=by(r,'api:Istio');
+assert.deepStrictEqual([c.status,c.area,c.title],['missing','Network','Istio']);assert.match(c.detail,/^1 Gateway, 1 PeerAuthentication, 2 VirtualServices in the group's namespaces, and the target does not serve networking\.istio\.io\/v1, security\.istio\.io\/v1\. They would be skipped/);
+// Some of a product's kinds served, some not: it says which are not.
+c=by(R.check(inv([...base,vs,pa]),inv(target,['networking.istio.io/v1']),members),'api:Istio');assert.strictEqual(c.status,'missing');assert.match(c.detail,/does not serve security\.istio\.io\/v1 \(PeerAuthentication\)/);
+c=by(R.check(inv([...base,vs,pa]),inv(target,['networking.istio.io/v1','security.istio.io/v1']),members),'api:Istio');assert.strictEqual(c.status,'pass');assert.match(c.detail,/That Istio itself runs there is not visible/);
+// Argo's products share one API group; a group nobody names is called by its group.
+const argo=(kind,name)=>({apiVersion:'argoproj.io/v1alpha1',kind,metadata:meta('shop',name),spec:{}});
+r=R.check(inv([...base,argo('Application','a'),argo('Rollout','r'),{apiVersion:'acme.example/v1',kind:'Widget',metadata:meta('shop','w'),spec:{}}]),inv(target),members);
+assert.deepStrictEqual(r.checks.filter(x=>x.id.startsWith('api:')).map(x=>x.title),['acme.example objects','Argo CD','Argo Rollouts']);
+assert.match(by(r,'api:acme.example').fix,/^Install what provides Widget on the target/);
 
 // ---- where Pods may run
 r=R.check(inv([ns('shop'),workload('Deployment','shop','web',{nodeSelector:{pool:'gpu'}})]),inv(target),members);
@@ -80,7 +94,7 @@ assert.strictEqual(by(R.check(inv([...base,ing('a')]),inv([...target,ic('contour
 assert.strictEqual(by(R.check(inv([...base,ing('a')]),inv([...target,ic('contour',true)]),members),'ingress-class').status,'pass');
 const gw={apiVersion:'gateway.networking.k8s.io/v1',kind:'Gateway',metadata:meta('shop','gw'),spec:{gatewayClassName:'istio'}};
 r=R.check(inv([...base,gw]),inv(target,['gateway.networking.k8s.io/v1']),members);
-assert.strictEqual(by(r,'gateway-class').status,'missing');assert.strictEqual(by(r,'api:gateway.networking.k8s.io/v1/Gateway').status,'pass');
+assert.strictEqual(by(r,'gateway-class').status,'missing');assert.strictEqual(by(r,'api:Gateway API').status,'pass');assert.match(by(r,'gateway-class').detail,/^1 Gateway asks for a class/);
 assert.match(by(r,'addresses').detail,/1 Gateway will have new addresses/);
 r=R.check(inv([...base,{apiVersion:'v1',kind:'Service',metadata:meta('shop','web'),spec:{type:'LoadBalancer'}}]),inv(target),members);
 assert.deepStrictEqual([by(r,'addresses').status,/allow-lists/.test(by(r,'addresses').detail)],['note',true]);
@@ -94,7 +108,7 @@ const src=[ns('shop'),sa,crb('web-reads-nodes','node-reader',subj),cr('node-read
 r=R.check(inv(src),inv(target),members,{sourceContext:'src',targetContext:'tgt'});
 c=by(r,'cluster-access');assert.strictEqual(c.status,'missing');
 assert.match(c.detail,/web-reads-nodes → ClusterRole node-reader \(the role is missing too\)/);assert.doesNotMatch(c.detail,/other/);
-assert.match(c.fix,/kubectl --context src get clusterrolebinding web-reads-nodes clusterrole\/node-reader -o yaml/);
+assert.deepStrictEqual(c.commands,['kubectl --context src get clusterrolebinding web-reads-nodes clusterrole/node-reader -o yaml']);assert.doesNotMatch(c.fix,/kubectl/);
 // The role alone is not enough; the same binding to the same role is.
 assert.strictEqual(by(R.check(inv(src),inv([...target,cr('node-reader')]),members),'cluster-access').status,'missing');
 assert.strictEqual(by(R.check(inv(src),inv([...target,cr('node-reader'),crb('web-reads-nodes','view',subj)]),members),'cluster-access').status,'missing');
@@ -121,7 +135,7 @@ const ps=(s,t)=>by(R.check(inv(s),inv(t),members,{targetContext:'tgt'}),'pod-sec
 // The target namespace exists: its label decides.
 assert.strictEqual(ps([ns('shop'),...root],[...target,ns('shop',{'pod-security.kubernetes.io/enforce':'baseline'})]).status,'pass');
 c=ps([ns('shop'),...agent],[...target,ns('shop',{'pod-security.kubernetes.io/enforce':'baseline'})]);
-assert.strictEqual(c.status,'missing');assert.match(c.detail,/need the privileged level \(shop\/Deployment\/web uses the host network\)/);assert.match(c.fix,/kubectl --context tgt label namespace shop pod-security\.kubernetes\.io\/enforce=privileged --overwrite/);
+assert.strictEqual(c.status,'missing');assert.match(c.detail,/need the privileged level \(shop\/Deployment\/web uses the host network\)/);assert.deepStrictEqual(c.commands,['kubectl --context tgt label namespace shop pod-security.kubernetes.io/enforce=privileged --overwrite']);assert.match(c.fix,/^Relabel the namespace on the target, or make the workload meet baseline\.$/);
 c=ps([ns('shop'),...root],[...target,ns('shop')]);assert.strictEqual(c.status,'review');assert.match(c.detail,/on VKS that is restricted/);
 // It does not exist yet: the source's label comes with it, or nothing does.
 assert.strictEqual(ps([ns('shop',{'pod-security.kubernetes.io/enforce':'privileged'}),...root],target).status,'pass');
@@ -135,7 +149,7 @@ r=R.check(inv([...base,np('deny'),np('allow-web')]),inv(target),members);
 assert.strictEqual(by(r,'network-policy').status,'pass');assert.match(by(r,'network-policy').detail,/2 NetworkPolicies travel/);
 r=R.check(inv([...base,calico('shop','deny')]),inv(target),members);
 c=by(r,'network-policy');assert.strictEqual(c.status,'missing');assert.match(c.detail,/written for Calico/);assert.match(c.detail,/no network isolation at all/);
-assert.strictEqual(by(r,'api:crd.projectcalico.org/v1/NetworkPolicy'),undefined,'a policy is reported once, as a matter of security');
+assert.strictEqual(r.checks.some(x=>x.id.startsWith('api:')),false,'a policy is reported once, as a matter of security');
 assert.match(by(R.check(inv([...base,calico('shop','deny'),np('x')]),inv(target),members),'network-policy').detail,/only the 1 standard NetworkPolicy would arrive/);
 assert.strictEqual(by(R.check(inv([...base,calico('shop','deny')]),inv(target,['crd.projectcalico.org/v1']),members),'network-policy').status,'pass');
 r=R.check(inv([...base,calico(null,'default-deny'),calico('other','x')]),inv(target),members);
@@ -163,3 +177,11 @@ assert(r.checks.every(x=>['Platform','Storage','Network','Security'].includes(x.
 r=R.check(inv([ns('shop'),workload('Deployment','shop','web',{containers:[{name:'c',image:'a:1'}]})]),inv(target),members);
 assert.deepStrictEqual([r.ready,r.summary.missing,r.summary.review>0],[true,0,true]);
 console.log('readiness ok');
+// ---- every suggested command is a command, and no advice is dressed as one
+r=R.check(inv([ns('shop'),workload('Deployment','shop','web',{hostNetwork:true,priorityClassName:'high',containers:[{name:'c',image:'a:1',resources:{limits:{'nvidia.com/gpu':1}}}]})]),inv([...target,ns('shop')]),members,{targetContext:'tgt'});
+for(const x of r.checks){for(const cmd of x.commands||[])assert.match(cmd,/^kubectl --context tgt /);assert.doesNotMatch(x.fix||'',/kubectl/);assert.doesNotMatch(x.detail,/kubectl/);}
+assert.deepStrictEqual(by(r,'extended-resources').commands,['kubectl --context tgt describe nodes']);
+assert.deepStrictEqual(by(r,'classes').commands,['kubectl --context tgt get priorityclass,runtimeclass']);
+// ---- one of something takes a singular verb
+const one=by(R.check(inv([...base,{apiVersion:'networking.k8s.io/v1',kind:'Ingress',metadata:meta('shop','a'),spec:{rules:[{host:'a.example.com'}]}}]),inv(target),members),'ingress-class');
+assert.match(one.detail,/^1 Ingress names no class/);

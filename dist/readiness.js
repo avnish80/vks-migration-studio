@@ -23,6 +23,13 @@ const RESTRICTED_VOLUMES=['configMap','csi','downwardAPI','emptyDir','ephemeral'
 // Network policy kinds that only one network plug-in understands, by API group.
 const VENDOR_POLICY={'crd.projectcalico.org':'Calico','projectcalico.org':'Calico','cilium.io':'Cilium','k8s.ovn.org':'OVN-Kubernetes','crd.antrea.io':'Antrea','policy.networking.k8s.io':'Admin network policy'};
 const ROUTE_GROUPS=['projectcontour.io','gateway.networking.k8s.io','networking.istio.io','traefik.io','traefik.containo.us','route.openshift.io'];
+// The product behind an API group, so that its kinds are one line and carry a name people know.
+const PRODUCTS=[[/(^|\.)istio\.io$/,'Istio'],[/^projectcontour\.io$/,'Contour'],[/^gateway\.networking\.k8s\.io$/,'Gateway API'],[/(^|\.)keda\.sh$/,'KEDA'],[/\.toolkit\.fluxcd\.io$/,'Flux'],[/(^|\.)external-secrets\.io$/,'External Secrets Operator'],[/(^|\.)cert-manager\.io$/,'cert-manager'],[/^monitoring\.coreos\.com$/,'Prometheus Operator'],[/^traefik\.(io|containo\.us)$/,'Traefik'],[/\.openshift\.io$/,'OpenShift'],[/^velero\.io$/,'Velero'],[/^snapshot\.storage\.k8s\.io$/,'Volume snapshots'],[/^autoscaling\.k8s\.io$/,'Vertical Pod Autoscaler'],[/(^|\.)kyverno\.io$/,'Kyverno'],[/(^|\.)gatekeeper\.sh$/,'Gatekeeper'],[/^k8s\.cni\.cncf\.io$/,'Multus'],[/^(postgresql\.)?cnpg\.io$/,'CloudNativePG'],[/^kafka\.strimzi\.io$/,'Strimzi']];
+const ARGO={Application:'Argo CD',ApplicationSet:'Argo CD',AppProject:'Argo CD',Rollout:'Argo Rollouts',AnalysisTemplate:'Argo Rollouts',AnalysisRun:'Argo Rollouts',Experiment:'Argo Rollouts'};
+function product(group,kind){
+ if(group==='argoproj.io')return ARGO[kind]||'Argo Workflows';
+ const hit=PRODUCTS.find(([re])=>re.test(group||''));return hit?hit[1]:null;
+}
 const BUILT_IN=/^(v1|apps\/|batch\/|autoscaling\/|policy\/|networking\.k8s\.io\/|rbac\.authorization\.k8s\.io\/|storage\.k8s\.io\/|apiextensions\.k8s\.io\/|admissionregistration\.k8s\.io\/|scheduling\.k8s\.io\/|node\.k8s\.io\/|coordination\.k8s\.io\/|discovery\.k8s\.io\/|certificates\.k8s\.io\/|events\.k8s\.io\/)/;
 
 const nsOf=r=>r.metadata?.namespace||'default';
@@ -69,7 +76,7 @@ function check(sourceRaw,targetRaw,members,options={}){
  if(!targetRaw)return {target:false,namespaces,workloads:workloads.length,checks:[],summary:{pass:0,missing:0,review:0,note:0},ready:false};
  const target=E.normalize(targetRaw).items,checks=[];
  const S=options.sourceContext||'<source-context>',T=options.targetContext||'<target-context>';
- const add=(area,id,title,status,detail,fix)=>checks.push({id,area,title,status,detail,...(fix?{fix}:{})});
+ const add=(area,id,title,status,detail,fix,commands)=>checks.push({id,area,title,status,detail,...(fix?{fix}:{}),...(commands&&commands.length?{commands}:{})});
  const names=(items,kind)=>new Set(items.filter(r=>r.kind===kind).map(r=>r.metadata.name));
  const inNs=r=>namespaces.includes(nsOf(r))&&r.metadata?.namespace;
  const served=new Set(Array.isArray(targetRaw.collection?.apiVersions)?targetRaw.collection.apiVersions:[]);
@@ -100,10 +107,18 @@ function check(sourceRaw,targetRaw,members,options={}){
  for(const r of source){
   if(!inNs(r)||BUILT_IN.test(r.apiVersion||'')||WORKLOADS.includes(r.kind))continue;
   const g=groupOf(r.apiVersion);if(VENDOR_POLICY[g])continue;
-  const k=r.apiVersion+' '+r.kind;if(!custom.has(k))custom.set(k,{api:r.apiVersion,kind:r.kind,group:g,n:0});custom.get(k).n++;
+  const name=product(g,r.kind),key=name||g;
+  if(!custom.has(key))custom.set(key,{name,key,kinds:new Map(),network:false});
+  const c=custom.get(key),k=r.apiVersion+' '+r.kind;c.network=c.network||ROUTE_GROUPS.includes(g);
+  if(!c.kinds.has(k))c.kinds.set(k,{api:r.apiVersion,kind:r.kind,n:0});c.kinds.get(k).n++;
  }
- for(const c of custom.values()){const ok=has(c.api,c.kind),area=ROUTE_GROUPS.includes(c.group)?'Network':'Platform';
-  add(area,'api:'+c.api+'/'+c.kind,c.kind+' objects',ok?'pass':'missing',ok?plural(c.n,c.kind+' object')+' in the group\'s namespaces; the target serves '+c.api+'.':plural(c.n,c.kind+' object')+' in the group\'s namespaces, and the target does not serve '+c.api+'. They would be skipped when the group is brought up.',ok?null:'Install what provides '+c.kind+' on the target'+(area==='Network'?', or plan how these routes are written for the target\'s ingress':'')+'.');
+ for(const c of [...custom.values()].sort((a,b)=>a.key.localeCompare(b.key))){
+  const kinds=[...c.kinds.values()].sort((a,b)=>a.kind.localeCompare(b.kind)),lost=kinds.filter(k=>!has(k.api,k.kind)),area=c.network?'Network':'Platform';
+  const pk=k=>k.n===1?'1 '+k.kind:/[sxy]$/.test(k.kind)?k.n+' '+k.kind+' objects':k.n+' '+k.kind+'s',what=list(kinds.map(pk),6),apis=list([...new Set(lost.map(k=>k.api))].sort(),3),total=kinds.reduce((n,k)=>n+k.n,0);
+  const part=lost.length<kinds.length?' ('+list(lost.map(k=>k.kind),6)+')':'';
+  add(area,'api:'+c.key,c.name||c.key+' objects',lost.length?'missing':'pass',
+   lost.length?what+' in the group\'s namespaces, and the target does not serve '+apis+part+'. '+(total===1&&!part?'It':'They')+' would be skipped when the group is brought up.':what+' in the group\'s namespaces; the target serves '+(kinds.length===1?kinds[0].api:'every one of these kinds')+'.'+(c.name?' That '+c.name+' itself runs there is not visible in an inventory.':''),
+   lost.length?'Install '+(c.name||'what provides '+list(lost.map(k=>k.kind),6))+' on the target before the cutover'+(area==='Network'?', or plan how these routes are written for what the target has':'')+'. The Studio installs nothing.':null);
  }
 
  // Where the Pods may run.
@@ -117,9 +132,9 @@ function check(sourceRaw,targetRaw,members,options={}){
  if(unplaced.length)add('Platform','node-selector','Nodes the Pods ask for','missing','No node on the target has the labels these workloads select: '+list(unplaced,3)+'. Their Pods would stay Pending.','Label a node pool on the target accordingly, or change the selector for the target.');
  else if(pods.some(x=>x.p.nodeSelector&&Object.keys(x.p.nodeSelector).length))add('Platform','node-selector','Nodes the Pods ask for','pass','Every node selector of the group matches at least one node on the target.');
  if(affine.length)add('Platform','node-affinity','Node affinity','review',plural(affine.length,'workload')+' may only run on certain nodes ('+list(affine,3)+'). The Studio does not evaluate affinity rules: confirm that such nodes exist on the target.');
- if(extended.size)add('Platform','extended-resources','Special hardware','review','Pods ask for '+list([...extended].sort())+'. An inventory does not show what the target\'s nodes offer: confirm it, for example with kubectl --context '+T+' describe nodes.');
+ if(extended.size)add('Platform','extended-resources','Special hardware','review','Pods ask for '+list([...extended].sort())+'. An inventory does not show what the target\'s nodes offer: confirm it.',null,['kubectl --context '+T+' describe nodes']);
  const classes=new Set(pods.map(x=>x.p.priorityClassName).filter(n=>n&&!String(n).startsWith('system-'))),runtimes=new Set(pods.map(x=>x.p.runtimeClassName).filter(Boolean));
- if(classes.size||runtimes.size)add('Platform','classes','Priority and runtime classes','review',[classes.size?'PriorityClass '+list([...classes].sort()):'',runtimes.size?'RuntimeClass '+list([...runtimes].sort()):''].filter(Boolean).join('; ')+'. These are not in the inventory: a Pod that names a class the target lacks is rejected.','kubectl --context '+T+' get priorityclass,runtimeclass');
+ if(classes.size||runtimes.size)add('Platform','classes','Priority and runtime classes','review',[classes.size?'PriorityClass '+list([...classes].sort()):'',runtimes.size?'RuntimeClass '+list([...runtimes].sort()):''].filter(Boolean).join('; ')+'. These are not in the inventory: a Pod that names a class the target lacks is rejected.','Check that the target has them.',['kubectl --context '+T+' get priorityclass,runtimeclass']);
  const images=pods.flatMap(x=>[...(x.p.containers||[]),...(x.p.initContainers||[])].map(c=>c.image)).filter(Boolean),registries=[...new Set(images.map(registry))].sort();
  const pulls=[...new Set(pods.flatMap(x=>(x.p.imagePullSecrets||[]).map(s=>nsOf(x.r)+'/'+s.name)))].sort();
  if(registries.length)add('Platform','images','Image registries','note','Images come from '+list(registries,6)+'. The target\'s nodes must reach '+(registries.length===1?'it':'them')+'.'+(pulls.length?' Pull secrets used: '+list(pulls)+'. They arrive when the Studio brings the group up with Velero; with GitOps or your own deployment you create them. The Studio does not read Secrets, so it cannot check them.':''));
@@ -140,13 +155,13 @@ function check(sourceRaw,targetRaw,members,options={}){
   const cls=r=>r.spec?.ingressClassName||r.metadata?.annotations?.['kubernetes.io/ingress.class']||'';
   const lost=ingresses.filter(r=>cls(r)&&!ingressClasses.has(cls(r))),bare=ingresses.filter(r=>!cls(r));
   const defaults=target.filter(r=>r.kind==='IngressClass'&&r.metadata?.annotations?.['ingressclass.kubernetes.io/is-default-class']==='true');
-  if(lost.length)add('Network','ingress-class','Ingress classes','missing',plural(lost.length,'Ingress','Ingresses')+' ask for a class the target does not have: '+list([...new Set(lost.map(r=>nsOf(r)+'/'+r.metadata.name+' → '+cls(r)))],3)+'. No controller on the target would serve them.','The target has: '+(list([...ingressClasses].sort(),6)||'no IngressClass')+'. Install that controller, or rewrite the Ingresses for one the target has.');
-  else if(bare.length&&!defaults.length)add('Network','ingress-class','Ingress classes','review',plural(bare.length,'Ingress','Ingresses')+' name no class and the target has no default IngressClass: '+list(bare.map(r=>nsOf(r)+'/'+r.metadata.name),3)+'.');
+  if(lost.length)add('Network','ingress-class','Ingress classes','missing',plural(lost.length,'Ingress','Ingresses')+(lost.length===1?' asks':' ask')+' for a class the target does not have: '+list([...new Set(lost.map(r=>nsOf(r)+'/'+r.metadata.name+' → '+cls(r)))],3)+'. No controller on the target would serve them.','The target has: '+(list([...ingressClasses].sort(),6)||'no IngressClass')+'. Install that controller, or rewrite the Ingresses for one the target has.');
+  else if(bare.length&&!defaults.length)add('Network','ingress-class','Ingress classes','review',plural(bare.length,'Ingress','Ingresses')+(bare.length===1?' names':' name')+' no class and the target has no default IngressClass: '+list(bare.map(r=>nsOf(r)+'/'+r.metadata.name),3)+'.');
   else add('Network','ingress-class','Ingress classes','pass',plural(ingresses.length,'Ingress','Ingresses')+'; every class asked for is on the target.');
  }
  const gatewayClasses=names(target,'GatewayClass'),gateways=source.filter(r=>r.kind==='Gateway'&&groupOf(r.apiVersion)==='gateway.networking.k8s.io'&&inNs(r));
  const lostGw=gateways.filter(r=>r.spec?.gatewayClassName&&!gatewayClasses.has(r.spec.gatewayClassName));
- if(lostGw.length)add('Network','gateway-class','Gateway classes','missing',plural(lostGw.length,'Gateway')+' ask for a class the target does not have: '+list(lostGw.map(r=>nsOf(r)+'/'+r.metadata.name+' → '+r.spec.gatewayClassName),3)+'.','The target has: '+(list([...gatewayClasses].sort(),6)||'no GatewayClass')+'.');
+ if(lostGw.length)add('Network','gateway-class','Gateway classes','missing',plural(lostGw.length,'Gateway')+(lostGw.length===1?' asks':' ask')+' for a class the target does not have: '+list(lostGw.map(r=>nsOf(r)+'/'+r.metadata.name+' → '+r.spec.gatewayClassName),3)+'.','The target has: '+(list([...gatewayClasses].sort(),6)||'no GatewayClass')+'.');
  const lbs=source.filter(r=>r.kind==='Service'&&inNs(r)&&r.spec?.type==='LoadBalancer');
  if(lbs.length||ingresses.length||gateways.length)add('Network','addresses','Addresses change','note',[lbs.length?plural(lbs.length,'LoadBalancer Service'):'',ingresses.length?plural(ingresses.length,'Ingress','Ingresses'):'',gateways.length?plural(gateways.length,'Gateway'):''].filter(Boolean).join(', ')+' will have new addresses on the target, and the group\'s outbound traffic will come from other addresses. DNS records, and allow-lists on firewalls and databases that name the source\'s addresses, are yours to change.');
 
@@ -164,7 +179,7 @@ function check(sourceRaw,targetRaw,members,options={}){
  }
  const local=source.filter(r=>r.kind==='RoleBinding'&&inNs(r)&&r.roleRef?.kind==='ClusterRole'&&!tRoles.has(r.roleRef.name));
  for(const b of local){lostWide.push('RoleBinding '+nsOf(b)+'/'+b.metadata.name+' uses ClusterRole '+b.roleRef.name+', which is missing');cmds.add('kubectl --context '+S+' get clusterrole '+b.roleRef.name+' -o yaml');}
- if(lostWide.length)add('Security','cluster-access','Cluster-wide access','missing','The group\'s service accounts have rights on the source that are not on the target: '+list(lostWide,3)+'. A cutover moves nothing cluster-scoped, so the application would be refused by the API where it is allowed today.','Review each on the source and create it on the target if it is still wanted: '+[...cmds].slice(0,3).join(' ; '));
+ if(lostWide.length)add('Security','cluster-access','Cluster-wide access','missing','The group\'s service accounts have rights on the source that are not on the target: '+list(lostWide,3)+'. A cutover moves nothing cluster-scoped, so the application would be refused by the API where it is allowed today.','Review each on the source and create it on the target if it is still wanted.',[...cmds].slice(0,5));
  else add('Security','cluster-access','Cluster-wide access','pass',wide.length?plural(wide.length,'ClusterRoleBinding')+' of the group\'s service accounts '+(wide.length===1?'is':'are')+' on the target with the same role.':'The group\'s service accounts hold no cluster-wide rights on the source.');
 
  // 2. Pod Security: whether the target namespace admits the Pods as they are.
@@ -178,10 +193,10 @@ function check(sourceRaw,targetRaw,members,options={}){
   if(!need)add('Security',id,title,'pass','Every Pod meets the restricted level, the strictest there is.');
   else if(targetNs.has(ns)){
    if(tl&&LEVELS.indexOf(tl)>=need)add('Security',id,title,'pass','The Pods need the '+LEVELS[need]+' level ('+why+'); the namespace on the target enforces '+tl+'.');
-   else if(tl)add('Security',id,title,'missing','The Pods need the '+LEVELS[need]+' level ('+why+'), and the namespace on the target enforces '+tl+': they would be rejected.',label+'   (or make the workload meet '+tl+')');
-   else add('Security',id,title,'review','The Pods need the '+LEVELS[need]+' level ('+why+'). The namespace on the target has no enforce label, so the cluster\'s default applies; on VKS that is restricted, which would reject them.',label);
+   else if(tl)add('Security',id,title,'missing','The Pods need the '+LEVELS[need]+' level ('+why+'), and the namespace on the target enforces '+tl+': they would be rejected.','Relabel the namespace on the target, or make the workload meet '+tl+'.',[label]);
+   else add('Security',id,title,'review','The Pods need the '+LEVELS[need]+' level ('+why+'). The namespace on the target has no enforce label, so the cluster\'s default applies; on VKS that is restricted, which would reject them.','Label the namespace on the target.',[label]);
   }else if(sl&&LEVELS.indexOf(sl)>=need)add('Security',id,title,'pass','The Pods need the '+LEVELS[need]+' level ('+why+'). The source namespace enforces '+sl+', and that label comes with the namespace when the Studio brings the group up. If you create the namespace yourself, give it the same label.');
-  else add('Security',id,title,'review','The Pods need the '+LEVELS[need]+' level ('+why+'), and the source namespace '+(sl?'enforces '+sl:'has no enforce label')+'. On the target the cluster\'s default applies unless the namespace is labelled; on VKS that is restricted, which would reject them.','When the namespace exists on the target: '+label);
+  else add('Security',id,title,'review','The Pods need the '+LEVELS[need]+' level ('+why+'), and the source namespace '+(sl?'enforces '+sl:'has no enforce label')+'. On the target the cluster\'s default applies unless the namespace is labelled; on VKS that is restricted, which would reject them.','Label the namespace once it exists on the target.',[label]);
  }
 
  // 3. Network policies: the standard ones travel; a plug-in's own do not.

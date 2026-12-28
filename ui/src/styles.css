@@ -307,4 +307,14 @@ ol.checklist .mono { overflow-wrap: anywhere; }
 .readiness-list > li { padding: 8px 0; border-bottom: 1px solid var(--border-soft); }
 .readiness-list > li.pass, .readiness-list > li.note { color: var(--muted); }
 .readiness-list p { margin: 4px 0 0; }
-.readiness-fix { overflow-wrap: anywhere; font-size: 12px; }
+.readiness-fix { overflow-wrap: anywhere; }
+.readiness-commands { margin: 6px 0 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Network plan */
+.network > summary { cursor: pointer; }
+.network h4 { margin: 16px 0 6px; }
+.network table { font-size: 13px; }
+.network td, .network th { vertical-align: top; overflow-wrap: anywhere; }
+.network .pending { color: var(--muted); font-style: italic; }
+.network-notes > li { padding: 8px 0; border-bottom: 1px solid var(--border-soft); }
+.network-notes p { margin: 4px 0 0; }
