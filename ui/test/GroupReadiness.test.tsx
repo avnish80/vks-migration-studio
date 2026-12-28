@@ -19,7 +19,7 @@ describe('ready for the target', () => {
       check({ id: 'operators' }),
       check({ id: 'op', title: 'Operator for ClickHouseInstallation', status: 'missing', detail: 'The target does not have ClickHouseInstallation.', fix: 'Install the operator that provides ClickHouseInstallation on the target.' }),
       check({ id: 'sc', area: 'Storage', title: 'StorageClass on the target', detail: 'Every volume\'s chosen class is on the target: vsan.' }),
-      check({ id: 'ps', area: 'Security', title: 'Pod Security in shop', status: 'review', detail: 'The Pods need the baseline level.', fix: 'kubectl --context tgt label namespace shop pod-security.kubernetes.io/enforce=baseline --overwrite' }),
+      check({ id: 'ps', area: 'Security', title: 'Pod Security in shop', status: 'review', detail: 'The Pods need the baseline level.', fix: 'Label the namespace on the target.', commands: ['kubectl --context tgt label namespace shop pod-security.kubernetes.io/enforce=baseline --overwrite'] }),
       check({ id: 'img', title: 'Image registries', status: 'note', detail: 'Images come from harbor.lab.example.' }),
     ]);
     mock();
@@ -33,6 +33,9 @@ describe('ready for the target', () => {
     expect([...platform.querySelectorAll('li strong')].map(e => e.textContent)).toEqual(['Operator for ClickHouseInstallation', 'Operators', 'Image registries']);
     expect(screen.getByText('Install the operator that provides ClickHouseInstallation on the target.')).toBeTruthy();
     expect(screen.getByRole('region', { name: 'Security' }).textContent).toContain('enforce=baseline');
+    // Only a command looks like one; advice is ordinary text.
+    expect([...document.querySelectorAll('.mono')].map(e => e.textContent)).toEqual(['kubectl --context tgt label namespace shop pod-security.kubernetes.io/enforce=baseline --overwrite']);
+    expect(screen.getByText(/What this group's 2 workloads need, from the source inventory/)).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Network' })).toBeNull();
     // Nothing here acts on a cluster: the only control compares again.
     expect(screen.getAllByRole('button').map(b => b.textContent)).toEqual(['compare again']);
@@ -41,10 +44,11 @@ describe('ready for the target', () => {
   });
 
   it('stays folded when nothing is missing', async () => {
-    answer = view([check({ id: 'operators' }), check({ id: 'ps', area: 'Security', title: 'Pod Security in shop', status: 'review', detail: 'd' })]);
+    answer = view([check({ id: 'operators' }), check({ id: 'ps', area: 'Security', title: 'Pod Security in shop', status: 'review', detail: 'd' })], { workloads: 1 });
     mock();
     render(<GroupReadiness groupId="g1" />);
     expect(await screen.findByText('nothing missing')).toBeTruthy();
+    expect(screen.getByText(/What this group's 1 workload needs, from the source inventory/)).toBeTruthy();
     expect((screen.getByLabelText('Ready for the target?') as HTMLDetailsElement).open).toBe(false);
   });
 

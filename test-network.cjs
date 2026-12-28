@@ -1,0 +1,87 @@
+const assert=require('assert');
+const N=require('./dist/network.js');
+const meta=(ns,name,extra={})=>({namespace:ns,name,...extra});
+const dep=(ns,name)=>({apiVersion:'apps/v1',kind:'Deployment',metadata:meta(ns,name),spec:{template:{spec:{containers:[{name:'c',image:'a:1'}]}}}});
+const svc=(ns,name,spec,extra={})=>({apiVersion:'v1',kind:'Service',metadata:meta(ns,name,extra.metadata),spec:{selector:{app:name},ports:[{port:443}],...spec},...(extra.seen?{observedAddresses:extra.seen}:{})});
+const ing=(ns,name,spec,ann,seen)=>({apiVersion:'networking.k8s.io/v1',kind:'Ingress',metadata:meta(ns,name,ann?{annotations:ann}:{}),spec,...(seen?{observedAddresses:seen}:{})});
+const inv=items=>({kind:'List',items});
+const members=['shop/Deployment/web'];
+const base=[dep('shop','web'),dep('other','x')];
+const W=(p,id)=>p.warnings.find(w=>w.id===id);
+const Entry=(p,id)=>p.entries.find(e=>e.id===id);
+
+// ---- a group nobody reaches from outside: no entry points, and the outbound note stays
+let p=N.plan(inv([...base,svc('shop','web',{})]),members);
+assert.deepStrictEqual([p.namespaces,p.entries,p.records,p.summary.entries],[['shop'],[],[],0]);
+assert.deepStrictEqual(p.warnings.map(w=>w.id),['outbound']);
+
+// ---- LoadBalancer Service: today's address from the inventory, the target's from the cutover's check
+const lb=svc('shop','web',{type:'LoadBalancer'},{seen:['10.20.0.7']});
+p=N.plan(inv([...base,lb,svc('other','x',{type:'LoadBalancer'},{seen:['10.9.9.9']})]),members);
+assert.deepStrictEqual(p.entries.map(e=>e.id),['shop/Service/web'],'only the group\'s namespaces');
+let e=Entry(p,'shop/Service/web');assert.deepStrictEqual([e.how,e.source,e.target,e.ports],['LoadBalancer',['10.20.0.7'],null,[443]]);
+assert.match(W(p,'nameless').detail,/^1 entry point has no host name in the inventory: shop\/Service\/web/);
+assert.strictEqual(p.observed,true);assert.strictEqual(W(p,'unobserved'),undefined);
+p=N.plan(inv([...base,lb]),members,{targetAddresses:[{namespace:'shop',kind:'Service',name:'web',addresses:['10.30.0.4']},{namespace:'shop',kind:'Ingress',name:'web',addresses:['1.1.1.1']}]});
+assert.deepStrictEqual(Entry(p,'shop/Service/web').target,['10.30.0.4']);assert.strictEqual(p.summary.known,1);
+// An inventory from an older collector has no addresses, and the plan says so instead of showing none.
+p=N.plan(inv([...base,svc('shop','web',{type:'LoadBalancer'})]),members);
+assert.strictEqual(p.observed,false);assert.match(W(p,'unobserved').detail,/Collect the source inventory again/);
+
+// ---- a fixed address is a clash waiting to happen
+p=N.plan(inv([...base,svc('shop','web',{type:'LoadBalancer',loadBalancerIP:'10.20.0.50',loadBalancerSourceRanges:['192.168.0.0/16']},{seen:['10.20.0.50']})]),members);
+assert.match(W(p,'fixed:shop/web').detail,/asks for 10\.20\.0\.50/);assert.match(W(p,'fixed:shop/web').detail,/While the source still holds it, the target cannot have it/);
+assert.deepStrictEqual(Entry(p,'shop/Service/web').notes,['asks for the address 10.20.0.50','only lets in 192.168.0.0/16']);
+p=N.plan(inv([...base,svc('shop','web',{type:'LoadBalancer'},{metadata:{annotations:{'metallb.universe.tf/loadBalancerIPs':'10.1.1.1, 10.1.1.2','unrelated/ips':'9.9.9.9'}}})]),members);
+assert.match(W(p,'fixed:shop/web').detail,/10\.1\.1\.1, 10\.1\.1\.2/);assert.doesNotMatch(W(p,'fixed:shop/web').detail,/9\.9\.9\.9/);
+
+// ---- NodePort: reached on the nodes
+p=N.plan(inv([...base,svc('shop','web',{type:'NodePort',ports:[{port:80,nodePort:30080}]})]),members);
+assert.deepStrictEqual([Entry(p,'shop/Service/web').how,Entry(p,'shop/Service/web').ports],['NodePort',[30080]]);assert.match(W(p,'nodeport:shop/web').detail,/port 30080/);
+
+// ---- Ingress: hosts become DNS records; controller-only annotations and issuers are called out
+const web=ing('shop','web',{ingressClassName:'nginx',rules:[{host:'shop.example.com'},{host:'api.example.com'}],tls:[{secretName:'shop-tls',hosts:['shop.example.com']}]},{'nginx.ingress.kubernetes.io/rewrite-target':'/','nginx.ingress.kubernetes.io/auth-url':'https://sso','cert-manager.io/cluster-issuer':'letsencrypt','note':'x'},['10.20.0.8']);
+p=N.plan(inv([...base,web]),members,{targetAddresses:[{namespace:'shop',kind:'Ingress',name:'web',addresses:['10.30.0.9']}]});
+e=Entry(p,'shop/Ingress/web');assert.deepStrictEqual([e.hosts,e.class,e.tls,e.ports],[['shop.example.com','api.example.com'],'nginx',['shop-tls'],[80,443]]);
+assert.deepStrictEqual(p.records,[{host:'api.example.com',now:['10.20.0.8'],then:['10.30.0.9'],type:'A',through:'shop/Ingress/web'},{host:'shop.example.com',now:['10.20.0.8'],then:['10.30.0.9'],type:'A',through:'shop/Ingress/web'}]);
+assert.match(W(p,'annotations:shop/web').detail,/^2 annotations on this Ingress are read only by NGINX/);
+assert.match(W(p,'issuer:shop/web').detail,/ClusterIssuer letsencrypt/);assert.match(W(p,'issuer:shop/web').detail,/cluster-scoped and not moved/);
+assert.match(W(p,'tls').detail,/1 Secret: shop\/shop-tls/);assert.match(W(p,'tls').detail,/The Studio reads no Secrets/);
+assert.strictEqual(W(p,'nameless'),undefined);
+// A load balancer known by name is a CNAME.
+p=N.plan(inv([...base,ing('shop','web',{rules:[{host:'shop.example.com'}]},null,['lb-1.elb.example.com'])]),members);
+assert.strictEqual(p.records[0].type,'CNAME');assert.strictEqual(p.records[0].then,null);
+p=N.plan(inv([...base,ing('shop','one',{rules:[{host:'a.example.com'}]},{'traefik.ingress.kubernetes.io/router.middlewares':'x'},[])]),members);
+assert.match(W(p,'annotations:shop/one').detail,/^1 annotation on this Ingress is read only by Traefik/);
+
+// ---- Contour, Gateway API and a mesh
+const proxy={apiVersion:'projectcontour.io/v1',kind:'HTTPProxy',metadata:meta('shop','web'),spec:{virtualhost:{fqdn:'shop.example.com',tls:{secretName:'shop-tls'}},routes:[]},observedAddresses:['10.20.0.8']};
+const child={apiVersion:'projectcontour.io/v1',kind:'HTTPProxy',metadata:meta('shop','child'),spec:{routes:[]}};
+p=N.plan(inv([...base,proxy,child,web]),members);
+assert.deepStrictEqual(p.entries.map(x=>x.id),['shop/HTTPProxy/web','shop/Ingress/web'],'an included proxy has no host of its own');
+assert.match(W(p,'shared:shop.example.com').detail,/served by 2 entry points/);assert.strictEqual(p.summary.hosts,2);
+const gw={apiVersion:'gateway.networking.k8s.io/v1',kind:'Gateway',metadata:meta('shop','gw'),spec:{gatewayClassName:'istio',listeners:[{port:443,hostname:'*.example.com',tls:{certificateRefs:[{name:'wild'}]}}]},observedAddresses:['10.20.0.9']};
+const route=(ns,name,parent,hosts)=>({apiVersion:'gateway.networking.k8s.io/v1',kind:'HTTPRoute',metadata:meta(ns,name),spec:{parentRefs:[parent],hostnames:hosts}});
+p=N.plan(inv([...base,gw,route('shop','r',{name:'gw'},['shop.example.com']),route('shop','far',{name:'shared',namespace:'infra'},['far.example.com'])]),members);
+e=Entry(p,'shop/Gateway/gw');assert.deepStrictEqual([e.hosts,e.class,e.source,e.tls],[['*.example.com','shop.example.com'],'istio',['10.20.0.9'],['wild']]);
+assert.match(Entry(p,'shop/HTTPRoute/far').notes[0],/attached to Gateway infra\/shared, which is not in this group's namespaces/);
+assert.deepStrictEqual(p.records.map(r=>[r.host,r.now]),[['*.example.com',['10.20.0.9']],['far.example.com',[]],['shop.example.com',['10.20.0.9']]]);
+const igw={apiVersion:'networking.istio.io/v1',kind:'Gateway',metadata:meta('shop','whoami'),spec:{selector:{istio:'ingressgateway'},servers:[{port:{number:80},hosts:['*']}]}};
+const vs={apiVersion:'networking.istio.io/v1',kind:'VirtualService',metadata:meta('shop','whoami'),spec:{hosts:['whoami.example.com'],gateways:['whoami']}};
+const inner={apiVersion:'networking.istio.io/v1',kind:'VirtualService',metadata:meta('shop','inner'),spec:{hosts:['db'],gateways:['mesh']}};
+p=N.plan(inv([...base,igw,vs,inner]),members);
+e=Entry(p,'shop/Gateway/whoami');assert.deepStrictEqual([e.how,e.hosts,e.ports,e.source],['Mesh gateway',['whoami.example.com'],[80],[]]);
+assert.match(e.notes[0],/istio=ingressgateway/);assert.strictEqual(p.entries.length,1,'a route inside the mesh is not an entry point');
+
+// ---- outbound: only what is written down as an object
+p=N.plan(inv([...base,svc('shop','pay',{type:'ExternalName',externalName:'pay.partner.example',selector:undefined}),{apiVersion:'v1',kind:'Service',metadata:meta('shop','legacy-db'),spec:{ports:[{port:5432}]}},{apiVersion:'v1',kind:'Service',metadata:meta('shop','headless'),spec:{clusterIP:'None',ports:[{port:1}]}},{apiVersion:'networking.istio.io/v1',kind:'ServiceEntry',metadata:meta('shop','ext'),spec:{hosts:['api.stripe.example']}}]),members);
+assert.deepStrictEqual(p.outbound.map(o=>[o.name,o.how,o.to]),[['ext','Mesh ServiceEntry','api.stripe.example'],['legacy-db','Service with endpoints set by hand','addresses in its Endpoints (not in the inventory)'],['pay','ExternalName Service','pay.partner.example']]);
+assert.match(W(p,'outbound').detail,/names 3 outside destinations/);assert.match(W(p,'outbound').detail,/not visible to the Studio/);
+
+// ---- the DNS plan as a table for a change request
+p=N.plan(inv([...base,web,lb]),members,{targetAddresses:[{namespace:'shop',kind:'Ingress',name:'web',addresses:['10.30.0.9']}]});
+assert.strictEqual(N.csv(p),['"Host name","Record type","Points to now","Will point to","Entry point"','"api.example.com","A","10.20.0.8","10.30.0.9","shop/Ingress/web"','"shop.example.com","A","10.20.0.8","10.30.0.9","shop/Ingress/web"','"(no host name)","","10.20.0.7","known after the target check","shop/Service/web"',''].join('\r\n'));
+// An imported inventory may hold anything: a cell that begins like a formula is made plain text.
+assert.match(N.csv(N.plan(inv([...base,ing('shop','x',{rules:[{host:'=cmd|x'}]})]),members)),/"'=cmd\|x"/);
+assert.match(N.csv(N.plan(inv([...base,ing('shop','x',{rules:[{host:'a"b.example.com'}]})]),members)),/"a""b\.example\.com"/);
+console.log('network ok');

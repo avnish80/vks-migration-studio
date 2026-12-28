@@ -51,6 +51,23 @@ def redact(item):
         if isinstance(git.get('uri'),str):git['uri']=re.sub(r'^([a-z+]+://)[^/@]*@',r'\1',git['uri'])
         for f in ['httpProxy','httpsProxy']:git.pop(f,None)
     return item
+# Where an entry point is reached today. The status of an object is otherwise dropped; of these
+# kinds only the addresses a load balancer or controller assigned are kept, for the network plan.
+ENTRY_KINDS={'Service','Ingress','HTTPProxy','Gateway'}
+def address(x):
+    return isinstance(x,str) and 0<len(x)<=253 and all(c.isalnum() or c in '.-:' for c in x)
+def observe(item):
+    if not isinstance(item,dict) or item.get('kind') not in ENTRY_KINDS:return item
+    if item.get('kind')=='Service' and (item.get('spec') or {}).get('type')!='LoadBalancer':return item
+    status=item.get('status') if isinstance(item.get('status'),dict) else {}
+    found=[]
+    lb=status.get('loadBalancer') if isinstance(status.get('loadBalancer'),dict) else {}
+    for i in lb.get('ingress') or []:
+        if isinstance(i,dict):found+=[i.get('ip'),i.get('hostname')]
+    for i in status.get('addresses') or []:
+        if isinstance(i,dict):found.append(i.get('value'))
+    item['observedAddresses']=sorted({x for x in found if address(x)})[:16]
+    return item
 def clean(v):
     if isinstance(v,list):return [clean(x) for x in v]
     if isinstance(v,dict):return {k:clean(x) for k,x in v.items() if k not in ['data','stringData','binaryData','value','status','managedFields','kubectl.kubernetes.io/last-applied-configuration']}
@@ -62,7 +79,7 @@ except Exception as e:version='unknown';errors.append({'resource':'version','rea
 resources=['namespaces','nodes','deployments','statefulsets','daemonsets','jobs','cronjobs','services','ingresses','ingressclasses','persistentvolumeclaims','persistentvolumes','storageclasses','serviceaccounts','roles','rolebindings','clusterroles','clusterrolebindings','networkpolicies','poddisruptionbudgets','horizontalpodautoscalers','customresourcedefinitions','validatingwebhookconfigurations','mutatingwebhookconfigurations','validatingadmissionpolicies','validatingadmissionpolicybindings']
 for name in resources:
     try:
-        items.extend(redact(x) for x in clean(query(['get',name,'--all-namespaces','-o','json']).get('items',[])));queried.append(name)
+        items.extend(redact(x) for x in clean([observe(i) for i in query(['get',name,'--all-namespaces','-o','json']).get('items',[])]));queried.append(name)
     except Exception as e:errors.append({'resource':name,'reason':str(e) if isinstance(e,RuntimeError) else 'Other'})
 # Known controller/policy types. API absence is recorded as coverage information. The OpenShift and
 # Amazon EKS kinds at the end are read for the source profile (dist/source-profile.js).
@@ -83,12 +100,12 @@ try:
     for name in optional:
         if name in available:
             try:
-                items.extend(redact(x) for x in clean(query(['get',name,'--all-namespaces','-o','json']).get('items',[])));queried.append(name)
+                items.extend(redact(x) for x in clean([observe(i) for i in query(['get',name,'--all-namespaces','-o','json']).get('items',[])]));queried.append(name)
             except Exception as e:errors.append({'resource':name,'reason':str(e) if isinstance(e,RuntimeError) else 'Other'})
 except Exception:errors.append({'resource':'api-resources','reason':'Other'})
 api_versions,problem=listing(['api-versions']);api_discovery=problem is None
 if problem:errors.append({'resource':'api-versions','reason':problem})
-result={'kind':'List','apiVersion':'v1','sourceVersion':version,'collection':{'complete':False,'collectorVersion':'0.5.0','queriedResources':queried,'apiVersions':api_versions,'apiDiscoveryComplete':api_discovery,'collectedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'errors':errors,'limitations':['Secrets and ConfigMaps are not queried. Inline env values, data, status and managedFields are omitted.','Not all custom resources are collected. Confirm unknown operators locally.','Annotations, pod commands/args and arbitrary custom fields may contain sensitive data. Inspect before import.','Runtime dependencies, target compatibility and enforcement are not tested.']},'items':items}
+result={'kind':'List','apiVersion':'v1','sourceVersion':version,'collection':{'complete':False,'collectorVersion':'0.6.0','queriedResources':queried,'apiVersions':api_versions,'apiDiscoveryComplete':api_discovery,'collectedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'errors':errors,'limitations':['Secrets and ConfigMaps are not queried. Inline env values, data, status and managedFields are omitted; of status only the addresses of LoadBalancer Services, Ingresses, HTTPProxies and Gateways are kept.','Not all custom resources are collected. Confirm unknown operators locally.','Annotations, pod commands/args and arbitrary custom fields may contain sensitive data. Inspect before import.','Runtime dependencies, target compatibility and enforcement are not tested.']},'items':items}
 fd=os.open(a.output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
 with os.fdopen(fd,'w') as f:json.dump(result,f,indent=2)
 print(f'Wrote {len(items)} resources to {a.output}; {len(errors)} query failures. Review file before import.')

@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.6.0-alpha.1` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.1`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.6.0-alpha.2` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.2`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.1
+  ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.2
 docker exec vks-studio cat /data/token
 ```
 
@@ -340,6 +340,29 @@ Security here means parity: the move must not leave the application less protect
 is not a vulnerability scan. The Studio reads no Secrets, so it cannot check pull secrets or keys;
 and it sees objects, not traffic, so it cannot know which outside systems an application calls.
 After you change something on the target, collect the target inventory again.
+
+Custom objects are reported one line per product (Istio, Contour, KEDA, Flux, Argo CD and so on),
+not one per kind. Advice is given in words; only real `kubectl` commands are shown as commands.
+
+### Network plan
+
+Every group's page also has a **Network plan**: how the group is reached from outside its cluster,
+and what has to follow it to the target. It is read from the source inventory, asks no cluster and
+no DNS server, and changes nothing. The Studio switches no traffic; this is the list for whoever does.
+
+| Part | What it shows |
+| --- | --- |
+| Entry points | LoadBalancer and NodePort Services, Ingresses, Contour HTTPProxies, Gateway API Gateways with their routes' host names, and Istio gateways with the hosts bound to them. For each: host names, class, ports, where it is reached today, and where on the target. |
+| DNS records to change | One line per host name: what it points to now and what it will point to. **Download as CSV** gives the same table for a change request. |
+| What the group reaches outside | Only what is written down as an object: ExternalName Services, Services with hand-set endpoints, Istio ServiceEntries. |
+| To keep in mind | Fixed load balancer addresses that the source still holds, node ports, annotations only one ingress controller reads, certificates issued by cert-manager, TLS Secrets, and the change of outbound addresses. |
+
+The target's addresses are not known before the group runs there: they appear after the cutover's
+**check the target** step, which is before you switch traffic. "Reached today at" needs a source
+inventory collected with collector 0.6.0 or later (the one in this release), which keeps the
+addresses of entry points from each object's status and nothing else of it. Collect the source
+inventory again after updating. "Points to now" is where the entry point is reached, not a lookup
+of the name: if a name goes through a proxy or CDN first, it is that system's origin you change.
 
 ### Rehearse a cutover (no downtime)
 

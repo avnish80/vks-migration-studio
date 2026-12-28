@@ -350,6 +350,33 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     } catch { return reply.code(422).send({ error: 'Unprocessable', message: 'An inventory could not be read for the comparison. Collect it again.' }); }
   });
 
+  /**
+   * The group's network plan: how it is reached from outside, where that points today, where it
+   * will point on the target (once the cutover's target check has seen the addresses), and the DNS
+   * records that follow. Read-only, from the source inventory; `?format=csv` is the DNS table.
+   */
+  app.get<{ Params: { gid: string }; Querystring: { format?: 'csv' } }>('/api/groups/:gid/network', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { format: { type: 'string', enum: ['csv'] } } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    const s = await db.selectFrom('snapshots').select(['blob_hash', 'stored_at']).where('project_id', '=', g.project_id).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+    if (!s) return request.query.format === 'csv' ? reply.code(409).send({ error: 'Conflict', message: 'There is no source inventory yet.' }) : { source: false, sourceAsOf: null, targetSeenAt: null, namespaces: [], observed: false, entries: [], records: [], outbound: [], warnings: [], summary: { entries: 0, hosts: 0, outbound: 0, known: 0 } };
+    const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', g.id).execute()).map(m => m.resource_id);
+    // The target's addresses are those the last cutover's check saw there; before that they are not known.
+    let targetAddresses: unknown[] = [], targetSeenAt: string | null = null;
+    try { const c = await cutoverView(db, core, g); if (c && c.state !== 'Abandoned' && c.state !== 'RolledBack' && c.state !== 'StartedOver') { targetAddresses = c.addresses; targetSeenAt = c.addresses.length ? c.steps.find(x => x.key === 'check')?.at ?? null : null; } } catch { targetAddresses = []; }
+    const network = core.modules.network as { plan: (source: unknown, members: string[], options: unknown) => Record<string, unknown>; csv: (plan: unknown) => string };
+    try {
+      const plan = network.plan(await getBlob(db, s.blob_hash), members, { targetAddresses });
+      if (request.query.format === 'csv') {
+        reply.header('content-type', 'text/csv; charset=utf-8');
+        reply.header('content-disposition', `attachment; filename="network-plan-${g.name.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60) || 'group'}.csv"`);
+        return reply.send(network.csv(plan));
+      }
+      return { ...plan, source: true, sourceAsOf: s.stored_at, targetSeenAt };
+    } catch { return reply.code(422).send({ error: 'Unprocessable', message: 'The source inventory could not be read for the network plan. Collect it again.' }); }
+  });
+
   /** After a completed cutover: the group is moved once more from the beginning. */
   app.post<{ Params: { gid: string }; Body: { confirmGroup?: string; targetRemoved?: boolean } }>('/api/groups/:gid/cutover/start-over', {
     schema: { body: { type: 'object', additionalProperties: false, properties: { confirmGroup: { type: 'string', maxLength: 80 }, targetRemoved: { type: 'boolean' } } } },
