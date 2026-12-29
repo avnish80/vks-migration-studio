@@ -122,8 +122,9 @@ describe('tabs', () => {
     render(<Tabs label="This group" value="steps" onChange={chosen} tabs={[{ key: 'steps', label: 'Steps' }, { key: 'readiness', label: 'Readiness', mark: { text: '1 missing', tone: 'danger' } }, { key: 'network', label: 'Network', mark: null }]} />);
     const tabs = screen.getAllByRole('tab');
     expect(tabs.map(t => [t.textContent, t.getAttribute('aria-selected')])).toEqual([['Steps', 'true'], ['Readiness1 missing', 'false'], ['Network', 'false']]);
-    expect(tabs[1].querySelector('.badge.danger')?.textContent).toBe('1 missing');
-    fireEvent.click(tabs[1]);
+    const second = tabs[1] as HTMLElement;
+    expect(second.querySelector('.badge.danger')?.textContent).toBe('1 missing');
+    fireEvent.click(second);
     expect(chosen).toHaveBeenCalledWith('readiness');
   });
 });
