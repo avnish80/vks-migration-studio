@@ -691,9 +691,10 @@ describe('volume copies', () => {
     p = await plan();
     expect(p.entries.map((e: { id: string }) => e.id)).toEqual(['app/Ingress/web', 'app/Service/api']);
     expect(p.entries[0]).toMatchObject({ how: 'Ingress', hosts: ['shop.example.com'], class: 'nginx', source: ['10.20.0.8'], target: null, tls: ['shop-tls'] });
-    expect(p.records).toEqual([{ host: 'shop.example.com', now: ['10.20.0.8'], then: null, type: 'A', through: 'app/Ingress/web' }]);
+    expect(p.records).toEqual([{ host: 'shop.example.com', now: ['10.20.0.8'], then: null, via: null, type: 'A', through: 'app/Ingress/web' }]);
     expect(p.warnings.map((w: { id: string }) => w.id).sort()).toEqual(['annotations:app/web', 'fixed:app/api', 'nameless', 'outbound', 'tls', 'unserved']);
-    expect(p.summary).toEqual({ entries: 2, hosts: 1, outbound: 0, known: 0 });
+    expect(p.summary).toEqual({ entries: 2, hosts: 1, outbound: 0, known: 0, own: 2, act: 3 });
+    expect(p.warnings.find((w: { id: string }) => w.id === 'unserved').level).toBe('act');
     expect(p.sourceAsOf).toBeTruthy();
     // The same table for a change request.
     const csv = await call('GET', `/api/groups/${gid}/network?format=csv`);

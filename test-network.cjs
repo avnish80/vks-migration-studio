@@ -43,7 +43,8 @@ assert.deepStrictEqual([Entry(p,'shop/Service/web').how,Entry(p,'shop/Service/we
 const web=ing('shop','web',{ingressClassName:'nginx',rules:[{host:'shop.example.com'},{host:'api.example.com'}],tls:[{secretName:'shop-tls',hosts:['shop.example.com']}]},{'nginx.ingress.kubernetes.io/rewrite-target':'/','nginx.ingress.kubernetes.io/auth-url':'https://sso','cert-manager.io/cluster-issuer':'letsencrypt','note':'x'},['10.20.0.8']);
 p=N.plan(inv([...base,web]),members,{targetAddresses:[{namespace:'shop',kind:'Ingress',name:'web',addresses:['10.30.0.9']}]});
 e=Entry(p,'shop/Ingress/web');assert.deepStrictEqual([e.hosts,e.class,e.tls,e.ports],[['shop.example.com','api.example.com'],'nginx',['shop-tls'],[80,443]]);
-assert.deepStrictEqual(p.records,[{host:'api.example.com',now:['10.20.0.8'],then:['10.30.0.9'],type:'A',through:'shop/Ingress/web'},{host:'shop.example.com',now:['10.20.0.8'],then:['10.30.0.9'],type:'A',through:'shop/Ingress/web'}]);
+assert.deepStrictEqual(p.records,[{host:'api.example.com',now:['10.20.0.8'],then:['10.30.0.9'],via:null,type:'A',through:'shop/Ingress/web'},{host:'shop.example.com',now:['10.20.0.8'],then:['10.30.0.9'],via:null,type:'A',through:'shop/Ingress/web'}]);
+assert.deepStrictEqual([W(p,'annotations:shop/web').level,W(p,'tls').level,W(p,'outbound').level,p.summary.act,p.summary.own],['act','know','know',2,1]);
 assert.match(W(p,'annotations:shop/web').detail,/^2 annotations on this Ingress are read only by NGINX/);
 assert.match(W(p,'issuer:shop/web').detail,/ClusterIssuer letsencrypt/);assert.match(W(p,'issuer:shop/web').detail,/cluster-scoped and not moved/);
 assert.match(W(p,'tls').detail,/1 Secret: shop\/shop-tls/);assert.match(W(p,'tls').detail,/The Studio reads no Secrets/);
@@ -64,19 +65,25 @@ const gw={apiVersion:'gateway.networking.k8s.io/v1',kind:'Gateway',metadata:meta
 const route=(ns,name,parent,hosts)=>({apiVersion:'gateway.networking.k8s.io/v1',kind:'HTTPRoute',metadata:meta(ns,name),spec:{parentRefs:[parent],hostnames:hosts}});
 p=N.plan(inv([...base,gw,route('shop','r',{name:'gw'},['shop.example.com']),route('shop','far',{name:'shared',namespace:'infra'},['far.example.com'])]),members);
 e=Entry(p,'shop/Gateway/gw');assert.deepStrictEqual([e.hosts,e.class,e.source,e.tls],[['*.example.com','shop.example.com'],'istio',['10.20.0.9'],['wild']]);
-assert.match(Entry(p,'shop/HTTPRoute/far').notes[0],/attached to Gateway infra\/shared, which is not in this group's namespaces/);
+assert.match(Entry(p,'shop/HTTPRoute/far').notes[0],/attached to Gateway infra\/shared, which is not in this group's namespaces/);assert.strictEqual(Entry(p,'shop/HTTPRoute/far').via,'Gateway infra/shared');
 assert.deepStrictEqual(p.records.map(r=>[r.host,r.now]),[['*.example.com',['10.20.0.9']],['far.example.com',[]],['shop.example.com',['10.20.0.9']]]);
 const igw={apiVersion:'networking.istio.io/v1',kind:'Gateway',metadata:meta('shop','whoami'),spec:{selector:{istio:'ingressgateway'},servers:[{port:{number:80},hosts:['*']}]}};
 const vs={apiVersion:'networking.istio.io/v1',kind:'VirtualService',metadata:meta('shop','whoami'),spec:{hosts:['whoami.example.com'],gateways:['whoami']}};
 const inner={apiVersion:'networking.istio.io/v1',kind:'VirtualService',metadata:meta('shop','inner'),spec:{hosts:['db'],gateways:['mesh']}};
 p=N.plan(inv([...base,igw,vs,inner]),members);
-e=Entry(p,'shop/Gateway/whoami');assert.deepStrictEqual([e.how,e.hosts,e.ports,e.source],['Mesh gateway',['whoami.example.com'],[80],[]]);
+e=Entry(p,'shop/Gateway/whoami');assert.deepStrictEqual([e.how,e.hosts,e.ports,e.source,e.via],['Mesh gateway',['whoami.example.com'],[80],[],'the mesh\'s ingress gateway']);
+// Its address is the mesh gateway's, which is not this group's: the plan says so instead of promising one after the target check.
+assert.deepStrictEqual(p.records,[{host:'whoami.example.com',now:[],then:null,via:'the mesh\'s ingress gateway',type:null,through:'shop/Gateway/whoami'}]);
+assert.deepStrictEqual([p.summary.own,p.summary.entries],[0,1]);assert.strictEqual(W(p,'unobserved'),undefined,'nothing of its own to observe');
+assert.match(W(p,'elsewhere').detail,/^1 entry point \(shop\/Gateway\/whoami\) is reached through the mesh's ingress gateway, which is not in this group's namespaces/);assert.strictEqual(W(p,'elsewhere').level,'act');
+assert.strictEqual(N.plan(inv([...base,igw,vs]),members,{targetAddresses:[{namespace:'shop',kind:'Gateway',name:'whoami',addresses:['1.2.3.4']}]}).entries[0].target,null);
+assert.match(N.csv(p),/"whoami\.example\.com","","address of the mesh's ingress gateway \(outside this group\)","address of the mesh's ingress gateway on the target","shop\/Gateway\/whoami"/);
 assert.match(e.notes[0],/istio=ingressgateway/);assert.strictEqual(p.entries.length,1,'a route inside the mesh is not an entry point');
 
 // ---- outbound: only what is written down as an object
 p=N.plan(inv([...base,svc('shop','pay',{type:'ExternalName',externalName:'pay.partner.example',selector:undefined}),{apiVersion:'v1',kind:'Service',metadata:meta('shop','legacy-db'),spec:{ports:[{port:5432}]}},{apiVersion:'v1',kind:'Service',metadata:meta('shop','headless'),spec:{clusterIP:'None',ports:[{port:1}]}},{apiVersion:'networking.istio.io/v1',kind:'ServiceEntry',metadata:meta('shop','ext'),spec:{hosts:['api.stripe.example']}}]),members);
 assert.deepStrictEqual(p.outbound.map(o=>[o.name,o.how,o.to]),[['ext','Mesh ServiceEntry','api.stripe.example'],['legacy-db','Service with endpoints set by hand','addresses in its Endpoints (not in the inventory)'],['pay','ExternalName Service','pay.partner.example']]);
-assert.match(W(p,'outbound').detail,/names 3 outside destinations/);assert.match(W(p,'outbound').detail,/not visible to the Studio/);
+assert.match(W(p,'outbound').detail,/names 3 outside destinations \(listed below\); what the application calls/);assert.match(W(N.plan(inv(base),members),'outbound').detail,/before the cutover\. What the application calls/);assert.match(W(p,'outbound').detail,/not visible to the Studio/);
 
 // ---- the DNS plan as a table for a change request
 p=N.plan(inv([...base,web,lb]),members,{targetAddresses:[{namespace:'shop',kind:'Ingress',name:'web',addresses:['10.30.0.9']}]});

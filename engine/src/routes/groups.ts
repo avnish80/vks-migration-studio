@@ -360,7 +360,7 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
     const s = await db.selectFrom('snapshots').select(['blob_hash', 'stored_at']).where('project_id', '=', g.project_id).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
-    if (!s) return request.query.format === 'csv' ? reply.code(409).send({ error: 'Conflict', message: 'There is no source inventory yet.' }) : { source: false, sourceAsOf: null, targetSeenAt: null, namespaces: [], observed: false, entries: [], records: [], outbound: [], warnings: [], translation: null, targetAsOf: null, summary: { entries: 0, hosts: 0, outbound: 0, known: 0 } };
+    if (!s) return request.query.format === 'csv' ? reply.code(409).send({ error: 'Conflict', message: 'There is no source inventory yet.' }) : { source: false, sourceAsOf: null, targetSeenAt: null, namespaces: [], observed: false, entries: [], records: [], outbound: [], warnings: [], translation: null, targetAsOf: null, summary: { entries: 0, hosts: 0, outbound: 0, known: 0, own: 0, act: 0 } };
     const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', g.id).execute()).map(m => m.resource_id);
     // The target's addresses are those the last cutover's check saw there; before that they are not known.
     let targetAddresses: unknown[] = [], targetSeenAt: string | null = null;
