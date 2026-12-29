@@ -90,7 +90,7 @@ def capture(r,receipt,progress_file):
     try:kubectl(src['context'],['create','-f','-'],json.dumps(backup))
     except Kubectl:raise Refused('The objects backup could not be created on the source: the Velero login is not allowed to, or Velero rejected it.')
     receipt['backup']=name;receipt['status']='Failed'
-    done=V.wait_phase(src['context'],'backups.velero.io',sns,name,int(r.get('timeoutSeconds',3600)),lambda o,phase:V.progress(progress_file,'Objects backup '+phase))
+    done=V.wait_phase(src['context'],'backups.velero.io',sns,name,int(r.get('timeoutSeconds',3600)),lambda o,phase:V.progress(progress_file,'Backup of the objects: '+V.say(phase)))
     status=done.get('status',{});receipt['backupPhase']=status.get('phase');receipt['items']=(status.get('progress') or {}).get('itemsBackedUp')
     receipt['backupErrors']=status.get('errors',0);receipt['backupWarnings']=status.get('warnings',0)
     if status.get('phase')!='Completed':raise Refused('The objects backup ended as '+str(status.get('phase'))+' ('+str(status.get('errors',0))+' errors). Look at it with: velero backup describe '+name+' --details')
@@ -170,7 +170,7 @@ def bringup(r,receipt,progress_file):
     try:kubectl(dst['context'],['create','-f','-'],json.dumps(restore))
     except Kubectl:raise Refused('The restore could not be created on the target: the Velero login is not allowed to, or Velero rejected it. Nothing was brought up.')
     receipt['restore']=name;receipt['status']='Failed'
-    ended=V.wait_phase(dst['context'],'restores.velero.io',tns,name,int(r.get('timeoutSeconds',3600)),lambda o,phase:V.progress(progress_file,'Restore of the objects '+phase))
+    ended=V.wait_phase(dst['context'],'restores.velero.io',tns,name,int(r.get('timeoutSeconds',3600)),lambda o,phase:V.progress(progress_file,'Restore of the objects: '+V.say(phase)))
     rs=ended.get('status',{});receipt['restorePhase']=rs.get('phase');receipt['restoreErrors']=rs.get('errors',0);receipt['restoreWarnings']=rs.get('warnings',0)
     if rs.get('phase')!='Completed':raise Refused('The restore of the objects ended as '+str(rs.get('phase'))+' ('+str(rs.get('errors',0))+' errors): some objects may be missing on the target. Look at it with: velero restore describe '+name+' --details')
     receipt['status']='Passed'

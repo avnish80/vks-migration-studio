@@ -662,6 +662,19 @@ describe('volume copies', () => {
     expect((await call('GET', '/api/groups/nope/readiness')).statusCode).toBe(404);
   });
 
+  it('shows a check that was run several times with the same outcome as one line of activity', async () => {
+    const pid = await project();
+    const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] })).json().id;
+    const add = (n: number, kind: string, state: string, note: string | null) => db.insertInto('group_actions').values({ id: `a${n}`, group_id: gid, project_id: pid, kind, state, result: JSON.stringify({ items: [], note }), created_at: `2026-12-27T10:00:0${n}.000Z`, finished_at: null }).execute();
+    await add(1, 'prepare', 'Done', null);
+    await add(2, 'cutover-check', 'Refused', 'Still waiting.'); await add(3, 'cutover-check', 'Refused', 'Still waiting.'); await add(4, 'cutover-check', 'Refused', 'Still waiting.');
+    await add(5, 'cutover-check', 'Done', null);
+    await add(6, 'cutover-check', 'Running', null); await add(7, 'cutover-check', 'Running', null);
+    const history = (await call('GET', `/api/projects/${pid}/groups`)).json().items[0].history as { id: string; kind: string; state: string; times: number }[];
+    // Newest first; the three refusals are one line carrying the time of the last; what is running is never folded.
+    expect(history.map(h => [h.id, h.state, h.times])).toEqual([['a7', 'Running', 1], ['a6', 'Running', 1], ['a5', 'Done', 1], ['a4', 'Refused', 3], ['a1', 'Done', 1]]);
+  });
+
   it('gives a group its network plan: entry points, where they point, and the DNS records to change', async () => {
     const pid = await project();
     const gid = (await call('POST', `/api/projects/${pid}/groups`, { name: 'shop front', scope: 'namespace', namespace: 'app', members: ['app/Deployment/web', 'app/StatefulSet/db'] })).json().id;
@@ -679,7 +692,7 @@ describe('volume copies', () => {
     expect(p.entries.map((e: { id: string }) => e.id)).toEqual(['app/Ingress/web', 'app/Service/api']);
     expect(p.entries[0]).toMatchObject({ how: 'Ingress', hosts: ['shop.example.com'], class: 'nginx', source: ['10.20.0.8'], target: null, tls: ['shop-tls'] });
     expect(p.records).toEqual([{ host: 'shop.example.com', now: ['10.20.0.8'], then: null, type: 'A', through: 'app/Ingress/web' }]);
-    expect(p.warnings.map((w: { id: string }) => w.id).sort()).toEqual(['annotations:app/web', 'fixed:app/api', 'nameless', 'outbound', 'tls']);
+    expect(p.warnings.map((w: { id: string }) => w.id).sort()).toEqual(['annotations:app/web', 'fixed:app/api', 'nameless', 'outbound', 'tls', 'unserved']);
     expect(p.summary).toEqual({ entries: 2, hosts: 1, outbound: 0, known: 0 });
     expect(p.sourceAsOf).toBeTruthy();
     // The same table for a change request.
@@ -688,6 +701,12 @@ describe('volume copies', () => {
     expect(csv.headers['content-type']).toContain('text/csv');
     expect(csv.headers['content-disposition']).toBe('attachment; filename="network-plan-shop-front.csv"');
     expect(csv.body.split('\r\n')).toEqual(['"Host name","Record type","Points to now","Will point to","Entry point"', '"shop.example.com","A","10.20.0.8","known after the target check","app/Ingress/web"', '"(no host name)","","10.20.0.50","known after the target check","app/Service/api"', '']);
+    // The target inventory has no IngressClass: nobody would serve the Ingress there. With Contour, its NGINX setting is translated.
+    expect(p.translation.ingresses).toEqual([{ id: 'app/web', class: 'nginx', status: 'absent', servedBy: null, suggest: null, settings: [{ annotation: 'nginx.ingress.kubernetes.io/rewrite-target', how: 'none', to: 'check what the target\'s controller offers for it' }] }]);
+    await call('POST', `/api/projects/${pid}/snapshots`, { side: 'target', inventory: { kind: 'List', items: [...target.items, { apiVersion: 'networking.k8s.io/v1', kind: 'IngressClass', metadata: { name: 'contour' }, spec: { controller: 'projectcontour.io/ingress-controller' } }] } });
+    p = await plan();
+    expect(p.translation.ingresses[0]).toMatchObject({ status: 'absent', suggest: 'contour', settings: [{ how: 'httpproxy', to: 'pathRewritePolicy' }] });
+    expect(p.targetAsOf).toBeTruthy();
     expect((await call('GET', `/api/groups/${gid}/network?format=xml`)).statusCode).toBe(400);
     expect((await call('GET', '/api/groups/nope/network')).statusCode).toBe(404);
   });

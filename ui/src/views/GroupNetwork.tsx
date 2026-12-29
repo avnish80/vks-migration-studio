@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react';
-import { api, download, type GroupNetworkView, type NetworkEntry } from '../api';
+import { api, download, type GroupNetworkView, type IngressOnTarget, type NetworkEntry } from '../api';
 import { formatTime } from '../time';
 
 const where = (a: string[]) => a.join(', ');
+const SERVED: Record<IngressOnTarget['status'], (i: IngressOnTarget) => string> = {
+  same: i => `Served as it is: the target has the class ${i.servedBy}.`,
+  default: i => `Names no class; the target's default class ${i.servedBy} serves it.`,
+  absent: i => `Asks for the class ${i.class}, which the target does not have.${i.suggest ? ` Set it to ${i.suggest} for the target.` : ''}`,
+  unnamed: i => `Names no class and the target has no default.${i.suggest ? ` Set it to ${i.suggest} for the target.` : ''}`,
+};
 
 /**
  * The group's network plan: how it is reached from outside, where that points today and on the
@@ -75,6 +81,26 @@ export function GroupNetwork({ groupId, refresh }: { groupId: string; /** Change
           <p className="hint">"Points to now" is where the entry point is reached, not a lookup of the name: the Studio asks no DNS server. If a name goes through a proxy or CDN first, it is that system's origin you change. Lower the records' TTL a day ahead, so the switch takes effect quickly and can be taken back quickly.</p>
         </section>
       )}
+      {view.translation && view.translation.ingresses.length > 0 && (
+        <section aria-label="Ingresses on the target">
+          <h4>Ingresses on the target <span className="hint">which class serves each, and what its controller-only settings become</span></h4>
+          <ul className="plain network-notes">
+            {view.translation.ingresses.map(i => (
+              <li key={i.id}>
+                <span className={`badge ${i.status === 'absent' || i.status === 'unnamed' ? 'danger' : i.settings.length ? 'warn' : 'ok'}`}>{i.status === 'absent' || i.status === 'unnamed' ? 'not served' : i.settings.length ? 'settings to carry over' : 'fine'}</span> <strong className="mono">{i.id}</strong>
+                <p>{SERVED[i.status](i)}</p>
+                {i.settings.length > 0 && (
+                  <table>
+                    <thead><tr><th scope="col">Setting on the source</th><th scope="col">On the target</th><th scope="col">Becomes</th></tr></thead>
+                    <tbody>{i.settings.map(x => <tr key={x.annotation}><th scope="row" className="mono">{x.annotation}</th><td>{view.translation?.how[x.how] ?? x.how}</td><td>{x.to}</td></tr>)}</tbody>
+                  </table>
+                )}
+              </li>
+            ))}
+          </ul>
+          <p className="hint">Only the names of annotations are read, never their values. The table covers NGINX settings going to Contour, the ingress VKS ships; check each against the Contour version on your target. The Studio rewrites nothing.</p>
+        </section>
+      )}
       {s.entries > 0 && <p><button className="btn outline" type="button" onClick={() => { void save(); }}>Download as CSV</button> <span className="hint">for the change request</span></p>}
       {exportError && <div className="alert warn" role="status">{exportError}</div>}
       {view.outbound.length > 0 && (
@@ -92,7 +118,7 @@ export function GroupNetwork({ groupId, refresh }: { groupId: string; /** Change
           {view.warnings.map(w => <li key={w.id}><strong>{w.title}</strong><p>{w.detail}</p></li>)}
         </ul>
       </section>
-      <p className="hint">Source inventory of {view.sourceAsOf ? formatTime(view.sourceAsOf) : 'unknown time'}{view.targetSeenAt ? `; target addresses as the cutover's check saw them on ${formatTime(view.targetSeenAt)}` : ''}. <button className="link" type="button" onClick={() => setAgain(n => n + 1)}>Read again</button>.</p>
+      <p className="hint">Source inventory of {view.sourceAsOf ? formatTime(view.sourceAsOf) : 'unknown time'}{view.targetAsOf ? `, target inventory of ${formatTime(view.targetAsOf)}` : ''}{view.targetSeenAt ? `; target addresses as the cutover's check saw them on ${formatTime(view.targetSeenAt)}` : ''}. <button className="link" type="button" onClick={() => setAgain(n => n + 1)}>Read again</button>.</p>
     </details>
   );
 }

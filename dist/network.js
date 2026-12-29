@@ -16,6 +16,33 @@ const GATEWAY_API='gateway.networking.k8s.io',ISTIO='networking.istio.io',CONTOU
 const ROUTES=['HTTPRoute','GRPCRoute','TLSRoute'];
 // Annotations only one ingress controller reads: another controller ignores them without a word.
 const CONTROLLER_ANNOTATIONS=[['nginx.ingress.kubernetes.io/','NGINX'],['nginx.org/','NGINX'],['traefik.ingress.kubernetes.io/','Traefik'],['haproxy.org/','HAProxy'],['haproxy-ingress.github.io/','HAProxy'],['alb.ingress.kubernetes.io/','AWS load balancer'],['ingress.kubernetes.io/','the source\'s ingress controller'],['projectcontour.io/','Contour'],['konghq.com/','Kong']];
+// What an NGINX Ingress annotation becomes when Contour serves the route (Contour is the ingress
+// VKS ships). 'annotation' goes on the same Ingress; 'httpproxy' needs the route rewritten as a
+// Contour HTTPProxy; 'service' goes on the backend Service; 'none' has no counterpart.
+// Names only: an annotation's value is never read into the plan.
+const NGINX='nginx.ingress.kubernetes.io/';
+const NGINX_TO_CONTOUR={
+ 'ssl-redirect':['annotation','ingress.kubernetes.io/force-ssl-redirect'],'force-ssl-redirect':['annotation','ingress.kubernetes.io/force-ssl-redirect'],
+ 'proxy-read-timeout':['annotation','projectcontour.io/response-timeout (a duration such as 60s, not a bare number)'],'proxy-send-timeout':['annotation','projectcontour.io/response-timeout (a duration such as 60s, not a bare number)'],
+ 'proxy-next-upstream-tries':['annotation','projectcontour.io/num-retries'],'proxy-next-upstream':['annotation','projectcontour.io/retry-on'],
+ 'rewrite-target':['httpproxy','pathRewritePolicy'],'use-regex':['httpproxy','a regex match condition'],'app-root':['httpproxy','requestRedirectPolicy'],'permanent-redirect':['httpproxy','requestRedirectPolicy'],'temporal-redirect':['httpproxy','requestRedirectPolicy'],
+ 'whitelist-source-range':['httpproxy','ipAllowPolicy'],'denylist-source-range':['httpproxy','ipDenyPolicy'],
+ 'limit-rps':['httpproxy','rateLimitPolicy'],'limit-rpm':['httpproxy','rateLimitPolicy'],'limit-connections':['httpproxy','rateLimitPolicy'],
+ 'enable-cors':['httpproxy','corsPolicy'],'affinity':['httpproxy','loadBalancerPolicy with the Cookie strategy'],'load-balance':['httpproxy','loadBalancerPolicy'],'upstream-hash-by':['httpproxy','loadBalancerPolicy with the RequestHash strategy'],
+ 'canary':['httpproxy','weighted services on one route'],
+ 'auth-url':['httpproxy','virtualhost.authorization with an external authorization service'],'auth-signin':['httpproxy','virtualhost.authorization with an external authorization service'],
+ 'auth-type':['none','Contour has no built-in basic or digest authentication; it needs an external authorization service'],'auth-secret':['none','Contour has no built-in basic or digest authentication; it needs an external authorization service'],
+ 'auth-tls-secret':['httpproxy','virtualhost.tls.clientValidation'],'auth-tls-verify-client':['httpproxy','virtualhost.tls.clientValidation'],
+ 'backend-protocol':['service','projectcontour.io/upstream-protocol.tls, .h2 or .h2c on the backend Service'],'proxy-ssl-secret':['httpproxy','services[].validation'],
+ 'ssl-passthrough':['httpproxy','virtualhost.tls.passthrough with a tcpproxy'],
+ 'configuration-snippet':['none','raw NGINX configuration has no counterpart; find what it does and express that'],'server-snippet':['none','raw NGINX configuration has no counterpart; find what it does and express that'],
+ 'proxy-body-size':['none','no per-route setting; confirm that large uploads still pass'],'proxy-buffering':['none','no per-route setting'],'proxy-buffer-size':['none','no per-route setting']};
+const HOW={annotation:'Annotation on the Ingress',httpproxy:'Rewrite as an HTTPProxy',service:'Annotation on the Service',none:'No counterpart'};
+function translate(name){
+ if(!name.startsWith(NGINX))return null;const key=name.slice(NGINX.length);
+ const hit=NGINX_TO_CONTOUR[key]||(key.startsWith('cors-')?NGINX_TO_CONTOUR['enable-cors']:key.startsWith('canary-')?NGINX_TO_CONTOUR['canary']:key.startsWith('session-cookie-')?NGINX_TO_CONTOUR['affinity']:key.startsWith('auth-tls-')?NGINX_TO_CONTOUR['auth-tls-secret']:key.startsWith('auth-')?NGINX_TO_CONTOUR['auth-url']:key.startsWith('limit-')?NGINX_TO_CONTOUR['limit-rps']:null);
+ return hit?{annotation:name,how:hit[0],to:hit[1]}:{annotation:name,how:'none',to:'not in the Studio\'s list; look it up before the cutover'};
+}
 const FIXED_ADDRESS=/(^|\/)(load-?balancer-?ips?|loadbalancerips?)$/i;
 
 const nsOf=r=>r.metadata?.namespace||'default';
@@ -30,13 +57,14 @@ const isIp=a=>/^\d{1,3}(\.\d{1,3}){3}$/.test(a)||(a.includes(':')&&/^[0-9a-f:]+$
  * plan(source, members, options)
  *   members  resource ids of the group's workloads; the plan covers their namespaces
  *   options  targetAddresses: what the cutover's target check saw, [{namespace,kind,name,hosts,addresses}]
+ *            target: the target inventory, when there is one; with it each Ingress is matched to a class there
  */
 function plan(sourceRaw,members,options={}){
  const source=E.normalize(sourceRaw).items,want=new Set(members||[]);
  const namespaces=[...new Set(source.filter(r=>WORKLOADS.includes(r.kind)&&want.has(E.id(r))).map(nsOf))].sort();
  const mine=r=>r.metadata?.namespace&&namespaces.includes(r.metadata.namespace);
  const on=new Map((Array.isArray(options.targetAddresses)?options.targetAddresses:[]).map(a=>[a.namespace+'/'+a.kind+'/'+a.name,uniq(a.addresses||[])]));
- const entries=[],warnings=[],outbound=[];
+ const entries=[],warnings=[],outbound=[],ingresses=[];
  // Whether this inventory was collected with addresses at all; an older or imported one has none.
  const observed=source.some(r=>Array.isArray(r.observedAddresses));
  const warn=(id,title,detail)=>warnings.push({id,title,detail});
@@ -67,6 +95,7 @@ function plan(sourceRaw,members,options={}){
    const own=[...new Set(Object.keys(ann).map(k=>(CONTROLLER_ANNOTATIONS.find(([p])=>k.startsWith(p))||[])[1]).filter(Boolean))];
    const n=Object.keys(ann).filter(k=>CONTROLLER_ANNOTATIONS.some(([p])=>k.startsWith(p))).length;
    if(n)warn('annotations:'+where,'Controller-specific settings on Ingress '+where,plural(n,'annotation')+' on this Ingress '+(n===1?'is':'are')+' read only by '+list(own)+' (rewrites, timeouts, limits, authentication and the like). Another ingress controller on the target ignores them without an error: the route would work differently, or less protected. Carry each one over by hand.');
+   ingresses.push({id:nsOf(r)+'/'+r.metadata.name,class:cls,annotations:Object.keys(ann).filter(k=>CONTROLLER_ANNOTATIONS.some(([p])=>k.startsWith(p))).sort()});
    const issuer=ann['cert-manager.io/cluster-issuer']||ann['cert-manager.io/issuer'];
    if(issuer)warn('issuer:'+where,'Certificate for Ingress '+where,'Its certificate is issued by cert-manager through '+(ann['cert-manager.io/cluster-issuer']?'ClusterIssuer ':'Issuer ')+issuer+'. The target needs cert-manager'+(ann['cert-manager.io/cluster-issuer']?' and that ClusterIssuer, which is cluster-scoped and not moved':'')+'. A certificate that is validated over HTTP can only be issued on the target once the host name points there; the Secret brought over from the source covers the time until then.');
   }
@@ -115,9 +144,27 @@ function plan(sourceRaw,members,options={}){
  if(entries.length&&!observed)warn('unobserved','Today\'s addresses are not in this inventory','The source inventory was collected by an older collector, or imported, and holds no addresses. Collect the source inventory again to see where each entry point is reached today.');
  const tls=uniq(entries.flatMap(e=>e.tls.map(s=>e.namespace+'/'+s)));
  if(tls.length)warn('tls','TLS certificates','The entry points use the certificates in '+plural(tls.length,'Secret')+': '+list(tls)+'. They arrive when the Studio brings the group up with Velero; with GitOps or your own deployment you create them on the target. The Studio reads no Secrets, so it cannot check them or their expiry.');
+ // Which class on the target would serve each Ingress, and what its controller-only settings become.
+ let translation=null;
+ if(options.target&&ingresses.length){
+  const classes=E.normalize(options.target).items.filter(r=>r.kind==='IngressClass').map(r=>({name:r.metadata.name,controller:String(r.spec?.controller||''),isDefault:r.metadata?.annotations?.['ingressclass.kubernetes.io/is-default-class']==='true'})).sort((a,b)=>a.name.localeCompare(b.name));
+  const isContour=c=>/projectcontour\.io/.test(c.controller)||/contour/i.test(c.name),contour=classes.filter(isContour),def=classes.find(c=>c.isDefault)||null;
+  const rows=ingresses.sort((a,b)=>a.id.localeCompare(b.id)).map(i=>{
+   const there=i.class?classes.find(c=>c.name===i.class):null;
+   // Served as it is; served by the default class; or nobody would serve it.
+   const served=there||(!i.class&&def)||null,status=there?'same':!i.class&&def?'default':i.class?'absent':'unnamed';
+   // The settings carry over untouched only when the same kind of controller serves the route.
+   const toContour=served?isContour(served):contour.length>0;
+   const foreign=i.annotations.filter(a=>!(a.startsWith('projectcontour.io/')&&toContour)&&!(a.startsWith(NGINX)&&served&&/nginx/i.test(served.controller)));
+   return {id:i.id,class:i.class,status,servedBy:served?served.name:null,suggest:served?null:(contour[0]||classes[0]||{}).name||null,settings:toContour?foreign.map(a=>translate(a)||{annotation:a,how:'none',to:'read only by another controller; Contour ignores it'}):foreign.map(a=>({annotation:a,how:'none',to:'check what the target\'s controller offers for it'}))};
+  });
+  translation={classes,ingresses:rows,how:HOW};
+  const lost=rows.filter(x=>x.status==='absent'||x.status==='unnamed');
+  if(lost.length)warn('unserved',plural(lost.length,'Ingress','Ingresses')+' nobody would serve on the target',list(lost.map(x=>x.id+(x.class?' (class '+x.class+')':' (no class)')),3)+'. '+(classes.length?'The target has '+list(classes.map(c=>c.name),6)+(def?'':' and none is the default')+'. Set spec.ingressClassName for the target, in what you deploy there or after the Studio brings the group up; an Ingress without a serving class gets no address.':'The target has no IngressClass at all: install an ingress controller (Contour is the one VKS ships) before the cutover.'));
+ }
  outbound.sort((a,b)=>(a.namespace+a.name).localeCompare(b.namespace+b.name));
  warn('outbound','Outbound addresses change','From the target the group\'s own calls come from other addresses. Firewalls, databases and partner systems that let the source\'s addresses in must let the target\'s in before the cutover. '+(outbound.length?'The inventory names '+plural(outbound.length,'outside destination')+' (listed below); ':'')+'what the application calls beyond what is written down as an object is not visible to the Studio.');
- return {namespaces,observed,entries,records,outbound,warnings,summary:{entries:entries.length,hosts:shared.size,outbound:outbound.length,known:entries.filter(e=>e.target).length}};
+ return {namespaces,observed,entries,records,outbound,warnings,translation,summary:{entries:entries.length,hosts:shared.size,outbound:outbound.length,known:entries.filter(e=>e.target).length}};
 }
 
 /** The DNS plan as CSV, for a change request. */

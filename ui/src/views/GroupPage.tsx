@@ -94,7 +94,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
           <div className="card">
             <h3>Activity</h3>
             {activity.length === 0 && <p className="hint">Nothing has been run for this group yet.</p>}
-            <ul className="plain activity">{activity.map((a, i) => <li key={a.id}><strong>{ACTION[a.kind] ?? a.kind}</strong> · {result(a, i)}<div className="hint">{new Date(a.at).toLocaleString()}{a.note ? ` · ${a.note}` : ''}</div></li>)}</ul>
+            <ul className="plain activity">{activity.map((a, i) => <li key={a.id}><strong>{ACTION[a.kind] ?? a.kind}</strong> · {result(a, i)}<div className="hint">{new Date(a.at).toLocaleString()}{'times' in a && a.times && a.times > 1 ? ` · ${a.times} times, this was the last` : ''}{a.note ? ` · ${a.note}` : ''}</div></li>)}</ul>
           </div>
         </aside>
       </div>

@@ -318,3 +318,4 @@ ol.checklist .mono { overflow-wrap: anywhere; }
 .network .pending { color: var(--muted); font-style: italic; }
 .network-notes > li { padding: 8px 0; border-bottom: 1px solid var(--border-soft); }
 .network-notes p { margin: 4px 0 0; }
+.network-notes table { margin-top: 6px; }

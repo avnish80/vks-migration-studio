@@ -48,7 +48,7 @@ async function inProgress(db: DB, groupId: string): Promise<string | null> {
   return running ? 'An action of this group is still running.' : null;
 }
 
-type Activity = { id: string; kind: string; state: string; at: string; note: string | null };
+type Activity = { id: string; kind: string; state: string; at: string; note: string | null; times?: number };
 /** The group's recent actions with the steps the operator took themselves in the latest cutover: saying it is deployed, and completing it. */
 function withOwnSteps(actions: Activity[], cutover: Awaited<ReturnType<typeof cutoverView>>): Activity[] {
   if (!cutover) return actions;
@@ -360,20 +360,21 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
     const s = await db.selectFrom('snapshots').select(['blob_hash', 'stored_at']).where('project_id', '=', g.project_id).where('side', '=', 'source').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
-    if (!s) return request.query.format === 'csv' ? reply.code(409).send({ error: 'Conflict', message: 'There is no source inventory yet.' }) : { source: false, sourceAsOf: null, targetSeenAt: null, namespaces: [], observed: false, entries: [], records: [], outbound: [], warnings: [], summary: { entries: 0, hosts: 0, outbound: 0, known: 0 } };
+    if (!s) return request.query.format === 'csv' ? reply.code(409).send({ error: 'Conflict', message: 'There is no source inventory yet.' }) : { source: false, sourceAsOf: null, targetSeenAt: null, namespaces: [], observed: false, entries: [], records: [], outbound: [], warnings: [], translation: null, targetAsOf: null, summary: { entries: 0, hosts: 0, outbound: 0, known: 0 } };
     const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', g.id).execute()).map(m => m.resource_id);
     // The target's addresses are those the last cutover's check saw there; before that they are not known.
     let targetAddresses: unknown[] = [], targetSeenAt: string | null = null;
     try { const c = await cutoverView(db, core, g); if (c && c.state !== 'Abandoned' && c.state !== 'RolledBack' && c.state !== 'StartedOver') { targetAddresses = c.addresses; targetSeenAt = c.addresses.length ? c.steps.find(x => x.key === 'check')?.at ?? null : null; } } catch { targetAddresses = []; }
     const network = core.modules.network as { plan: (source: unknown, members: string[], options: unknown) => Record<string, unknown>; csv: (plan: unknown) => string };
     try {
-      const plan = network.plan(await getBlob(db, s.blob_hash), members, { targetAddresses });
+      const t = await db.selectFrom('snapshots').select(['blob_hash', 'stored_at']).where('project_id', '=', g.project_id).where('side', '=', 'target').orderBy('stored_at', 'desc').orderBy('id', 'desc').limit(1).executeTakeFirst();
+      const plan = network.plan(await getBlob(db, s.blob_hash), members, { targetAddresses, target: t ? await getBlob(db, t.blob_hash) : null });
       if (request.query.format === 'csv') {
         reply.header('content-type', 'text/csv; charset=utf-8');
         reply.header('content-disposition', `attachment; filename="network-plan-${g.name.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60) || 'group'}.csv"`);
         return reply.send(network.csv(plan));
       }
-      return { ...plan, source: true, sourceAsOf: s.stored_at, targetSeenAt };
+      return { ...plan, source: true, sourceAsOf: s.stored_at, targetAsOf: t?.stored_at ?? null, targetSeenAt };
     } catch { return reply.code(422).send({ error: 'Unprocessable', message: 'The source inventory could not be read for the network plan. Collect it again.' }); }
   });
 
