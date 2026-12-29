@@ -84,4 +84,31 @@ assert.strictEqual(N.csv(p),['"Host name","Record type","Points to now","Will po
 // An imported inventory may hold anything: a cell that begins like a formula is made plain text.
 assert.match(N.csv(N.plan(inv([...base,ing('shop','x',{rules:[{host:'=cmd|x'}]})]),members)),/"'=cmd\|x"/);
 assert.match(N.csv(N.plan(inv([...base,ing('shop','x',{rules:[{host:'a"b.example.com'}]})]),members)),/"a""b\.example\.com"/);
+
+// ---- which class on the target serves an Ingress, and what its controller-only settings become
+const ic=(name,controller,def)=>({apiVersion:'networking.k8s.io/v1',kind:'IngressClass',metadata:{name,...(def?{annotations:{'ingressclass.kubernetes.io/is-default-class':'true'}}:{})},spec:{controller}});
+assert.strictEqual(N.plan(inv([...base,web]),members).translation,null,'without a target inventory nothing is matched');
+assert.strictEqual(N.plan(inv(base),members,{target:inv([ic('contour','projectcontour.io/ingress-controller')])}).translation,null,'nor without an Ingress');
+p=N.plan(inv([...base,web,ing('shop','bare',{rules:[{host:'b.example.com'}]},{'projectcontour.io/response-timeout':'30s'})]),members,{target:inv([ic('contour','projectcontour.io/ingress-controller')])});
+let t=p.translation;assert.deepStrictEqual(t.classes,[{name:'contour',controller:'projectcontour.io/ingress-controller',isDefault:false}]);
+assert.deepStrictEqual(t.ingresses.map(x=>[x.id,x.class,x.status,x.servedBy,x.suggest]),[['shop/bare',null,'unnamed',null,'contour'],['shop/web','nginx','absent',null,'contour']]);
+assert.deepStrictEqual(t.ingresses[0].settings,[],'Contour\'s own annotation carries over to Contour');
+assert.deepStrictEqual(t.ingresses[1].settings,[{annotation:'nginx.ingress.kubernetes.io/auth-url',how:'httpproxy',to:'virtualhost.authorization with an external authorization service'},{annotation:'nginx.ingress.kubernetes.io/rewrite-target',how:'httpproxy',to:'pathRewritePolicy'}]);
+assert.doesNotMatch(JSON.stringify(t),/https:\/\/sso/,'an annotation\'s value never enters the plan');
+assert.match(W(p,'unserved').title,/^2 Ingresses nobody would serve on the target$/);assert.match(W(p,'unserved').detail,/shop\/bare \(no class\), shop\/web \(class nginx\)\. The target has contour and none is the default\. Set spec\.ingressClassName/);
+// The default class serves an Ingress that names none; a class of the same name serves as it is.
+p=N.plan(inv([...base,ing('shop','bare',{rules:[]},{'nginx.ingress.kubernetes.io/ssl-redirect':'true','nginx.ingress.kubernetes.io/cors-allow-origin':'*','nginx.ingress.kubernetes.io/made-up':'1','nginx.ingress.kubernetes.io/server-snippet':'x'})]),members,{target:inv([ic('contour','projectcontour.io/ingress-controller',true)])});
+t=p.translation.ingresses[0];assert.deepStrictEqual([t.status,t.servedBy,t.suggest],['default','contour',null]);assert.strictEqual(W(p,'unserved'),undefined);
+assert.deepStrictEqual(t.settings.map(x=>[x.annotation.split('/')[1],x.how]),[['cors-allow-origin','httpproxy'],['made-up','none'],['server-snippet','none'],['ssl-redirect','annotation']]);
+assert.strictEqual(t.settings[3].to,'ingress.kubernetes.io/force-ssl-redirect');assert.match(t.settings[1].to,/not in the Studio's list/);
+p=N.plan(inv([...base,web]),members,{target:inv([ic('nginx','k8s.io/ingress-nginx')])});
+t=p.translation.ingresses[0];assert.deepStrictEqual([t.status,t.servedBy,t.settings],['same','nginx',[]],'the same controller reads the same annotations');
+// A class of the same name served by another controller: the settings do not carry over.
+t=N.plan(inv([...base,web]),members,{target:inv([ic('nginx','projectcontour.io/ingress-controller')])}).translation.ingresses[0];
+assert.deepStrictEqual([t.status,t.settings.length],['same',2]);
+// A target without any ingress controller.
+p=N.plan(inv([...base,web]),members,{target:inv([])});assert.match(W(p,'unserved').detail,/The target has no IngressClass at all/);assert.strictEqual(p.translation.ingresses[0].suggest,null);
+// A controller the Studio has no table for: it says so instead of guessing.
+t=N.plan(inv([...base,web]),members,{target:inv([ic('traefik','traefik.io/ingress-controller',true)])}).translation.ingresses[0];
+assert.deepStrictEqual(t.settings.map(x=>x.to),['check what the target\'s controller offers for it','check what the target\'s controller offers for it']);
 console.log('network ok');

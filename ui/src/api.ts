@@ -103,7 +103,7 @@ export interface AppGroup {
   sync?: GroupSync | null;
   archivedAt?: string | null;
   pilotsPassed?: number;
-  history?: { id: string; kind: string; state: string; at: string; note: string | null }[];
+  history?: { id: string; kind: string; state: string; at: string; note: string | null; /** How often in a row this ran with the same outcome; the time is the latest. */ times?: number }[];
   lastAction: { id: string; kind: string; state: 'Running' | 'Done' | 'Refused' | 'Failed'; at: string; finishedAt: string | null; note: string | null; items: { claimId: string; namespace: string; claim: string; outcome: string; message: string | null }[] } | null;
 }
 export interface GroupList { ungrouped: number; applications: number; items: AppGroup[]; veleroLogins?: { side: string; context: string; present: boolean; command: string }[] }
@@ -142,7 +142,8 @@ export interface SourceProfile {
 export interface ReadinessCheck { id: string; area: 'Platform' | 'Storage' | 'Network' | 'Security'; title: string; status: 'pass' | 'missing' | 'review' | 'note'; detail: string; /** What to do, in words. */ fix?: string; /** Commands the operator may run; nothing else is shown as one. */ commands?: string[] }
 export interface NetworkEntry { id: string; namespace: string; kind: string; name: string; how: string; hosts: string[]; ports: number[]; tls: string[]; class: string | null; source: string[]; target: string[] | null; notes: string[] }
 export interface NetworkRecord { host: string; now: string[]; then: string[] | null; type: 'A' | 'CNAME'; through: string }
-export interface GroupNetworkView { source: boolean; sourceAsOf: string | null; targetSeenAt: string | null; namespaces: string[]; observed: boolean; entries: NetworkEntry[]; records: NetworkRecord[]; outbound: { namespace: string; name: string; how: string; to: string }[]; warnings: { id: string; title: string; detail: string }[]; summary: { entries: number; hosts: number; outbound: number; known: number } }
+export interface IngressOnTarget { id: string; class: string | null; status: 'same' | 'default' | 'absent' | 'unnamed'; servedBy: string | null; suggest: string | null; settings: { annotation: string; how: 'annotation' | 'httpproxy' | 'service' | 'none'; to: string }[] }
+export interface GroupNetworkView { source: boolean; sourceAsOf: string | null; targetAsOf?: string | null; targetSeenAt: string | null; translation?: { classes: { name: string; controller: string; isDefault: boolean }[]; ingresses: IngressOnTarget[]; how: Record<string, string> } | null; namespaces: string[]; observed: boolean; entries: NetworkEntry[]; records: NetworkRecord[]; outbound: { namespace: string; name: string; how: string; to: string }[]; warnings: { id: string; title: string; detail: string }[]; summary: { entries: number; hosts: number; outbound: number; known: number } }
 export interface GroupReadinessView { source: boolean; target: boolean; namespaces: string[]; workloads: number; checks: ReadinessCheck[]; summary: { pass: number; missing: number; review: number; note: number }; ready: boolean; sourceAsOf: string | null; targetAsOf: string | null }
 /** A rehearsal of the group's cutover in side namespaces on the target. Open until its state is Ended. */
 export interface GroupRehearsalView {

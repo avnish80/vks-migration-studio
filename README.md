@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.6.0-alpha.2` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.2`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.6.0-alpha.3` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.3`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.2
+  ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.3
 docker exec vks-studio cat /data/token
 ```
 
@@ -185,6 +185,17 @@ engine never scales, changes or deletes anything on the source.
 
 1. **Create a data login for the namespace on each cluster** and add both to the engine's kubeconfig
    (same way as the pilot login). The engine finds them by name, `<context>-data-<namespace>`.
+   On a jump host, adding a login to the engine's kubeconfig looks like this. The file must stay
+   owned by user 10001, which the engine runs as; owned by root it cannot be read, and the UI
+   says "Unexpected engine error".
+
+   ```bash
+   cfg=/opt/vks-studio/kube/config
+   (umask 077; KUBECONFIG=$cfg:<new-login>.kubeconfig kubectl config view --flatten > $cfg.new) && mv $cfg.new $cfg
+   chown 10001:10001 $cfg && chmod 600 $cfg
+   ```
+
+   The engine reads the file on each use; no restart is needed.
 
    ```bash
    scripts/data-kubeconfig.sh <source-context> <namespace> source
@@ -355,6 +366,7 @@ no DNS server, and changes nothing. The Studio switches no traffic; this is the 
 | Entry points | LoadBalancer and NodePort Services, Ingresses, Contour HTTPProxies, Gateway API Gateways with their routes' host names, and Istio gateways with the hosts bound to them. For each: host names, class, ports, where it is reached today, and where on the target. |
 | DNS records to change | One line per host name: what it points to now and what it will point to. **Download as CSV** gives the same table for a change request. |
 | What the group reaches outside | Only what is written down as an object: ExternalName Services, Services with hand-set endpoints, Istio ServiceEntries. |
+| Ingresses on the target | With a target inventory: which IngressClass there serves each Ingress (the same class, the default, or none), and what each controller-only annotation becomes. The table covers NGINX settings going to Contour, the ingress VKS ships: an annotation on the Ingress, a field of an HTTPProxy, an annotation on the Service, or no counterpart. Only annotation names are read, never values, and the Studio rewrites nothing. |
 | To keep in mind | Fixed load balancer addresses that the source still holds, node ports, annotations only one ingress controller reads, certificates issued by cert-manager, TLS Secrets, and the change of outbound addresses. |
 
 The target's addresses are not known before the group runs there: they appear after the cutover's

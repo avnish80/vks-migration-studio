@@ -47,6 +47,19 @@ describe('network plan', () => {
     expect(screen.getByText(/target addresses as the cutover's check saw them/)).toBeTruthy();
   });
 
+  it('says which class on the target serves each Ingress and what its settings become', async () => {
+    answer = view({ targetAsOf: '2026-12-27T07:00:00Z', entries: [entry({})], summary: { entries: 1, hosts: 1, outbound: 0, known: 0 }, translation: { classes: [{ name: 'contour', controller: 'projectcontour.io/ingress-controller', isDefault: false }], how: { annotation: 'Annotation on the Ingress', httpproxy: 'Rewrite as an HTTPProxy', service: 'Annotation on the Service', none: 'No counterpart' },
+      ingresses: [{ id: 'shop/web', class: 'nginx', status: 'absent', servedBy: null, suggest: 'contour', settings: [{ annotation: 'nginx.ingress.kubernetes.io/rewrite-target', how: 'httpproxy', to: 'pathRewritePolicy' }] }, { id: 'shop/plain', class: null, status: 'default', servedBy: 'contour', suggest: null, settings: [] }] } });
+    mock();
+    render(<GroupNetwork groupId="g1" />);
+    const part = await screen.findByRole('region', { name: 'Ingresses on the target', hidden: true });
+    expect([...part.querySelectorAll('li > .badge')].map(b => b.textContent)).toEqual(['not served', 'fine']);
+    expect(part.textContent).toContain('Asks for the class nginx, which the target does not have. Set it to contour for the target.');
+    expect(part.textContent).toContain('Names no class; the target\'s default class contour serves it.');
+    expect(part.querySelector('tbody tr')?.textContent).toBe('nginx.ingress.kubernetes.io/rewrite-targetRewrite as an HTTPProxypathRewritePolicy');
+    expect(part.textContent).toContain('The Studio rewrites nothing.');
+  });
+
   it('says so when nothing reaches the group, lists what it reaches outside, and tells an old inventory apart', async () => {
     answer = view({ outbound: [{ namespace: 'shop', name: 'pay', how: 'ExternalName Service', to: 'pay.partner.example' }], summary: { entries: 0, hosts: 0, outbound: 1, known: 0 } });
     mock();
