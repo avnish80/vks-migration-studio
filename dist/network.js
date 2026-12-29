@@ -67,9 +67,10 @@ function plan(sourceRaw,members,options={}){
  const entries=[],warnings=[],outbound=[],ingresses=[];
  // Whether this inventory was collected with addresses at all; an older or imported one has none.
  const observed=source.some(r=>Array.isArray(r.observedAddresses));
- const warn=(id,title,detail)=>warnings.push({id,title,detail});
+ const ACT=/^(fixed|nodeport|annotations|issuer|shared|unserved|unobserved|elsewhere)(:|$)/;
+ const warn=(id,title,detail)=>warnings.push({id,title,detail,level:ACT.test(id)?'act':'know'});
  const entry=(r,how,o)=>{const id=nsOf(r)+'/'+r.kind+'/'+r.metadata.name,t=on.get(id);
-  const e={id,namespace:nsOf(r),kind:r.kind,name:r.metadata.name,how,hosts:uniq(o.hosts||[]),ports:[...new Set((o.ports||[]).filter(p=>Number.isInteger(p)))],tls:uniq(o.tls||[]),class:o.class||null,source:o.source||seen(r),target:t&&t.length?t:null,notes:o.notes||[]};
+  const e={id,namespace:nsOf(r),kind:r.kind,name:r.metadata.name,how,hosts:uniq(o.hosts||[]),ports:[...new Set((o.ports||[]).filter(p=>Number.isInteger(p)))],tls:uniq(o.tls||[]),class:o.class||null,via:o.via||null,source:o.via?[]:(o.source||seen(r)),target:!o.via&&t&&t.length?t:null,notes:o.notes||[]};
   entries.push(e);return e;};
 
  for(const r of source){
@@ -109,7 +110,7 @@ function plan(sourceRaw,members,options={}){
   }
   else if(r.kind==='Gateway'&&g===ISTIO){
    const servers=r.spec?.servers||[];
-   entry(r,'Mesh gateway',{hosts:servers.flatMap(s=>(s&&s.hosts||[]).map(h=>String(h).split('/').pop())),ports:servers.map(s=>s&&s.port?.number),tls:servers.map(s=>s&&s.tls?.credentialName),source:[],notes:['served by the mesh\'s ingress gateway ('+Object.entries(r.spec?.selector||{}).map(([k,v])=>k+'='+v).join(', ')+'), whose address is not part of this group']});
+   entry(r,'Mesh gateway',{hosts:servers.flatMap(s=>(s&&s.hosts||[]).map(h=>String(h).split('/').pop())),ports:servers.map(s=>s&&s.port?.number),tls:servers.map(s=>s&&s.tls?.credentialName),via:'the mesh\'s ingress gateway',notes:['served by the mesh\'s ingress gateway ('+Object.entries(r.spec?.selector||{}).map(([k,v])=>k+'='+v).join(', ')+'), whose address is not part of this group']});
   }
   else if(r.kind==='ServiceEntry'&&g===ISTIO)for(const h of r.spec?.hosts||[])outbound.push({namespace:nsOf(r),name:r.metadata.name,how:'Mesh ServiceEntry',to:String(h)});
  }
@@ -119,12 +120,12 @@ function plan(sourceRaw,members,options={}){
   if(ROUTES.includes(r.kind)&&g===GATEWAY_API){
    const hosts=uniq(r.spec?.hostnames||[]);if(!hosts.length)continue;
    for(const p of r.spec?.parentRefs||[]){const e=entries.find(x=>x.kind==='Gateway'&&x.how==='Gateway'&&x.name===p?.name&&x.namespace===(p?.namespace||nsOf(r)));
-    if(e)e.hosts=uniq([...e.hosts,...hosts]);else entry(r,r.kind,{hosts,source:[],notes:['attached to Gateway '+(p?.namespace||nsOf(r))+'/'+p?.name+', which is not in this group\'s namespaces']});}
+    if(e)e.hosts=uniq([...e.hosts,...hosts]);else entry(r,r.kind,{hosts,via:'Gateway '+(p?.namespace||nsOf(r))+'/'+p?.name,notes:['attached to Gateway '+(p?.namespace||nsOf(r))+'/'+p?.name+', which is not in this group\'s namespaces']});}
   }
   if(r.kind==='VirtualService'&&g===ISTIO){
    const gws=(r.spec?.gateways||[]).filter(x=>x&&x!=='mesh'),hosts=uniq(r.spec?.hosts||[]);if(!gws.length||!hosts.length)continue;
    for(const gw of gws){const [a,b]=String(gw).includes('/')?String(gw).split('/'):[nsOf(r),gw],e=entries.find(x=>x.how==='Mesh gateway'&&x.namespace===a&&x.name===b);
-    if(e)e.hosts=uniq([...e.hosts.filter(h=>h!=='*'),...hosts]);else entry(r,'VirtualService',{hosts,source:[],notes:['bound to mesh gateway '+a+'/'+b+', which is not in this group\'s namespaces']});}
+    if(e)e.hosts=uniq([...e.hosts.filter(h=>h!=='*'),...hosts]);else entry(r,'VirtualService',{hosts,via:'mesh gateway '+a+'/'+b,notes:['bound to mesh gateway '+a+'/'+b+', which is not in this group\'s namespaces']});}
   }
  }
  entries.sort((a,b)=>a.id.localeCompare(b.id));
@@ -134,14 +135,16 @@ function plan(sourceRaw,members,options={}){
  for(const e of entries)for(const host of e.hosts){
   if(host==='*')continue;
   const to=e.target;
-  records.push({host,now:e.source,then:to,type:(to||e.source).some(a=>!isIp(a))?'CNAME':'A',through:e.id});
+  records.push({host,now:e.source,then:to,via:e.via,type:e.via?null:(to||e.source).some(a=>!isIp(a))?'CNAME':'A',through:e.id});
  }
  records.sort((a,b)=>a.host.localeCompare(b.host)||a.through.localeCompare(b.through));
  const shared=new Map();for(const r of records)shared.set(r.host,(shared.get(r.host)||0)+1);
  for(const [host,n] of shared)if(n>1)warn('shared:'+host,'Several entry points for '+host,host+' is served by '+n+' entry points of this group. Check which one its DNS record points at today.');
  const nameless=entries.filter(e=>!e.hosts.filter(h=>h!=='*').length&&(e.how==='LoadBalancer'||e.how==='NodePort'));
  if(nameless.length)warn('nameless','Reached by address',plural(nameless.length,'entry point')+' ha'+(nameless.length===1?'s':'ve')+' no host name in the inventory: '+list(nameless.map(e=>e.id),3)+'. Whoever uses '+(nameless.length===1?'it':'them')+' knows an address or a DNS name kept elsewhere; both must be changed to the target\'s address.');
- if(entries.length&&!observed)warn('unobserved','Today\'s addresses are not in this inventory','The source inventory was collected by an older collector, or imported, and holds no addresses. Collect the source inventory again to see where each entry point is reached today.');
+ if(entries.some(e=>!e.via)&&!observed)warn('unobserved','Today\'s addresses are not in this inventory','The source inventory was collected by an older collector, or imported, and holds no addresses. Collect the source inventory again to see where each entry point is reached today.');
+ const outside=entries.filter(e=>e.via);
+ if(outside.length)warn('elsewhere','Addresses that are not this group\'s',plural(outside.length,'entry point')+' ('+list(outside.map(e=>e.id),3)+') '+(outside.length===1?'is':'are')+' reached through '+list(uniq(outside.map(e=>e.via)),3)+', which '+(uniq(outside.map(e=>e.via)).length===1?'is':'are')+' not in this group\'s namespaces. The address to put in DNS is that gateway\'s on the target: find it there, the Studio does not see it in this group.');
  const tls=uniq(entries.flatMap(e=>e.tls.map(s=>e.namespace+'/'+s)));
  if(tls.length)warn('tls','TLS certificates','The entry points use the certificates in '+plural(tls.length,'Secret')+': '+list(tls)+'. They arrive when the Studio brings the group up with Velero; with GitOps or your own deployment you create them on the target. The Studio reads no Secrets, so it cannot check them or their expiry.');
  // Which class on the target would serve each Ingress, and what its controller-only settings become.
@@ -163,8 +166,8 @@ function plan(sourceRaw,members,options={}){
   if(lost.length)warn('unserved',plural(lost.length,'Ingress','Ingresses')+' nobody would serve on the target',list(lost.map(x=>x.id+(x.class?' (class '+x.class+')':' (no class)')),3)+'. '+(classes.length?'The target has '+list(classes.map(c=>c.name),6)+(def?'':' and none is the default')+'. Set spec.ingressClassName for the target, in what you deploy there or after the Studio brings the group up; an Ingress without a serving class gets no address.':'The target has no IngressClass at all: install an ingress controller (Contour is the one VKS ships) before the cutover.'));
  }
  outbound.sort((a,b)=>(a.namespace+a.name).localeCompare(b.namespace+b.name));
- warn('outbound','Outbound addresses change','From the target the group\'s own calls come from other addresses. Firewalls, databases and partner systems that let the source\'s addresses in must let the target\'s in before the cutover. '+(outbound.length?'The inventory names '+plural(outbound.length,'outside destination')+' (listed below); ':'')+'what the application calls beyond what is written down as an object is not visible to the Studio.');
- return {namespaces,observed,entries,records,outbound,warnings,translation,summary:{entries:entries.length,hosts:shared.size,outbound:outbound.length,known:entries.filter(e=>e.target).length}};
+ warn('outbound','Outbound addresses change','From the target the group\'s own calls come from other addresses. Firewalls, databases and partner systems that let the source\'s addresses in must let the target\'s in before the cutover. '+(outbound.length?'The inventory names '+plural(outbound.length,'outside destination')+' (listed below); what':'What')+' the application calls beyond what is written down as an object is not visible to the Studio.');
+ return {namespaces,observed,entries,records,outbound,warnings,translation,summary:{entries:entries.length,hosts:shared.size,outbound:outbound.length,known:entries.filter(e=>e.target).length,own:entries.filter(e=>!e.via).length,act:warnings.filter(w=>w.level==='act').length}};
 }
 
 /** The DNS plan as CSV, for a change request. */
@@ -172,7 +175,7 @@ function csv(p){
  // A cell that begins like a formula is made plain text, so a spreadsheet does not run it.
  const q=v=>{const t=String(v??'');return '"'+(/^[=+\-@\t\r]/.test(t)?"'":'')+t.replace(/"/g,'""')+'"';};
  const rows=[['Host name','Record type','Points to now','Will point to','Entry point']];
- for(const r of p.records)rows.push([r.host,r.type,r.now.join(' ')||'unknown',r.then?r.then.join(' '):'known after the target check',r.through]);
+ for(const r of p.records)rows.push(r.via?[r.host,'','address of '+r.via+' (outside this group)','address of '+r.via+' on the target',r.through]:[r.host,r.type,r.now.join(' ')||'unknown',r.then?r.then.join(' '):'known after the target check',r.through]);
  for(const e of p.entries)if(!e.hosts.filter(h=>h!=='*').length)rows.push(['(no host name)','',e.source.join(' ')||'unknown',e.target?e.target.join(' '):'known after the target check',e.id]);
  return rows.map(r=>r.map(q).join(',')).join('\r\n')+'\r\n';
 }
