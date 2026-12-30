@@ -3,7 +3,7 @@ import { useState, type ReactNode } from 'react';
 export type Tone = 'danger' | 'warn' | 'ok' | 'plain';
 
 /** A command the operator may run, with a button to copy it. Nothing else is shown in this form. */
-export function Command({ text }: { text: string }) {
+export function Command({ text, label }: { text: string; /** What the copy button is called, for several lines. */ label?: string }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
     const done = () => { setCopied(true); setTimeout(() => setCopied(false), 2000); };
@@ -12,7 +12,7 @@ export function Command({ text }: { text: string }) {
   return (
     <div className="command">
       <pre className="mono">{text}</pre>
-      <button className="btn outline small" type="button" onClick={copy} aria-label={`Copy command: ${text}`}>{copied ? 'Copied' : 'Copy'}</button>
+      <button className="btn outline small" type="button" onClick={copy} aria-label={label ?? `Copy command: ${text}`}>{copied ? 'Copied' : 'Copy'}</button>
     </div>
   );
 }
@@ -27,6 +27,11 @@ export function Item({ tone, word, title, tag, open, children }: { tone: Tone; w
       </details>
     </li>
   );
+}
+
+/** Something worth reading once, kept out of the way of what is done every time. */
+export function More({ title, children, open }: { title: string; children: ReactNode; open?: boolean }) {
+  return <details className="more" open={open}><summary>{title}</summary><div className="more-body">{children}</div></details>;
 }
 
 /** A row of figures above a list. */

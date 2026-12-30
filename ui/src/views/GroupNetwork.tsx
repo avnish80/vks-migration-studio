@@ -128,7 +128,10 @@ export function GroupNetwork({ groupId, refresh, onSummary }: { groupId: string;
       {settle.length > 0 && (
         <section aria-label="To settle before the cutover">
           <h4>To settle before the cutover</h4>
-          <ul className="plain items">{settle.map(w => <Item key={w.id} tone="warn" word="to settle" title={w.title} open><p>{w.detail}</p></Item>)}</ul>
+          <ul className="plain items">{settle.map(w => w.id === 'unserved' && view.translation
+            // Said in full where the Ingress is listed; here it is only counted among what is to settle.
+            ? <Item key={w.id} tone="warn" word="to settle" title={w.title}><p>Listed under "Ingresses on the target", with what to do.</p></Item>
+            : <Item key={w.id} tone="warn" word="to settle" title={w.title} open><p>{w.detail}</p></Item>)}</ul>
         </section>
       )}
       {know.length > 0 && (

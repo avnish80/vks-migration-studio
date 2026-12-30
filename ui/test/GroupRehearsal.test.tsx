@@ -26,7 +26,9 @@ describe('group rehearsal', () => {
   it('starts only once it is understood that a second copy of the application runs, and says where', async () => {
     render(<GroupRehearsal group={group()} busy={false} run={run} />);
     expect(screen.getByText(/in namespaces of its own \(shop-rehearsal\)/)).toBeTruthy();
-    expect(screen.getByText('Cut off from the network.')).toBeTruthy();
+    // What is read once is a click away; what it does and where is in view.
+    expect((screen.getByText('Cut off from the network.').closest('details') as HTMLDetailsElement).open).toBe(false);
+    expect(screen.getByText('What a rehearsal does, leaves out and needs')).toBeTruthy();
     const start = screen.getByRole('button', { name: 'Start a rehearsal' }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
     fireEvent.click(screen.getByLabelText(/A second copy of this application may start on the target/));
@@ -40,6 +42,7 @@ describe('group rehearsal', () => {
     expect(screen.getByText('2 min')).toBeTruthy();
     expect(screen.getByText('kubectl --context lab-target -n shop-rehearsal get pods,pvc')).toBeTruthy();
     expect(screen.getByText('kubectl --context lab-target delete namespace shop-rehearsal')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Copy the commands to end the rehearsal' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Start a rehearsal' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Look again' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'I removed it: check' }));

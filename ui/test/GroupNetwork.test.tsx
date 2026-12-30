@@ -87,8 +87,14 @@ describe('network plan', () => {
     first.unmount();
     // A target with no ingress controller at all is said plainly, with what to do.
     answer = view({ entries: [entry({})], summary: { entries: 1, hosts: 1, outbound: 0, known: 0, own: 1, act: 1 }, translation: { classes: [], how, ingresses: [{ id: 'shop/web', class: null, status: 'unnamed', servedBy: null, suggest: null, settings: [] }] } });
+    answer = { ...(answer as GroupNetworkView), warnings: [{ id: 'unserved', title: '1 Ingress nobody would serve on the target', detail: 'shop/web (no class). The target has no IngressClass at all.', level: 'act' }, outbound] };
     render(<GroupNetwork groupId="g1" />);
     expect((await screen.findByRole('region', { name: 'Ingresses on the target', hidden: true })).textContent).toContain('Names no class, and the target has no ingress controller at all (no IngressClass). Install one before the cutover; Contour is the one VKS ships.');
+    // It is said in full once, where the Ingress is listed; among what is to settle it is only counted.
+    const settle = region('To settle before the cutover');
+    expect(settle.textContent).toContain('1 Ingress nobody would serve on the target');
+    expect(settle.textContent).toContain('Listed under "Ingresses on the target", with what to do.');
+    expect(settle.textContent).not.toContain('The target has no IngressClass at all.');
   });
 
   it('says so when nothing reaches the group, lists what it reaches outside, and tells an old inventory apart', async () => {

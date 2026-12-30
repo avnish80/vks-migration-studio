@@ -357,3 +357,24 @@ ul.plain.entries > li.entry { display: flex; flex-wrap: wrap; gap: 6px 24px; ali
 .entry-flow { flex: 0 1 auto; text-align: right; white-space: nowrap; }
 @media (max-width: 760px) { .entry-flow { white-space: normal; text-align: left; } }
 .flow-arrow { color: var(--muted); margin: 0 8px; }
+
+/* The work of a stage: what is done every time is in view, what is read once is a click away. */
+.stage-part + .stage-part { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--border-soft); }
+.stage-part > h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+.stage-part > h3 .tag, .tag { font-size: 11px; font-weight: 400; color: var(--muted); border: 1px solid var(--border-soft); border-radius: 2px; padding: 0 6px; }
+.lead { margin: 0 0 10px; max-width: 92ch; color: var(--muted); }
+.more { margin: 8px 0 12px; }
+.more > summary { cursor: pointer; color: var(--action); font-size: 13px; }
+.more-body { margin-top: 6px; padding: 10px 14px; border-left: 3px solid var(--border-soft); max-width: 92ch; }
+.more-body ul.plain li { padding: 4px 0; }
+.options { border: 0; padding: 0; margin: 14px 0 12px; display: grid; gap: 6px; max-width: 92ch; }
+.options legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
+.option { margin: 0; display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--radius); cursor: pointer; }
+.option:hover { background: var(--nav-bg); }
+.option.on { border-color: var(--action); background: var(--info-bg); }
+.option input { margin: 3px 0 0; flex: none; width: auto; }
+.option > span { flex: 1; min-width: 0; }
+.option strong { display: block; font-weight: 600; }
+.option .hint { display: block; margin-top: 2px; }
+.checklist .more { margin: 4px 0 0; }
+.checklist .command, .go-back .command { max-width: 110ch; }
