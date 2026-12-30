@@ -184,4 +184,8 @@ assert.deepStrictEqual(by(r,'extended-resources').commands,['kubectl --context t
 assert.deepStrictEqual(by(r,'classes').commands,['kubectl --context tgt get priorityclass,runtimeclass']);
 // ---- one of something takes a singular verb
 const one=by(R.check(inv([...base,{apiVersion:'networking.k8s.io/v1',kind:'Ingress',metadata:meta('shop','a'),spec:{rules:[{host:'a.example.com'}]}}]),inv(target),members),'ingress-class');
-assert.match(one.detail,/^1 Ingress names no class/);
+assert.match(one.detail,/^1 Ingress names no class, and the target has no ingress controller at all \(no IngressClass\): shop\/a\. It would get no address there\./);
+assert.deepStrictEqual([one.status,one.fix],['missing','Install an ingress controller on the target before the cutover; Contour is the one VKS ships. The Studio installs nothing.']);
+// With a controller there but no default class, which one serves it is for the operator to say.
+const some=by(R.check(inv([...base,{apiVersion:'networking.k8s.io/v1',kind:'Ingress',metadata:meta('shop','a'),spec:{rules:[{host:'a.example.com'}]}}]),inv([...target,ic('contour')]),members),'ingress-class');
+assert.deepStrictEqual([some.status,/^1 Ingress names no class and the target has no default IngressClass/.test(some.detail)],['review',true]);

@@ -88,7 +88,8 @@ function plan(sourceRaw,members,options={}){
     entry(r,'NodePort',{ports:np,source:[],notes:['reached on every node at port '+list(np.map(String))]});
     warn('nodeport:'+where,'Node ports on '+where,'This Service is reached on the nodes\' own addresses at port '+list(np.map(String))+'. The target\'s nodes have other addresses: whatever sends traffic there (an outside load balancer, a firewall rule) must be pointed at the target\'s nodes.');
    }else if(type==='ExternalName'&&r.spec?.externalName)outbound.push({namespace:nsOf(r),name:r.metadata.name,how:'ExternalName Service',to:String(r.spec.externalName)});
-   else if(type==='ClusterIP'&&!r.spec?.selector&&r.spec?.clusterIP!=='None')outbound.push({namespace:nsOf(r),name:r.metadata.name,how:'Service with endpoints set by hand',to:'addresses in its Endpoints (not in the inventory)'});
+   // default/kubernetes is the cluster's own API server, which every cluster has: not something the group reaches outside.
+   else if(type==='ClusterIP'&&!r.spec?.selector&&r.spec?.clusterIP!=='None'&&!(nsOf(r)==='default'&&r.metadata.name==='kubernetes'))outbound.push({namespace:nsOf(r),name:r.metadata.name,how:'Service with endpoints set by hand',to:'addresses in its Endpoints (not in the inventory)'});
   }
   else if(r.kind==='Ingress'){
    const hosts=(r.spec?.rules||[]).map(x=>x&&x.host),tls=(r.spec?.tls||[]).map(x=>x&&x.secretName),cls=r.spec?.ingressClassName||ann['kubernetes.io/ingress.class']||null;

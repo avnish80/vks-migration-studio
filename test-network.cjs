@@ -83,6 +83,10 @@ assert.match(e.notes[0],/istio=ingressgateway/);assert.strictEqual(p.entries.len
 // ---- outbound: only what is written down as an object
 p=N.plan(inv([...base,svc('shop','pay',{type:'ExternalName',externalName:'pay.partner.example',selector:undefined}),{apiVersion:'v1',kind:'Service',metadata:meta('shop','legacy-db'),spec:{ports:[{port:5432}]}},{apiVersion:'v1',kind:'Service',metadata:meta('shop','headless'),spec:{clusterIP:'None',ports:[{port:1}]}},{apiVersion:'networking.istio.io/v1',kind:'ServiceEntry',metadata:meta('shop','ext'),spec:{hosts:['api.stripe.example']}}]),members);
 assert.deepStrictEqual(p.outbound.map(o=>[o.name,o.how,o.to]),[['ext','Mesh ServiceEntry','api.stripe.example'],['legacy-db','Service with endpoints set by hand','addresses in its Endpoints (not in the inventory)'],['pay','ExternalName Service','pay.partner.example']]);
+// The cluster's own API server Service is not an outside destination; a Service of that name elsewhere is.
+p=N.plan(inv([dep('default','web'),{apiVersion:'v1',kind:'Service',metadata:meta('default','kubernetes'),spec:{ports:[{port:443}]}}]),['default/Deployment/web']);assert.deepStrictEqual(p.outbound,[]);
+assert.strictEqual(N.plan(inv([...base,{apiVersion:'v1',kind:'Service',metadata:meta('shop','kubernetes'),spec:{ports:[{port:443}]}}]),members).outbound.length,1);
+p=N.plan(inv([...base,svc('shop','pay',{type:'ExternalName',externalName:'pay.partner.example',selector:undefined}),{apiVersion:'v1',kind:'Service',metadata:meta('shop','legacy-db'),spec:{ports:[{port:5432}]}},{apiVersion:'networking.istio.io/v1',kind:'ServiceEntry',metadata:meta('shop','ext'),spec:{hosts:['api.stripe.example']}}]),members);
 assert.match(W(p,'outbound').detail,/names 3 outside destinations \(listed below\); what the application calls/);assert.match(W(N.plan(inv(base),members),'outbound').detail,/before the cutover\. What the application calls/);assert.match(W(p,'outbound').detail,/not visible to the Studio/);
 
 // ---- the DNS plan as a table for a change request

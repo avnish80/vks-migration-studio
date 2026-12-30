@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api, type AppGroup } from '../api';
 import { behind } from './SyncPanel';
+import { Command, More } from './parts';
 
 const SOURCES: { value: 'velero' | 'gitops' | 'manual'; label: string; hint: string }[] = [
   { value: 'velero', label: 'The Studio brings it up, with Velero', hint: 'It backs up the namespaces\' objects while the application runs and restores them on the target after the data. Secrets and configuration go through your S3 bucket, never through the Studio. The group must cover its whole namespaces.' },
@@ -53,9 +54,9 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
   const traffic = (c?.addresses ?? []).filter(a => !a.monitoring), scraped = (c?.addresses ?? []).filter(a => a.monitoring);
 
   return (
-    <section aria-label="Cutover">
-      <h3>Cut over this group</h3>
-      <p className="hint">The real move, one step at a time. You stop the application on the source and switch traffic; the Studio checks, moves the data and, if you choose so, brings the application up. It stops nothing, deletes nothing and switches no traffic.</p>
+    <section aria-label="Cutover" className="stage-part">
+      <h3>Cut over this group <span className="tag">the real move</span></h3>
+      <p className="lead">One step at a time. You stop the application on the source and switch traffic; the Studio checks, moves the data and, if you choose so, brings the application up. It stops nothing, deletes nothing and switches no traffic.</p>
       {c && !open && <p>Last cutover: {STATE[c.state] ?? c.state}{c.closedAt ? ` · ${new Date(c.closedAt).toLocaleString()}` : ''}</p>}
       {c?.state === 'Completed' && (
         <details>
@@ -67,14 +68,14 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
         <details>
           <summary>Rollback commands of the last cutover, for reference</summary>
           <p className="hint">The engine runs none of these. They remove what runs on the target; Services, ConfigMaps, Secrets and volumes stay there. Whatever was written on the target since it came up is not on the source.</p>
-          <pre className="mono">{c.rollback.join('\n')}</pre>
+          <Command text={c.rollback.join('\n')} label="Copy the rollback commands" />
         </details>
       )}
       {!open && held && <p className="hint">{held}</p>}
       {!open && !held && c?.state !== 'Completed' && (
         <>
-          <fieldset><legend>How the application gets onto the target</legend>
-            {SOURCES.map(s => <label key={s.value} className="check"><input type="radio" name="cutover-source" checked={source === s.value} onChange={() => setSource(s.value)} /> {s.label} <span className="hint">{s.hint}</span></label>)}
+          <fieldset className="options"><legend>How the application gets onto the target</legend>
+            {SOURCES.map(s => <label key={s.value} className={`option${source === s.value ? ' on' : ''}`}><input type="radio" name="cutover-source" checked={source === s.value} onChange={() => setSource(s.value)} /><span><strong>{s.label}</strong><span className="hint">{s.hint}</span></span></label>)}
           </fieldset>
           <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => void run(() => post('/cutover', { source }))}>Begin cutover</button><span className="hint">Beginning changes nothing on either cluster: it opens the list of steps. The downtime starts only when you stop the application.</span></div>
         </>
@@ -100,14 +101,17 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
                 <li key={s.key} className={s.status === 'done' || s.status === 'not-needed' ? 'done' : now ? 'now' : 'later'} aria-current={now ? 'step' : undefined}>
                   <strong>{s.title}</strong> <span className={`badge ${s.status === 'done' ? 'ok' : now ? 'warn' : ''}`}>{s.status === 'done' ? 'done' : s.status === 'not-needed' ? 'not needed' : now ? 'now' : 'later'}</span>
                   {s.at && <span className="hint"> {new Date(s.at).toLocaleString()}</span>}
-                  <p className="hint">{s.status !== 'done' && s.blocked && !(s.key === 'data' && move && step('frozen')?.status === 'done') ? s.blocked : s.detail}</p>
+                  {/* A step that is not yet due says why it waits; what it will do is one click away. */}
+                  {s.status === 'done' || s.status === 'not-needed' || now
+                    ? <p className="hint">{s.status !== 'done' && s.blocked && !(s.key === 'data' && move && step('frozen')?.status === 'done') ? s.blocked : s.detail}</p>
+                    : <>{s.blocked && <p className="hint">{s.blocked}</p>}{s.detail && s.detail !== s.blocked && <More title="What this step does"><p className="hint">{s.detail}</p></More>}</>}
                   {act?.state === 'Running' && <p role="status">Running… {act.note}</p>}
                   {act && (act.state === 'Refused' || act.state === 'Failed') && s.status !== 'done' && <div className="alert warn" role="status">{act.state === 'Refused' ? 'Refused, nothing was changed: ' : 'Failed: '}{act.note}</div>}
                   {s.key === 'frozen' && s.status !== 'done' && (c.stop?.length ?? 0) > 0 && (
                     <details open={isNext}>
                       <summary>Commands to stop it on the source</summary>
                       <p className="hint">You run these, in this order; the engine does not. {managed.length > 0 ? 'A line that starts with # names what manages part of this group and would start it again: deal with that first.' : 'If an operator or a GitOps tool manages a workload, stop it there, or it is started again.'}</p>
-                      <pre className="mono">{(c.stop ?? []).join('\n')}</pre>
+                      <Command text={(c.stop ?? []).join('\n')} label="Copy the commands to stop it" />
                     </details>
                   )}
                   {s.key === 'bringup' && isNext && c.source !== 'velero' && (
@@ -167,7 +171,7 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
             {c.rollback.length > 0 ? (
               <>
                 <p className="hint">Run these yourself, in this order; the Studio deletes nothing on the target and starts nothing on the source. They remove what runs on the target; Services, ConfigMaps, Secrets and the volumes there stay until you delete them. Whatever was written on the target since it came up is not on the source.</p>
-                <pre className="mono">{c.rollback.join('\n')}</pre>
+                <Command text={c.rollback.join('\n')} label="Copy the rollback commands" />
                 <div className="actions"><button className="btn outline" type="button" disabled={!idle} onClick={() => setAsk({ at: 'end', title: 'Record the rollback', text: 'Say this once you have removed the application from the target and started it on the source again. The cutover is then closed as rolled back.', yes: 'I rolled it back', work: () => post('/cutover/rollback', { confirmGroup: group.name, sourceRestarted: true }) })}>Record the rollback</button></div>
               </>
             ) : (
