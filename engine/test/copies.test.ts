@@ -662,7 +662,7 @@ describe('volume copies', () => {
     await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: more });
     r = await ready();
     expect(r.ready).toBe(false);
-    expect(r.summary.missing).toBe(2);
+    expect(r.summary.missing).toBe(3);   // with the namespace above
     expect(by(r, 'operator:db.example.com/v1/Database')).toMatchObject({ status: 'missing' });
     expect(by(r, 'cluster-access')?.commands).toEqual(['kubectl --context lab-source get clusterrolebinding app-nodes clusterrole/node-reader -o yaml']);
     // The chosen class is no longer on the target: seen as soon as its inventory is collected again.
