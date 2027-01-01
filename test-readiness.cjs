@@ -23,7 +23,14 @@ assert.strictEqual(by(r,'storage-class').status,'pass');
 assert.strictEqual(by(r,'cluster-access').status,'pass');
 assert.strictEqual(by(r,'pod-security:shop').status,'pass');
 assert.match(by(r,'pod-security:shop').detail,/restricted level/);
-assert.strictEqual(by(r,'namespaces').status,'note');   // created at bring-up, or by the operator for a sync
+assert.strictEqual(by(r,'namespaces').status,'note');   // created at bring-up: this group has no volume to copy into it
+// A volume that is copied directly needs its namespace before the data stage; one moved with Velero does not.
+{const src=inv([ns('shop'),workload('Deployment','shop','web',{containers:[{name:'c',image:'a:1'}]})]),tgt=inv(target);
+ let n=by(R.check(src,tgt,members,{claims:[{namespace:'shop',name:'data',targetClass:null,copied:true}],sourceContext:'src',targetContext:'tgt'}),'namespaces');
+ assert.deepStrictEqual([n.status,n.commands],['missing',['scripts/group-logins.sh src tgt shop --allow-pod-security --create-target-namespaces']]);
+ assert.match(n.detail,/^1 namespace with volumes is not on the target: shop\. A direct copy writes into the namespace/);assert.match(n.fix,/^Create it with the labels, quotas and policies it needs/);
+ assert.strictEqual(by(R.check(src,tgt,members,{claims:[{namespace:'shop',name:'data',targetClass:null,copied:false}]}),'namespaces').status,'note');
+ assert.strictEqual(by(R.check(src,tgt,members,{claims:[{namespace:'shop',name:'data',targetClass:null,copied:true}]}),'namespaces').commands,undefined,'without the contexts there is no command to show');}
 assert.match(by(r,'images').detail,/harbor\.lab\.example/);assert.strictEqual(by(r,'images').status,'note');
 assert.strictEqual(by(r,'network-policy').status,'note');
 // Only the group's own workloads count: another namespace's needs are not this group's.

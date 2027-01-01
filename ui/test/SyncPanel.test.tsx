@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { behind, syncLine, SyncPanel } from '../src/views/SyncPanel';
+import { behind, finalCopyNote, progressLine, syncLine, SyncPanel } from '../src/views/SyncPanel';
 import { GroupCutover } from '../src/views/GroupCutover';
 import { GoneWorkloads } from '../src/views/Project';
 import { nextStep, stagesOf } from '../src/groupStage';
@@ -72,7 +72,24 @@ describe('keep in sync', () => {
     unmount();
     render(<GroupCutover group={g} busy={false} run={run} />);
     expect(screen.getByRole('button', { name: 'Run the final copy' })).toBeTruthy();
-    expect(screen.getByText(/The final copy sends only what changed since/)).toBeTruthy();
+    // It says what to plan for, from the pass that was measured: not that the final copy is quick.
+    expect(screen.getByText(/Plan the downtime for the final copy at about the time the last pass took \(42 s\), plus the bring-up/)).toBeTruthy();
+  });
+
+  it('says how far a running copy is, from what its log reports, and always since when it runs', () => {
+    const at = '2026-12-24T09:57:00Z';
+    expect(progressLine({ phase: 'seed', startedAt: at, progress: null }, NOW)).toBe('running for 3 min');
+    expect(progressLine({ phase: 'seed', startedAt: at, progress: { percent: 19 } }, NOW)).toBe('19% · running for 3 min');
+    expect(progressLine({ phase: 'seed', startedAt: at, progress: { percent: 19, bytes: 2_157_327_132, total: 11_354_353_326, bytesPerSecond: 10_990_000, secondsLeft: 187 } }, NOW)).toBe('19% · 2.2 GB of 11 GB · 11 MB/s · about 3 min left · running for 3 min');
+    expect(progressLine({ phase: 'final', startedAt: '2026-12-24T09:59:30Z', progress: { percent: 100, secondsLeft: 0 } }, NOW)).toBe('100% · running for 30 s');
+    // A pass that was measured is what the downtime is planned with; before one, it is said in general.
+    expect(finalCopyNote(sync({ volumes: [volume({ seconds: 660 }), volume({ claimId: 'x', seconds: 42 })] }))).toMatch(/the last pass took \(11 min\)/);
+    expect(finalCopyNote(sync({ volumes: [volume({ seconds: null })] }))).toMatch(/for a database, plan for about as long as a pass takes/);
+    // In the table, next to "copying now".
+    const g = group({ sync: sync({ volumes: [volume({ running: true, copy: 'Seeding' })] }) });
+    const withProgress = { ...g, volumes: { ...g.volumes, items: g.volumes.items.map(v => ({ ...v, copy: 'Seeding', running: { phase: 'seed', startedAt: new Date(Date.now() - 125_000).toISOString(), progress: { percent: 42, bytesPerSecond: 23_000_000 } } })) } } as AppGroup;
+    render(<SyncPanel group={withProgress} busy={false} run={run} />);
+    expect(screen.getByText(/^42% · 23 MB\/s · running for 2 min$/)).toBeTruthy();
   });
 
   it('says that the final copy runs instead of offering it again, and names what failed', () => {

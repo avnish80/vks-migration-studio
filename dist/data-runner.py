@@ -446,7 +446,16 @@ def attempt(command,r,log,binary,journal,receipt,relaxed):
                 receipt['reason']='A claim was replaced while the copy ran. Do not use the target copy.'
             elif r['phase']=='final' and users(src['context'],src['namespace'],src['claim']):
                 receipt['reason']='A Pod started using the source claim during the final copy: the copy may be incomplete. Stop it and run the final copy again.'
-            else:receipt['status']='Passed'
+            else:
+                receipt['status']='Passed'
+                if r['phase']=='final':
+                    # The copy's own Pods take a moment to go. Until they are gone the volume is still attached for
+                    # them, and the application could not have it on another node: the volume counts as moved only then.
+                    try:left=users(dst['context'],dst['namespace'],dst['claim'],int(r.get('settleSeconds',90)))
+                    except Refused:left=[]
+                    if left:
+                        receipt['held']=left[:10]
+                        receipt['warning']=(receipt.get('warning','')+' ').lstrip()+'The copy is complete, but '+', '.join(left[:3])+' still '+('holds' if len(left)==1 else 'hold')+' the volume on the target. The bring-up waits until it is gone.'
     except Refused as e:
         if receipt['status']!='Failed':receipt['status']='Refused'
         receipt['reason']=str(e)

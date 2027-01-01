@@ -245,7 +245,7 @@ describe('volume copies', () => {
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(409);
     expect(await statuses()).toEqual({ capture: 'ready', frozen: 'blocked', data: 'blocked', bringup: 'blocked', check: 'blocked', complete: 'blocked' });
     // The commands to stop the source are shown until it is checked as stopped; the engine never runs them.
-    expect((await view()).cutover.stop).toEqual(['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app scale statefulset/db --replicas=0', 'kubectl --context lab-source -n app get pods --watch   # until none is left']);
+    expect((await view()).cutover.stop).toEqual(['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app scale statefulset/db --replicas=0', 'kubectl --context lab-source -n app get pods   # repeat until none is left; finished Job Pods may stay']);
     expect((await view()).pilotsPassed).toBe(0);
     expect((await view()).cutover).toMatchObject({ state: 'Open', source: 'velero', next: 'capture', rollback: [], addresses: [] });
 
@@ -422,9 +422,17 @@ describe('volume copies', () => {
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));
     const refused = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
     expect(refused.statusCode).toBe(409);
-    expect(refused.json().message).toContain('scripts/data-kubeconfig.sh lab-target app target --allow-pod-security');
+    expect(refused.json().message).toBe('The engine has no data login for app (target). Create and add them with: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
     expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app']));
+    // A login that is there but may not do what the chosen way of copying needs is said now, not by a failed pass.
+    fs.writeFileSync(path.join(dir, 'lab-source-data-app.admin'), '');
+    const lacking = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
+    expect(lacking.statusCode).toBe(409);
+    expect(lacking.json().message).toBe('The data logins are not ready: app (target): may not run the copy Pods. Nothing was started. Run this again, which only updates their rights: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
+    expect((await view()).loginCommand).toBe('scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    fs.writeFileSync(path.join(dir, 'lab-target-data-app.admin'), '');
 
     const on = await call('POST', `/api/groups/${gid}/sync`, { intervalMinutes: 15, relaxPodSecurity: true });
     expect(on.statusCode, on.body).toBe(201);
@@ -518,7 +526,7 @@ describe('volume copies', () => {
     expect(velero.statusCode).toBe(409);
     expect(velero.json().message).toContain('Velero restores whole namespaces');
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' })).statusCode).toBe(201);
-    expect((await view()).cutover).toMatchObject({ partial: true, problem: null, stop: ['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app get pods --watch   # until the Pods of these workloads are gone'] });
+    expect((await view()).cutover).toMatchObject({ partial: true, problem: null, stop: ['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app get pods   # repeat until the Pods of these workloads are gone'] });
     await call('POST', `/api/groups/${gid}/cutover/frozen`);
     for (let i = 0; i < 200 && (await view()).lastAction.state === 'Running'; i++) await new Promise(r => setTimeout(r, 25));
     expect(JSON.parse(fs.readFileSync(path.join(dir, 'cutover-frozen-request.json'), 'utf8'))).toMatchObject({ partial: true, workloads: [{ kind: 'Deployment', name: 'web' }], claims: [{ name: 'uploads' }] });

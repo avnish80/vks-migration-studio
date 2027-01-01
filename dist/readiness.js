@@ -89,7 +89,10 @@ function check(sourceRaw,targetRaw,members,options={}){
 
  // ---- Platform
  const created=namespaces.filter(n=>targetNs.has(n)),absent=namespaces.filter(n=>!targetNs.has(n));
- add('Platform','namespaces','Namespaces',absent.length?'note':'pass',absent.length?plural(absent.length,'namespace')+' not on the target yet: '+list(absent)+'. A sync needs it created first; when the Studio brings the group up, Velero creates it with the source\'s labels.':'On the target: '+list(created)+'.');
+ // A direct copy writes into the namespace before the group is brought up: for it, the namespace has to be there first.
+ const needed=absent.filter(n=>(options.claims||[]).some(c=>c&&c.namespace===n&&c.copied===true));
+ if(needed.length)add('Platform','namespaces','Namespaces','missing',plural(needed.length,'namespace')+' with volumes '+(needed.length===1?'is':'are')+' not on the target: '+list(needed)+'. A direct copy writes into the namespace, so it has to exist before the data stage; the data logins cannot be created without it either.','Create '+(needed.length===1?'it':'them')+' with the labels, quotas and policies '+(needed.length===1?'it needs':'they need')+', or let the login command do it with the source\'s Pod Security labels.',options.sourceContext&&options.targetContext?['scripts/group-logins.sh '+options.sourceContext+' '+options.targetContext+' '+needed.join(',')+' --allow-pod-security --create-target-namespaces']:null);
+ else add('Platform','namespaces','Namespaces',absent.length?'note':'pass',absent.length?plural(absent.length,'namespace')+' not on the target yet: '+list(absent)+'. When the Studio brings the group up, Velero creates '+(absent.length===1?'it':'them')+' with the source\'s labels; with GitOps or your own deployment it is yours to create.':'On the target: '+list(created)+'.');
 
  // Operators: a workload that an operator made needs that operator, and so its API, on the target.
  const owners=new Map();

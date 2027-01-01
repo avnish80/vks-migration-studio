@@ -8,7 +8,7 @@ import { GroupNetwork, type NetworkMark } from './GroupNetwork';
 import { Tabs, type Tone } from './parts';
 import { MethodAdviser } from './MethodAdviser';
 
-const ACTION: Record<string, string> = { sync: 'Sync', prepare: 'Copies made ready', seed: 'Copy', final: 'Final copy', velero: 'Volumes moved with Velero', 'pilot-plan': 'Pilot planned', 'pilot-validate': 'Pilot: target checked', 'pilot-deploy': 'Pilot started on the target',
+const ACTION: Record<string, string> = { sync: 'Syncing turned on', prepare: 'Copies made ready', seed: 'Copy', final: 'Final copy', velero: 'Volumes moved with Velero', 'pilot-plan': 'Pilot planned', 'pilot-validate': 'Pilot: target checked', 'pilot-deploy': 'Pilot started on the target',
   'rehearsal-up': 'Rehearsal', 'rehearsal-check': 'Rehearsal looked at again', 'rehearsal-ended': 'Rehearsal ended', 'pilot-inspect': 'Pilot looked at', 'pilot-cleanup': 'Pilot cleaned up', 'cutover-capture': 'Objects captured', 'cutover-frozen': 'Stopped check', 'cutover-bringup': 'Brought up on the target', 'cutover-check': 'Target check', 'cutover-deployed': 'You deployed it on the target', 'cutover-complete': 'Cutover completed' };
 const RESULT: Record<string, string> = { Running: 'running…', Done: 'done', Refused: 'refused', Failed: 'failed' };
 
@@ -64,7 +64,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
   };
   const show = (to: GroupPageStage) => { setChosen(to); setTab('steps'); setTimeout(() => document.getElementById('stage-work')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }), 0); };
   const chosenAll = group.volumes.count > 0 && group.volumes.decided >= group.volumes.count, cutOver = group.cutover?.state === 'Completed';
-  const adviser = stage === 'data' && group.volumes.count > 0 && !cutOver && <MethodAdviser groupId={groupId} collapsed={chosenAll} refresh={JSON.stringify(group.volumes.byMethod)} onDecided={reload} />;
+  const adviser = stage === 'data' && group.volumes.count > 0 && !cutOver && <MethodAdviser groupId={groupId} collapsed={chosenAll} measuredSeconds={Math.max(0, ...(group.sync?.volumes ?? []).map(v => v.seconds ?? 0)) || null} refresh={JSON.stringify(group.volumes.byMethod)} onDecided={reload} />;
   // Older engines report only the last action.
   const activity = group.history?.length ? group.history : last ? [{ id: last.id, kind: last.kind, state: last.state, at: last.at, note: last.note }] : [];
   // The final copy's action is over once its checks passed and the copies were started; what counts is the copies.
@@ -93,7 +93,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
       <div className="card"><StageStrip group={group} selected={open === 'steps' ? stage : undefined} onSelect={to => { setChosen(to); setTab('steps'); }} /></div>
       <Tabs label="This group" tabs={tabs} value={open} onChange={setTab} />
       {/* Both stay mounted, so that their tabs can say what they hold before they are opened. */}
-      {!cutOver && <div role="tabpanel" id="panel-readiness" aria-labelledby="tab-readiness" hidden={open !== 'readiness'}><GroupReadiness groupId={groupId} refresh={snapshotId} onSummary={setReady} /></div>}
+      {!cutOver && <div role="tabpanel" id="panel-readiness" aria-labelledby="tab-readiness" hidden={open !== 'readiness'}><GroupReadiness groupId={groupId} refresh={JSON.stringify([snapshotId, (group.volumes?.items ?? []).map(v => [v.id, v.method, v.decided])])} onSummary={setReady} /></div>}
       <div role="tabpanel" id="panel-network" aria-labelledby="tab-network" hidden={open !== 'network'}><GroupNetwork groupId={groupId} refresh={JSON.stringify([snapshotId, group.cutover?.state ?? null, group.cutover?.next ?? null])} onSummary={setNet} /></div>
       <div role="tabpanel" id="panel-activity" aria-labelledby="tab-activity" hidden={open !== 'activity'}>
         <div className="card">

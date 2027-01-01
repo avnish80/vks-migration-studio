@@ -114,7 +114,7 @@ export function stopCommands(context: string, members: string[], managed: Record
   out.push(...parts.filter(w => managed[w.id]?.by !== 'operator').map(scale));
   const owners = [...new Set(owned.map(w => `${managed[w.id]!.kind}/${managed[w.id]!.name}`))].sort();
   if (owned.length) out.push(`# ${owners.join(', ')}: an operator runs the workloads below and starts them again while it runs. Stop that operator first (it is stopped above if it is in this group), then:`, ...owned.map(scale));
-  out.push(...namespaces.map(ns => `kubectl --context ${context} -n ${ns} get pods --watch   # until ${partial ? 'the Pods of these workloads are gone' : 'none is left'}`));
+  out.push(...namespaces.map(ns => `kubectl --context ${context} -n ${ns} get pods   # repeat until ${partial ? 'the Pods of these workloads are gone' : 'none is left; finished Job Pods may stay'}`));
   return out;
 }
 

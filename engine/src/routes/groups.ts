@@ -3,7 +3,9 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Config } from '../config.js';
 import type { Core } from '../core.js';
 import type { DB } from '../db/index.js';
-import { changeSync, DEFAULT_INTERVAL, startSync, syncView } from '../sync.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { changeSync, DEFAULT_INTERVAL, loginCommand, startSync, syncView } from '../sync.js';
 import { claimUids, copiesCountFrom, movedClaims, targetInUse } from '../moved.js';
 import { isGone, latestSourceSnapshot } from '../inventory.js';
 import { getBlob } from '../blobs.js';
@@ -133,6 +135,18 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
       contexts = new Set((await listContexts(config)).map(c => c.name));
     } catch { /* kubeconfig unreadable: logins are shown as unknown */ }
 
+    // A copy that runs now: since when, and how far its log says it is.
+    const parse = (core.modules.progress as { parse: (text: string) => Record<string, number> | null }).parse;
+    const runningCopies = new Map<string, { phase: string; startedAt: string; progress: Record<string, number> | null }>();
+    for (const a of await db.selectFrom('copy_attempts').innerJoin('copies', 'copies.id', 'copy_attempts.copy_id').select(['copies.claim_id as claim_id', 'copy_attempts.copy_id as copy_id', 'copy_attempts.n as n', 'copy_attempts.phase as phase', 'copy_attempts.started_at as started_at'])
+      .where('copies.project_id', '=', p.id).where('copy_attempts.status', '=', 'Running').execute()) {
+      let progress: Record<string, number> | null = null;
+      try {
+        const file = path.join(config.dataDir, 'copies', a.copy_id, String(a.n), 'copy.log'), size = fs.statSync(file).size, fd = fs.openSync(file, 'r');
+        try { const buf = Buffer.alloc(Math.min(size, 16384)); fs.readSync(fd, buf, 0, buf.length, size - buf.length); progress = parse(buf.toString('utf8')); } finally { fs.closeSync(fd); }
+      } catch { progress = null; }   // no log yet
+      runningCopies.set(a.claim_id, { phase: a.phase, startedAt: a.started_at, progress });
+    }
     const actions = await lastActions(db, p.id);
     const history = await recentActions(db, p.id);
     // A pilot that passed still counts after it was cleaned up and its run closed.
@@ -180,9 +194,10 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
           volumes: {
             count: mine.length, gib: Math.round(mine.reduce((n, v) => n + (v.gib ?? 0), 0) * 10) / 10, decided: mine.filter(v => decided.has(v.id)).length,
             byMethod: count(methodOf), copies: count(v => copyOf(g.id, v.id) ?? 'No copy'),
-            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyOf(g.id, v.id) })),
+            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyOf(g.id, v.id), running: runningCopies.get(v.id) ?? null })),
           },
           cutover: cutovers.get(g.id) ?? null, rehearsal: rehearsals.get(g.id) ?? null, sync: syncs.get(g.id) ?? null,
+          loginCommand: clusters.source && clusters.target && copyNamespaces.length ? loginCommand(clusters.source, clusters.target, copyNamespaces, true) : null,
           logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
             const cluster = clusters[side];
             const context = cluster ? dataContext(cluster, ns) : null;
@@ -337,15 +352,15 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     const none = { target: !!t, namespaces: [], workloads: 0, checks: [], summary: { pass: 0, missing: 0, review: 0, note: 0 }, ready: false };
     if (!s) return { ...none, source: false, sourceAsOf: null, targetAsOf: t?.stored_at ?? null };
     const members = (await db.selectFrom('group_members').select('resource_id').where('group_id', '=', g.id).execute()).map(m => m.resource_id);
-    const claims = await groupClaims(db, core, g), chosen = new Map<string, string>();
+    const claims = await groupClaims(db, core, g), chosen = new Map<string, string>(), byVelero = new Set<string>();
     if (claims.length) for (const d of await db.selectFrom('storage_decisions').select(['claim_id', 'decision']).where('project_id', '=', g.project_id).where('claim_id', 'in', claims.map(c => c.id)).execute()) {
-      try { const c = (JSON.parse(d.decision) as { targetClass?: unknown }).targetClass; if (typeof c === 'string' && c) chosen.set(d.claim_id, c); } catch { /* an unreadable decision counts as none */ }
+      try { const dec = JSON.parse(d.decision) as { targetClass?: unknown; strategy?: unknown }, c = dec.targetClass; if (typeof c === 'string' && c) chosen.set(d.claim_id, c); if (typeof dec.strategy === 'string' && /velero/i.test(dec.strategy)) byVelero.add(d.claim_id); } catch { /* an unreadable decision counts as none */ }
     }
     let contexts: { sourceContext?: string; targetContext?: string } = {};
     try { const c = await clusters(db, g.project_id); contexts = { sourceContext: c.source.context, targetContext: c.target.context }; } catch { contexts = {}; }
     const readiness = core.modules.readiness as { check: (source: unknown, target: unknown, members: string[], options: unknown) => Record<string, unknown> };
     try {
-      const result = readiness.check(await getBlob(db, s.blob_hash), t ? await getBlob(db, t.blob_hash) : null, members, { ...contexts, claims: claims.map(c => ({ namespace: c.namespace, name: c.name, targetClass: chosen.get(c.id) ?? null })) });
+      const result = readiness.check(await getBlob(db, s.blob_hash), t ? await getBlob(db, t.blob_hash) : null, members, { ...contexts, claims: claims.map(c => ({ namespace: c.namespace, name: c.name, targetClass: chosen.get(c.id) ?? null, copied: !byVelero.has(c.id) })) });
       return { ...result, source: true, sourceAsOf: s.stored_at, targetAsOf: t?.stored_at ?? null };
     } catch { return reply.code(422).send({ error: 'Unprocessable', message: 'An inventory could not be read for the comparison. Collect it again.' }); }
   });

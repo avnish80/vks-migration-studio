@@ -39,6 +39,8 @@ describe('group rehearsal', () => {
   it('shows what a rehearsal found, how to look at it, and leaves removing it to the operator', async () => {
     const { rerender } = render(<GroupRehearsal group={group({ rehearsal: rehearsal() })} busy={false} run={run} />);
     expect(screen.getByText('The rehearsal passed.')).toBeTruthy();
+    // One sentence in one paragraph: an alert lays its children out side by side.
+    expect(screen.getByText('The rehearsal passed.').parentElement?.tagName).toBe('P');
     expect(screen.getByText('2 min')).toBeTruthy();
     expect(screen.getByText('kubectl --context lab-target -n shop-rehearsal get pods,pvc')).toBeTruthy();
     expect(screen.getByText('kubectl --context lab-target delete namespace shop-rehearsal')).toBeTruthy();

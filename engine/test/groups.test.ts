@@ -149,7 +149,7 @@ describe('application groups', () => {
     const members = ['ch/Deployment/operator', 'ch/StatefulSet/chi-a', 'ch/StatefulSet/keeper', 'shop/CronJob/nightly', 'shop/Deployment/web'];
     expect(stopCommands('src', members, {}, ['ch', 'shop'])).toEqual([
       'kubectl --context src -n ch scale deployment/operator --replicas=0', 'kubectl --context src -n ch scale statefulset/chi-a --replicas=0', 'kubectl --context src -n ch scale statefulset/keeper --replicas=0', 'kubectl --context src -n shop scale deployment/web --replicas=0',
-      'kubectl --context src -n ch get pods --watch   # until none is left', 'kubectl --context src -n shop get pods --watch   # until none is left']);
+      'kubectl --context src -n ch get pods   # repeat until none is left; finished Job Pods may stay', 'kubectl --context src -n shop get pods   # repeat until none is left; finished Job Pods may stay']);
     const managed = {
       'ch/Deployment/operator': { by: 'flux' as const, kind: 'HelmRelease', name: 'c1-operator', namespace: 'vmware-system-helm' },
       'ch/StatefulSet/chi-a': { by: 'operator' as const, kind: 'ClickHouseInstallation', name: 'clickhouse', namespace: 'ch' },
@@ -162,7 +162,7 @@ describe('application groups', () => {
     expect(lines[2]).toContain('Argo CD application shop');
     expect(lines.slice(3, 5)).toEqual(['kubectl --context src -n ch scale deployment/operator --replicas=0', 'kubectl --context src -n shop scale deployment/web --replicas=0']);
     expect(lines[5]).toContain('ClickHouseInstallation/clickhouse, ClickHouseKeeperInstallation/clickhouse: an operator runs the workloads below');
-    expect(lines.slice(6)).toEqual(['kubectl --context src -n ch scale statefulset/chi-a --replicas=0', 'kubectl --context src -n ch scale statefulset/keeper --replicas=0', 'kubectl --context src -n ch get pods --watch   # until none is left']);
+    expect(lines.slice(6)).toEqual(['kubectl --context src -n ch scale statefulset/chi-a --replicas=0', 'kubectl --context src -n ch scale statefulset/keeper --replicas=0', 'kubectl --context src -n ch get pods   # repeat until none is left; finished Job Pods may stay']);
     expect(stopCommands('src', ['shop/CronJob/nightly'], {}, ['shop'])).toEqual([]);
     // A manager whose name is not a plain Kubernetes name is described, never put into a command.
     expect(stopCommands('src', ['a/Deployment/x'], { 'a/Deployment/x': { by: 'flux', kind: 'HelmRelease', name: 'x; rm', namespace: 'a' } }, ['a']).filter(l => l.includes('patch'))).toEqual([]);

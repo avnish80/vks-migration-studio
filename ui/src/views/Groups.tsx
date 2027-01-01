@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatTime } from '../time';
 import { COPY_WORDS } from '../groupStage';
 import { GroupCutover } from './GroupCutover';
+import { Command } from './parts';
 import { GroupPilot } from './GroupPilot';
 import { GroupRehearsal } from './GroupRehearsal';
 import { api, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
@@ -12,7 +13,7 @@ const scopeText = (g: { scope: string; namespace: string | null; namespaces: str
   g.scope === 'namespace' ? `One namespace: ${g.namespace}` : `Several namespaces${g.namespaces.length ? `: ${g.namespaces.join(', ')}` : ''}`;
 const counts = (o: Record<string, number>, label: (k: string) => string = k => k) => Object.entries(o).map(([k, n]) => `${n} ${label(k)}`).join(', ');
 
-const ACTION_LABEL: Record<string, string> = { sync: 'Sync', prepare: 'Getting the copies ready', seed: 'Copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'rehearsal-up': 'Rehearsal: start', 'rehearsal-check': 'Rehearsal: look again', 'rehearsal-ended': 'Rehearsal: check that it is gone', 'pilot-plan': 'Pilot: plan', 'pilot-validate': 'Pilot: check the target', 'pilot-deploy': 'Pilot: start on the target', 'pilot-inspect': 'Pilot: look at the target', 'pilot-cleanup': 'Pilot: clean up' };
+const ACTION_LABEL: Record<string, string> = { sync: 'Syncing turned on', prepare: 'Getting the copies ready', seed: 'Copy', final: 'Final copy', velero: 'Move with Velero', 'cutover-capture': 'Cutover: capture the objects', 'cutover-frozen': 'Cutover: application stopped', 'cutover-bringup': 'Cutover: bring up on the target', 'cutover-check': 'Cutover: check the target', 'rehearsal-up': 'Rehearsal: start', 'rehearsal-check': 'Rehearsal: look again', 'rehearsal-ended': 'Rehearsal: check that it is gone', 'pilot-plan': 'Pilot: plan', 'pilot-validate': 'Pilot: check the target', 'pilot-deploy': 'Pilot: start on the target', 'pilot-inspect': 'Pilot: look at the target', 'pilot-cleanup': 'Pilot: clean up' };
 const PILOT_BUSY = ['Validating', 'Deploying', 'Observing', 'Inspecting', 'Cleaning'];
 const OUTCOME_LABEL: Record<string, string> = { created: 'ready to copy', planned: 'planned', blocked: 'something to solve first', started: 'started', skipped: 'skipped', refused: 'refused', ready: 'checks passed', restored: 'restored on the target', failed: 'failed' };
 
@@ -198,12 +199,17 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
           </fieldset>
           </>)}
           {editing && show('data') && editing.cutover?.state !== 'Completed' && editing.logins.some(l => l.present === false) && (
-            <div className="alert stack warn"><p>Before anything can be copied, create these data logins (one per namespace and side) and add them to the engine's kubeconfig:</p>
-              <ul className="plain">{editing.logins.filter(l => l.present === false).map(l => <li key={`${l.namespace}/${l.side}`}><code>{l.command}</code></li>)}</ul></div>
+            <div className="alert stack warn" role="status">
+              <p><strong>Before anything can be copied, the engine needs data logins</strong> for {[...new Set(editing.logins.filter(l => l.present === false).map(l => `${l.namespace} (${l.side})`))].join(', ')}.</p>
+              {editing.loginCommand
+                ? <><p>One command creates them on both clusters, adds them to the engine's kubeconfig and checks what they may do. Run it where your admin contexts are, in the folder of this repository, then reload this page.</p><Command text={editing.loginCommand} /></>
+                : <ul className="plain">{editing.logins.filter(l => l.present === false).map(l => <li key={`${l.namespace}/${l.side}`}><code>{l.command}</code></li>)}</ul>}
+              {editing.loginCommand && <p className="hint">Leave out <span className="mono">--allow-pod-security</span> if the copy will run without root, or the namespaces already allow root. If a namespace is not on the target yet, the command says so; add <span className="mono">--create-target-namespaces</span> to have it created with the source's Pod Security labels. The Studio itself creates no login and holds no admin rights.</p>}
+            </div>
           )}
           {editing && editing.lastAction && showLast(editing.lastAction.kind, page?.stage) && (
             <div className={`alert stack ${editing.lastAction.state === 'Refused' || editing.lastAction.state === 'Failed' || nothingDone(editing.lastAction) ? 'warn' : 'info'}`} role="status">
-              <p>Last: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : nothingDone(editing.lastAction) ? 'nothing was done' : editing.lastAction.state === 'Done' ? 'done' : editing.lastAction.state === 'Failed' ? 'failed' : 'refused, nothing was changed'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
+              <p>Last: {ACTION_LABEL[editing.lastAction.kind] ?? editing.lastAction.kind} · {editing.lastAction.state === 'Running' ? 'running…' : nothingDone(editing.lastAction) ? 'nothing was done' : editing.lastAction.state === 'Done' ? (editing.lastAction.kind === 'sync' ? 'accepted' : 'done') : editing.lastAction.state === 'Failed' ? 'failed' : 'refused, nothing was changed'} · {formatTime(editing.lastAction.at)}{editing.lastAction.note ? ` · ${editing.lastAction.note}` : ''}</p>
               <ul className="plain">{editing.lastAction.items.filter(i => !(editing.lastAction?.kind === 'sync' && i.outcome === 'created' && !i.message)).map(i => <li key={i.claimId}>{i.namespace}/{i.claim}: {OUTCOME_LABEL[i.outcome] ?? i.outcome}{i.message ? ` · ${i.message}` : ''}</li>)}</ul>
             </div>
           )}

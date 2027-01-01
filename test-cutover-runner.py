@@ -209,4 +209,37 @@ def target(s):
 w=World();w.change(target);only=dict(partial=True,workloads=[{'namespace':'shop','kind':'Deployment','name':'web'}])
 r=w.run('check',request(**only));passed(r);assert [x['name'] for x in r['workloads']]==['web'] and [c['name'] for c in r['targetClaims']]==['data'],r
 refused(w.run('check',request(workloads=only['workloads'])),'Not ready yet')
+# ---- a volume the copy has not let go of: the bring-up waits for it, and refuses while it is held
+import datetime
+def holder(name,node='node-a',ending=None,copy=True,claim_name='data'):
+    return {'metadata':{'namespace':'shop','name':name,'labels':{'app.kubernetes.io/name':'pv-migrate'} if copy else {},**({'deletionTimestamp':ending} if ending else {})},
+            'spec':{'nodeName':node,'volumes':[{'persistentVolumeClaim':{'claimName':claim_name}}]},'status':{'phase':'Running','containerStatuses':[{'state':{'running':{}}}]}}
+long_ago=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(minutes=12)).strftime('%Y-%m-%dT%H:%M:%SZ')
+w=World();passed(w.run('capture'));w.stop_app()
+w.change(lambda s:s['dst'].setdefault('pods',{}).update({'shop/pv-migrate-x-dest-sshd':holder('pv-migrate-x-dest-sshd',ending=long_ago),'shop/other':holder('other',copy=False,claim_name='unrelated')}))
+r=w.run('bringup',request(holdSeconds=1))
+refused(r,'The copy Pod shop/pv-migrate-x-dest-sshd on node node-a still holds the volume data (ending for 12 min). Nothing was brought up, so the application can still be started on the source.')
+assert 'Do not force-delete the Pod' in r['reason'] and 'Bring up again once it is gone.' in r['reason'],r
+assert [h['pod'] for h in r['held']]==['pv-migrate-x-dest-sshd'] and w.created('dst')==[],'nothing is restored while the volume is held'
+# Once it is gone, the same attempt brings the group up: a Pod that only references another claim never held it back.
+w.change(lambda s:s['dst']['pods'].pop('shop/pv-migrate-x-dest-sshd'))
+r=w.run('bringup',request(holdSeconds=1));passed(r);assert w.created('dst')==['Restore/studio-cut-abc-up-1']
+# A copy Pod that is only slow to go is waited for, not refused.
+w=World();passed(w.run('capture'));w.stop_app()
+w.change(lambda s:s['dst'].setdefault('pods',{}).update({'shop/pv-migrate-y':holder('pv-migrate-y')}))
+import threading,time as _t
+threading.Timer(2.0,lambda:w.change(lambda s:s['dst']['pods'].pop('shop/pv-migrate-y'))).start()
+t0=_t.time();r=w.run('bringup',request(holdSeconds=30));passed(r);assert _t.time()-t0>=1.5 and 'held' not in r,'it waited for the Pod to go and then restored'
+
+# ---- the target check says what holds a volume when the application waits for it on another node
+w=World();passed(w.run('capture'));w.stop_app();w.change(lambda s:s['dst'].update(notReady=True));passed(w.run('bringup'))
+def stuck(s):
+    s['dst'].setdefault('pods',{}).update({'shop/db-0':{'metadata':{'namespace':'shop','name':'db-0'},'spec':{'nodeName':'node-b','volumes':[{'persistentVolumeClaim':{'claimName':'data'}}]},'status':{'phase':'Pending'}},
+      'shop/pv-migrate-x-dest-sshd':holder('pv-migrate-x-dest-sshd',ending=long_ago)})
+w.change(stuck)
+r=w.run('check');refused(r,'shop/db-0 waits for its volume: The copy Pod shop/pv-migrate-x-dest-sshd on node node-a still holds the volume data (ending for 12 min).')
+assert 'Not ready yet on the target: shop/Deployment/web (0 of 3 ready)' in r['reason'] and 'look at that node' in r['reason'] and len(r['blockedBy'])==1,r
+# Without such a Pod the message stays the general one.
+w.change(lambda s:s['dst']['pods'].pop('shop/pv-migrate-x-dest-sshd'))
+r=w.run('check');refused(r,'Check again in a moment; if it stays, look at the Pods there.');assert r['blockedBy']==[]
 print('cutover runner ok')
