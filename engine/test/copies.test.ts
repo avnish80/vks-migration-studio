@@ -245,7 +245,7 @@ describe('volume copies', () => {
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'velero' })).statusCode).toBe(409);
     expect(await statuses()).toEqual({ capture: 'ready', frozen: 'blocked', data: 'blocked', bringup: 'blocked', check: 'blocked', complete: 'blocked' });
     // The commands to stop the source are shown until it is checked as stopped; the engine never runs them.
-    expect((await view()).cutover.stop).toEqual(['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app scale statefulset/db --replicas=0', 'kubectl --context lab-source -n app get pods --watch   # until none is left']);
+    expect((await view()).cutover.stop).toEqual(['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app scale statefulset/db --replicas=0', 'kubectl --context lab-source -n app get pods   # repeat until none is left; finished Job Pods may stay']);
     expect((await view()).pilotsPassed).toBe(0);
     expect((await view()).cutover).toMatchObject({ state: 'Open', source: 'velero', next: 'capture', rollback: [], addresses: [] });
 
@@ -422,9 +422,17 @@ describe('volume copies', () => {
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));
     const refused = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
     expect(refused.statusCode).toBe(409);
-    expect(refused.json().message).toContain('scripts/data-kubeconfig.sh lab-target app target --allow-pod-security');
+    expect(refused.json().message).toBe('The engine has no data login for app (target). Create and add them with: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
     expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app']));
+    // A login that is there but may not do what the chosen way of copying needs is said now, not by a failed pass.
+    fs.writeFileSync(path.join(dir, 'lab-source-data-app.admin'), '');
+    const lacking = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
+    expect(lacking.statusCode).toBe(409);
+    expect(lacking.json().message).toBe('The data logins are not ready: app (target): may not run the copy. Nothing was started. Run this again, which only updates their rights: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
+    expect((await view()).loginCommand).toBe('scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    fs.writeFileSync(path.join(dir, 'lab-target-data-app.admin'), '');
 
     const on = await call('POST', `/api/groups/${gid}/sync`, { intervalMinutes: 15, relaxPodSecurity: true });
     expect(on.statusCode, on.body).toBe(201);
@@ -518,7 +526,7 @@ describe('volume copies', () => {
     expect(velero.statusCode).toBe(409);
     expect(velero.json().message).toContain('Velero restores whole namespaces');
     expect((await call('POST', `/api/groups/${gid}/cutover`, { source: 'gitops' })).statusCode).toBe(201);
-    expect((await view()).cutover).toMatchObject({ partial: true, problem: null, stop: ['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app get pods --watch   # until the Pods of these workloads are gone'] });
+    expect((await view()).cutover).toMatchObject({ partial: true, problem: null, stop: ['kubectl --context lab-source -n app scale deployment/web --replicas=0', 'kubectl --context lab-source -n app get pods   # repeat until the Pods of these workloads are gone'] });
     await call('POST', `/api/groups/${gid}/cutover/frozen`);
     for (let i = 0; i < 200 && (await view()).lastAction.state === 'Running'; i++) await new Promise(r => setTimeout(r, 25));
     expect(JSON.parse(fs.readFileSync(path.join(dir, 'cutover-frozen-request.json'), 'utf8'))).toMatchObject({ partial: true, workloads: [{ kind: 'Deployment', name: 'web' }], claims: [{ name: 'uploads' }] });
@@ -637,7 +645,10 @@ describe('volume copies', () => {
     const ready = async () => (await call('GET', `/api/groups/${gid}/readiness`)).json();
     const by = (r: { checks: { id: string; status: string; detail: string; fix?: string; commands?: string[] }[] }, id: string) => r.checks.find(c => c.id === id);
     let r = await ready();
-    expect(r).toMatchObject({ target: true, source: true, workloads: 2, namespaces: ['app'], ready: true });
+    // The group's volume is copied directly, and its namespace is not on the target yet: that is said before the data stage, with the command.
+    expect(r).toMatchObject({ target: true, source: true, workloads: 2, namespaces: ['app'], ready: false });
+    expect(by(r, 'namespaces')).toMatchObject({ status: 'missing', commands: ['scripts/group-logins.sh lab-source lab-target app --allow-pod-security --create-target-namespaces'] });
+    expect(r.checks.filter((c: { status: string }) => c.status === 'missing').map((c: { id: string }) => c.id)).toEqual(['namespaces']);
     expect(r.sourceAsOf).toBeTruthy(); expect(r.targetAsOf).toBeTruthy();
     // The class chosen for the group's volume is on the target; the Pods' security needs are named with the target's context.
     expect(by(r, 'storage-class')).toMatchObject({ status: 'pass' });
@@ -651,7 +662,7 @@ describe('volume copies', () => {
     await call('POST', `/api/projects/${pid}/snapshots`, { side: 'source', inventory: more });
     r = await ready();
     expect(r.ready).toBe(false);
-    expect(r.summary.missing).toBe(2);
+    expect(r.summary.missing).toBe(3);   // with the namespace above
     expect(by(r, 'operator:db.example.com/v1/Database')).toMatchObject({ status: 'missing' });
     expect(by(r, 'cluster-access')?.commands).toEqual(['kubectl --context lab-source get clusterrolebinding app-nodes clusterrole/node-reader -o yaml']);
     // The chosen class is no longer on the target: seen as soon as its inventory is collected again.

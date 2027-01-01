@@ -20,7 +20,7 @@ Rules this runner keeps:
     was not brought up by this cutover.
   - No cluster-scoped object is backed up or restored. Nothing is forced or deleted.
 """
-import argparse,importlib.util,json,os,re,signal,sys,time
+import argparse,datetime,importlib.util,json,os,re,signal,sys,time
 from pathlib import Path
 
 # The Velero plumbing (kubectl, identity, backup locations, waiting) is the volume mover's.
@@ -125,6 +125,36 @@ def of_group(r,ns,pods):
         if mounts&claims or any(selects(s,labels) for s in selectors) or any((o.get('kind'),o.get('name')) in owners for o in refs) or any(o.get('kind')=='Job' and any(re.fullmatch(re.escape(c)+r'-\d+',str(o.get('name'))) for c in cron) for o in refs):mine.append(p)
     return mine
 
+def ago(stamp):
+    """How long ago an API timestamp was, the way people say it; '' when it cannot be read."""
+    try:secs=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(str(stamp).replace('Z','+00:00'))).total_seconds()
+    except (TypeError,ValueError):return ''
+    return str(int(secs))+' s' if secs<90 else str(int(round(secs/60)))+' min'
+
+def volume_pods(context,r):
+    """The Pods on the target that mount one of the group's claims, per claim."""
+    mine={(c['namespace'],c['name']) for c in r['claims']};by={}
+    for ns in r['namespaces']:
+        for p in listed(context,'pods',ns,'Pods in '+ns):
+            md=p.get('metadata',{});st=p.get('status',{})
+            for v in p.get('spec',{}).get('volumes') or []:
+                name=(v.get('persistentVolumeClaim') or {}).get('claimName')
+                if name and (ns,name) in mine:
+                    by.setdefault((ns,name),[]).append({'namespace':ns,'pod':md.get('name'),'claim':name,'node':p.get('spec',{}).get('nodeName'),'ending':md.get('deletionTimestamp'),
+                        'copy':(md.get('labels') or {}).get('app.kubernetes.io/name')=='pv-migrate','phase':st.get('phase'),'started':any(c.get('state',{}).get('running') for c in st.get('containerStatuses') or [])})
+    return by
+
+def holders(context,r):
+    """What still holds a volume of the group on the target after its copy: the copy's own Pods, and any Pod that
+    is ending. While one is there, the volume cannot be attached for the application on another node."""
+    return sorted((h for pods in volume_pods(context,r).values() for h in pods if h['copy'] or h['ending']),key=lambda h:(h['namespace'],h['pod'] or ''))
+
+def say_holder(h):
+    kind='The copy Pod ' if h['copy'] else 'Pod '
+    return kind+h['namespace']+'/'+str(h['pod'])+(' on node '+str(h['node']) if h['node'] else '')+' still holds the volume '+h['claim']+((' (ending for '+ago(h['ending'])+')') if h['ending'] and ago(h['ending']) else '')
+
+STUCK=' The node is not removing it: look at that node. Do not force-delete the Pod; the node would still hold the volume.'
+
 def frozen(r,receipt):
     """Read-only: the application is stopped on the source when no Pod runs in the group's namespaces. For a group
     that is only part of its namespaces, when none of its own Pods runs and none uses its claims."""
@@ -158,6 +188,18 @@ def bringup(r,receipt,progress_file):
         if o is not None and not str((o['metadata'].get('labels') or {}).get('velero.io/restore-name','')).startswith(r['name']+'-up-'):foreign.append(w['namespace']+'/'+w['kind']+'/'+w['name'])
     if foreign:raise Refused('These workloads already exist on the target and were not brought up by this cutover: '+', '.join(foreign[:5])+'. If they are left from a pilot, clean the pilot up first.')
     receipt['checks'].append({'name':'target is free','ok':True,'detail':str(len(r['claims']))+' claims present; no foreign workload of the group'})
+    # The copy's own Pods take a moment to go after a final copy. Restoring before they are gone leaves the
+    # application waiting for a volume that is still attached elsewhere, which is downtime for nothing.
+    deadline=time.time()+int(r.get('holdSeconds',120))
+    while True:
+        held=holders(dst['context'],r)
+        if not held:break
+        if V.STOP:raise Refused('The engine was stopped before the restore began. Nothing was brought up.')
+        if time.time()>=deadline:
+            receipt['held']=held
+            raise Refused(say_holder(held[0])+('; '+str(len(held)-1)+' more like it' if len(held)>1 else '')+'. Nothing was brought up, so the application can still be started on the source.'+STUCK+' Bring up again once it is gone.')
+        V.progress(progress_file,'Waiting for the volume to be free: '+say_holder(held[0])+'.')
+        time.sleep(3)
     V.progress(progress_file,'Waiting for the target to see the objects backup.')
     deadline=time.time()+int(r.get('syncSeconds',900))
     while get(dst['context'],['backups.velero.io','-n',tns,backup]) is None:
@@ -224,7 +266,16 @@ def check(r,receipt):
     missing_claims=sorted(c['namespace']+'/'+c['name'] for c in r['claims'] if (c['namespace'],c['name']) not in {(x['namespace'],x['name']) for x in claims})
     if absent:raise Refused('These workloads of the group are not on the target: '+', '.join(absent[:5])+('…' if len(absent)>5 else '')+'.')
     if missing_claims:raise Refused('These claims of the group are not on the target: '+', '.join(missing_claims[:5])+'.')
-    if waiting:raise Refused('Not ready yet on the target: '+', '.join(waiting[:5])+('…' if len(waiting)>5 else '')+'. Check again in a moment; if it stays, look at the Pods there.')
+    if waiting:
+        # Say why, where it can be seen: a Pod that waits for a volume another Pod still holds on another node.
+        why=[]
+        for pods in volume_pods(dst['context'],r).values():
+            wants=[p for p in pods if not p['ending'] and not p['started'] and p['phase']=='Pending']
+            holds=[p for p in pods if (p['ending'] or p['copy']) and any(p['node']!=w['node'] for w in wants)]
+            if wants and holds:why.append(wants[0]['namespace']+'/'+str(wants[0]['pod'])+' waits for its volume: '+say_holder(holds[0])+'.')
+        receipt['blockedBy']=why[:10]
+        if why:raise Refused('Not ready yet on the target: '+', '.join(waiting[:5])+('…' if len(waiting)>5 else '')+'. '+' '.join(why[:3])+STUCK)
+        raise Refused('Not ready yet on the target: '+', '.join(waiting[:5])+('…' if len(waiting)>5 else '')+'. Check again in a moment; if it stays, look at the Pods there.')
     receipt['checks'].append({'name':'target ready','ok':True,'detail':str(len(workloads))+' workloads ready, '+str(len(claims))+' claims Bound'})
     receipt['status']='Passed'
 

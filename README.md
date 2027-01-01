@@ -10,7 +10,7 @@ Migration Studio analyses a source cluster inventory, compares it with a VKS tar
 
 Use this when you can't run containers locally, or when the engine must reach clusters on your network. You need `kubectl` with admin access to the clusters involved.
 
-1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.6.0-alpha.5` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.5`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
+1. **Publish the image (once per release).** On GitHub, **Releases** → **Draft a new release** → tag `v1.6.0-alpha.6` on `main` → **Publish**. CI builds and signs `ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.6`. The first time, make the package public: **Packages** → **vks-migration-studio** → **Package settings** → **Change visibility**. If your cluster can't pull from `ghcr.io`, copy the image into your Harbor and change `image:` in the manifest.
 2. **Create a read-only collector login for each cluster to read** (source and target):
    ```bash
    scripts/collector-kubeconfig.sh my-source-context source.kubeconfig
@@ -63,7 +63,7 @@ mkdir -p /opt/vks-studio/kube && cp studio.kubeconfig /opt/vks-studio/kube/confi
 chown -R 10001:10001 /opt/vks-studio/kube && chmod 700 /opt/vks-studio/kube && chmod 600 /opt/vks-studio/kube/config
 docker run -d --name vks-studio --restart unless-stopped -p 127.0.0.1:8090:8080 \
   -v vks-studio-data:/data -v /opt/vks-studio/kube:/etc/studio/kubeconfig:ro -e KUBECONFIG=/etc/studio/kubeconfig/config \
-  ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.5
+  ghcr.io/avnish80/vks-migration-studio:1.6.0-alpha.6
 docker exec vks-studio cat /data/token
 ```
 
@@ -183,24 +183,31 @@ For a claim whose recorded decision is **Rsync volume copy**, the engine can run
 rsync over SSH to a temporary endpoint on the target. The source claim is mounted read-only and the
 engine never scales, changes or deletes anything on the source.
 
-1. **Create a data login for the namespace on each cluster** and add both to the engine's kubeconfig
-   (same way as the pilot login). The engine finds them by name, `<context>-data-<namespace>`.
-   On a jump host, adding a login to the engine's kubeconfig looks like this. The file must stay
-   owned by user 10001, which the engine runs as; owned by root it cannot be read, and the UI
-   says "Unexpected engine error".
+1. **Create the data logins** for the namespaces on both clusters. One command does it for a whole
+   group: it creates a login per namespace and side, adds them to the engine's kubeconfig (keeping
+   that file's owner, and a copy of it as it was), and asks each login whether it may do what a copy
+   needs. The group's page shows the command with your contexts and namespaces filled in.
 
    ```bash
-   cfg=/opt/vks-studio/kube/config
-   (umask 077; KUBECONFIG=$cfg:<new-login>.kubeconfig kubectl config view --flatten > $cfg.new) && mv $cfg.new $cfg
-   chown 10001:10001 $cfg && chmod 600 $cfg
+   scripts/group-logins.sh <source-context> <target-context> <namespace>[,<namespace>...] --allow-pod-security
    ```
 
-   The engine reads the file on each use; no restart is needed.
+   - `--allow-pod-security` lets the logins relax Pod Security on these namespaces while a copy runs
+     as root. Leave it out if the copy runs without root or the namespaces already allow root.
+   - `--create-target-namespaces` creates a namespace that is missing on the target, with the source
+     namespace's Pod Security labels and nothing else. Without it the command stops and says which
+     are missing: quotas and policies are yours to decide.
+   - `--engine-kubeconfig FILE` names the kubeconfig the engine reads, if it is not
+     `/opt/vks-studio/kube/config`.
 
-   ```bash
-   scripts/data-kubeconfig.sh <source-context> <namespace> source
-   scripts/data-kubeconfig.sh <target-context> <namespace> target
-   ```
+   Run it with your admin contexts, as a user who may write that kubeconfig. Running it again only
+   updates the logins' rights. The engine reads the file on each use; no restart is needed. The engine
+   itself creates no login and never holds admin rights: before it starts a sync it only asks the
+   logins what they may do, and refuses with this command if something is missing.
+
+   For a single namespace and side, `scripts/data-kubeconfig.sh <context> <namespace> <source|target>`
+   still writes one login file, which you then add to the engine's kubeconfig yourself. That file
+   must stay owned by the user the engine runs as (10001 in the container).
 
    Read `deploy/kubernetes/data-rbac.yaml` first: pv-migrate installs Helm releases, so this login
    can read and write Secrets and run Jobs in that namespace, like a namespace administrator.
@@ -418,7 +425,7 @@ What it needs:
 - Two more permissions for the target's Velero login, once:
   `scripts/velero-kubeconfig.sh <target-context> target --refresh`. It may then create Backups on the
   target and create (not change or delete) NetworkPolicies.
-- A network plug-in that enforces NetworkPolicies on the target. Antrea on VKS does. The Studio
+- A network plug-in that enforces NetworkPolicies on the target. Antrea and Calico do. The Studio
   cannot test this: on a cluster that ignores NetworkPolicies, a rehearsal is not cut off.
 
 What to expect:
@@ -514,6 +521,36 @@ The login for the Supervisor needs to read PersistentVolumes and to manage claim
 - **Audit export.** **Audit log** → **Export JSON Lines** or **Export CSV** downloads the whole trail, oldest first. From a script: `curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/api/audit/export?format=jsonl&since=2026-12-01"` (`since` and `until` take ISO 8601 dates). Each export is itself recorded.
 - **Metrics.** `GET /api/metrics` serves Prometheus text with the same bearer token: version, uptime, projects, clusters by status, workloads by state (applications and platform add-ons), jobs by type and state (watch `state="Paused"`), pilot runs and step results, snapshots and audit events. To scrape it in the cluster, add the Service name to `STUDIO_ALLOWED_HOSTS` (for example `vks-migration-studio.vks-migration-studio.svc`) and give Prometheus the token as a bearer credential.
 - **Istio.** Collections read Istio VirtualServices, DestinationRules, Gateways and ServiceEntries, and workloads in a mesh (sidecar or ambient) get a *Service mesh membership* finding. Before a pilot deploys, the runner refuses if a VirtualService in any namespace routes to a pilot Service. Logins created before 1.3 lack these read permissions. To add them, re-run `collector-kubeconfig` and `pilot-kubeconfig` against the same contexts with a new output file name: that updates the permissions, the token stays the same, so your existing `studio.kubeconfig` keeps working and you can delete the new file.
+
+## What has been measured
+
+One run, on a nested lab with two VKS clusters on vSAN (1 January 2027). It shows what the Studio
+does with a real database; the times say little about other hardware.
+
+| | |
+| --- | --- |
+| Application | PostgreSQL 16 in a StatefulSet, 65 million rows, about 11 GiB on a 20 GiB volume, written to at 20 transactions per second during the sync |
+| First pass of the sync | 8 minutes |
+| Later pass | 11 minutes: no quicker than the first |
+| Rehearsal on the live copy | PostgreSQL recovered in 6 seconds; the group was up 64 seconds after the restore began |
+| Final copy and restore of the objects | about 2.5 minutes, with the writer stopped before the cutover |
+| Data on the target | identical to the source: row counts, totals and a fingerprint of every row of all four tables |
+
+What it taught:
+
+- **A catch-up pass is not quick for a database.** The copy sends only what changed, but it reads
+  every changed file in full, and a database that writes all over its tables changes most of its
+  files. Plan the downtime of the final copy at about the time a pass takes. The sync panel shows
+  the measured time for exactly that reason. Block-level change tracking would remove this; the
+  vSphere CSI driver does not offer it to Kubernetes yet.
+- **A volume can stay attached after its copy.** In that run a node failed to remove the copy's Pod,
+  which kept the volume attached, and the application waited for it for twelve minutes. Since
+  1.6.0-alpha.6 the bring-up waits for the copy's Pods to be gone, refuses while one still holds a
+  volume (nothing is restored, so going back to the source stays simple), and names the Pod and the
+  node.
+
+Not measured yet: an application run by an operator, a group of several namespaces, and volumes of
+100 GiB and more.
 
 ## Try it in your browser (GitHub Codespaces)
 

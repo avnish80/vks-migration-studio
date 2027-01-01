@@ -87,6 +87,7 @@ export interface VolumePlan {
   targetClass: { name: string; provisioner: string; why: string } | null; copyHours: number | null; reference?: string | null; vksSource?: boolean;
   decision: Record<string, string>; status: string; missing: string[]; blockers: string[]; unknowns: string[];
 }
+export interface CopyRunning { phase: string; startedAt: string; progress: { percent: number; bytes?: number; total?: number; bytesPerSecond?: number; secondsLeft?: number } | null }
 export interface GroupSync {
   state: 'On' | 'Paused'; intervalMinutes: number; note: string | null; /** Why no pass is started right now. */ held: string | null; asOf: string | null;
   volumes: { claimId: string; copy: string | null; running: boolean; asOf: string | null; seconds: number | null; failures: number; stuck: boolean; nextAt: string | null; problem: string | null }[];
@@ -96,7 +97,9 @@ export interface AppGroup {
   members: { resource: string; namespace: string; kind: string; name: string; present: boolean; workloadId: string | null; state: string | null; blockers: number; reviews: number; plan?: { id: string; blockers: number } | null; run?: { id: string; state: string } | null }[];
   pilots?: Record<string, number>;
   summary: { workloads: number; missing: number; blocked: number; review: number; states: Record<string, number> };
-  volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null }[] };
+  volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null; /** A copy of this volume that runs now: since when, and how far its log says it is. */ running?: CopyRunning | null }[] };
+  /** The one command that creates every missing data login of the group and adds it to the engine's kubeconfig. */
+  loginCommand?: string | null;
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   cutover?: GroupCutoverView | null;
   rehearsal?: GroupRehearsalView | null;

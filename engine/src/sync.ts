@@ -5,7 +5,7 @@ import { record } from './audit.js';
 import { CopyError, dataContext, projectClusters, requestCopy, type CopyOptions } from './copy.js';
 import { groupClaims, prepareItems, saveAction } from './groupCopies.js';
 import type { JobRunner } from './jobs.js';
-import { listContexts } from './kube.js';
+import { canI, listContexts } from './kube.js';
 import { targetInUse } from './moved.js';
 
 /*
@@ -78,14 +78,32 @@ export async function startSync(db: DB, core: Core, config: Config, group: Group
   if (!mine.length) throw new CopyError(409, 'No volume of this group is decided as a direct copy. Decide the method for the group first.');
   // Said before anything is prepared: every missing login at once, not one per failed pass.
   const clusters = await projectClusters(db, group.project_id), contexts = new Set((await listContexts(config)).map(c => c.name));
-  const missing = [...new Set(mine.map(c => c.namespace))].sort().flatMap(ns => (['source', 'target'] as const).filter(side => !contexts.has(dataContext(clusters[side].context, ns))).map(side => `scripts/data-kubeconfig.sh ${clusters[side].context} ${ns} ${side}${options.relaxPodSecurity ? ' --allow-pod-security' : ''}`));
-  if (missing.length) throw new CopyError(409, `The engine needs a data login for each namespace on both clusters. Create with: ${missing.join(' and ')}`);
+  const namespaces = [...new Set(mine.map(c => c.namespace))].sort();
+  const command = loginCommand(clusters.source.context, clusters.target.context, namespaces, !!options.relaxPodSecurity);
+  const missing = namespaces.flatMap(ns => (['source', 'target'] as const).filter(side => !contexts.has(dataContext(clusters[side].context, ns))).map(side => `${ns} (${side})`));
+  if (missing.length) throw new CopyError(409, `The engine has no data login for ${missing.join(', ')}. Create and add them with: ${command}`);
+  // What a login may do is asked now, not found out by a pass that fails later.
+  const lacking: string[] = [];
+  for (const ns of namespaces) for (const side of ['source', 'target'] as const) {
+    const context = dataContext(clusters[side].context, ns);
+    try {
+      // The copy tool starts a Job on the source and a Deployment on the target; the logins create no Pods themselves.
+      if (!await canI(config, context, ['create', side === 'source' ? 'jobs.batch' : 'deployments.apps', '-n', ns])) lacking.push(`${ns} (${side}): may not run the copy`);
+      else if (options.relaxPodSecurity && !await canI(config, context, ['patch', `namespace/${ns}`])) lacking.push(`${ns} (${side}): may not relax Pod Security`);
+    } catch { lacking.push(`${ns} (${side}): the login did not answer`); }
+  }
+  if (lacking.length) throw new CopyError(409, `The data logins are not ready: ${lacking.join('; ')}. Nothing was started. Run this again, which only updates their rights: ${command}`);
   const items = await prepareItems(db, core, group, options);
   const open = await db.selectFrom('copies').select('claim_id').where('project_id', '=', group.project_id).where('claim_id', 'in', mine.map(c => c.id)).where('state', 'not in', ['Copied', 'Discarded']).execute();
   if (!open.length) throw new CopyError(409, items.find(i => i.outcome !== 'created' && i.message)?.message ?? 'No volume of this group can be copied.');
   const now = new Date().toISOString();
   await db.insertInto('group_syncs').values({ group_id: group.id, project_id: group.project_id, state: 'On', interval_minutes: intervalMinutes, claims: JSON.stringify(open.map(o => o.claim_id)), note: null, resumed_at: now, created_at: now, updated_at: now }).execute();
   await saveAction(db, group, 'sync', 'Done', items.filter(i => decided.has(i.claimId)), `Kept in sync, a pass every ${intervalMinutes} minutes.`);
+}
+
+/** The one command that creates the data logins of a group on both clusters and adds them to the engine's kubeconfig. */
+export function loginCommand(source: string, target: string, namespaces: string[], allowPodSecurity: boolean): string {
+  return `scripts/group-logins.sh ${source} ${target} ${namespaces.join(',')}${allowPodSecurity ? ' --allow-pod-security' : ''}`;
 }
 
 /** Pause, resume (which is also "sync now" and clears earlier failures), change the interval, or stop. */

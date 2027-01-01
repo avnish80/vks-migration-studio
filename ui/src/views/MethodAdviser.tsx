@@ -22,7 +22,7 @@ export function slowerChoice(w: Ways): { chosen: Way; better: Way } | null {
  * Ways to move this group's volumes, side by side: how long the copying takes and how much of it
  * falls inside the downtime. Planning figures from sizes and an assumed throughput; nothing is run.
  */
-export function MethodAdviser({ groupId, refresh, onDecided, collapsed }: { groupId: string; refresh?: string; /** The choice is made: the comparison is folded away until it is asked for. */ collapsed?: boolean; /** Called once a decision is saved. */ onDecided?: () => void }) {
+export function MethodAdviser({ groupId, refresh, onDecided, collapsed, measuredSeconds }: { groupId: string; /** How long the last pass of this group's sync took, once one has run. */ measuredSeconds?: number | null; refresh?: string; /** The choice is made: the comparison is folded away until it is asked for. */ collapsed?: boolean; /** Called once a decision is saved. */ onDecided?: () => void }) {
   const [rate, setRate] = useState('100');
   const [ways, setWays] = useState<Ways>();
   const [method, setMethod] = useState('');
@@ -53,7 +53,8 @@ export function MethodAdviser({ groupId, refresh, onDecided, collapsed }: { grou
   const body = (
     <>
       <h3>Ways to move the data of this group</h3>
-      <p className="hint">{ways.volumes} volume{ways.volumes === 1 ? '' : 's'}{ways.gib !== null ? `, ${ways.gib} GiB as provisioned` : ''}. Estimates, not measurements: they assume the whole size is copied at the throughput below. A volume that is mostly empty copies faster; a clone on the source may not.</p>
+      <p className="hint">{ways.volumes} volume{ways.volumes === 1 ? '' : 's'}{ways.gib !== null ? `, ${ways.gib} GiB as provisioned` : ''}. Estimates, not measurements: they assume the whole size is copied at the throughput below, which is a guess until you set it. A volume that is mostly empty copies faster; a clone on the source may not.</p>
+      {measuredSeconds ? <p className="callout" role="status"><strong>Measured on this group:</strong> the last pass of the sync took {measuredSeconds < 90 ? `${Math.round(measuredSeconds)} s` : `${Math.round(measuredSeconds / 60)} min`}. Go by that, not by the estimates below: a pass reads every changed file in full, so for a database the final copy takes about as long.</p> : null}
       <div className="filters">
         <label htmlFor="adviser-rate">Throughput (MiB/s)</label>
         <input id="adviser-rate" inputMode="numeric" value={rate} onChange={e => setRate(e.target.value)} style={{ width: '6em' }} />
