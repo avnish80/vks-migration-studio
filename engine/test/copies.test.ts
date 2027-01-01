@@ -645,7 +645,10 @@ describe('volume copies', () => {
     const ready = async () => (await call('GET', `/api/groups/${gid}/readiness`)).json();
     const by = (r: { checks: { id: string; status: string; detail: string; fix?: string; commands?: string[] }[] }, id: string) => r.checks.find(c => c.id === id);
     let r = await ready();
-    expect(r).toMatchObject({ target: true, source: true, workloads: 2, namespaces: ['app'], ready: true });
+    // The group's volume is copied directly, and its namespace is not on the target yet: that is said before the data stage, with the command.
+    expect(r).toMatchObject({ target: true, source: true, workloads: 2, namespaces: ['app'], ready: false });
+    expect(by(r, 'namespaces')).toMatchObject({ status: 'missing', commands: ['scripts/group-logins.sh lab-source lab-target app --allow-pod-security --create-target-namespaces'] });
+    expect(r.checks.filter((c: { status: string }) => c.status === 'missing').map((c: { id: string }) => c.id)).toEqual(['namespaces']);
     expect(r.sourceAsOf).toBeTruthy(); expect(r.targetAsOf).toBeTruthy();
     // The class chosen for the group's volume is on the target; the Pods' security needs are named with the target's context.
     expect(by(r, 'storage-class')).toMatchObject({ status: 'pass' });
