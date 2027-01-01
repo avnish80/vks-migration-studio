@@ -87,7 +87,8 @@ export async function startSync(db: DB, core: Core, config: Config, group: Group
   for (const ns of namespaces) for (const side of ['source', 'target'] as const) {
     const context = dataContext(clusters[side].context, ns);
     try {
-      if (!await canI(config, context, ['create', 'pods', '-n', ns])) lacking.push(`${ns} (${side}): may not run the copy Pods`);
+      // The copy tool starts a Job on the source and a Deployment on the target; the logins create no Pods themselves.
+      if (!await canI(config, context, ['create', side === 'source' ? 'jobs.batch' : 'deployments.apps', '-n', ns])) lacking.push(`${ns} (${side}): may not run the copy`);
       else if (options.relaxPodSecurity && !await canI(config, context, ['patch', `namespace/${ns}`])) lacking.push(`${ns} (${side}): may not relax Pod Security`);
     } catch { lacking.push(`${ns} (${side}): the login did not answer`); }
   }

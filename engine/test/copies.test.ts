@@ -429,7 +429,7 @@ describe('volume copies', () => {
     fs.writeFileSync(path.join(dir, 'lab-source-data-app.admin'), '');
     const lacking = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
     expect(lacking.statusCode).toBe(409);
-    expect(lacking.json().message).toBe('The data logins are not ready: app (target): may not run the copy Pods. Nothing was started. Run this again, which only updates their rights: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    expect(lacking.json().message).toBe('The data logins are not ready: app (target): may not run the copy. Nothing was started. Run this again, which only updates their rights: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
     expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
     expect((await view()).loginCommand).toBe('scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
     fs.writeFileSync(path.join(dir, 'lab-target-data-app.admin'), '');

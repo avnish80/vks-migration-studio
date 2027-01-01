@@ -17,7 +17,7 @@ case "$*" in
   *"config view --minify"*) printf 'https://vks.example:6443'; exit 0;;
   "config view --flatten") [ -e "$FAKE_DIR/empty-merge" ] && exit 0; echo "merged-from: $KUBECONFIG"; for f in ${KUBECONFIG//:/ }; do grep -h '^  - name: .*-data-' "$f" || true; done; exit 0;;
   *" auth can-i patch "*) [ -e "$FAKE_DIR/deny-patch" ] && exit 1; exit 0;;
-  *" auth can-i create pods "*) exit 0;;
+  *" auth can-i create jobs.batch "*|*" auth can-i create deployments.apps "*) exit 0;;
 esac
 exit 1
 '''
@@ -47,7 +47,8 @@ class GroupLogins(unittest.TestCase):
         # The token files do not stay behind, and the rights are asked with the engine's own kubeconfig.
         self.assertEqual([p.name for p in d.rglob('*-data-*.kubeconfig')], [])
         self.assertIn('--context tgt-data-db auth can-i patch namespace/db', calls)
-        self.assertIn('--context src-data-app auth can-i create pods -n app', calls)
+        self.assertIn('--context src-data-app auth can-i create jobs.batch -n app', calls)
+        self.assertIn('--context tgt-data-app auth can-i create deployments.apps -n app', calls)
         self.assertIn('pod-security', Path(d, 'applied.yaml').read_text())
         self.assertIn('All 4 logins answer', r.stdout)
         self.assertNotIn('create namespace', ' '.join(calls))

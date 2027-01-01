@@ -83,9 +83,11 @@ echo "Added to $cfg (owner $owner kept; the file as it was is in $cfg.before-log
 # What the engine will ask of them, asked now.
 bad=0
 for ns in "${namespaces[@]}"; do
-  for ctx in "$src" "$tgt"; do
+  for pair in "$src jobs.batch" "$tgt deployments.apps"; do
+    set -- $pair; ctx="$1"
     login="$ctx-data-$ns"
-    if ! KUBECONFIG="$cfg" kubectl --context "$login" auth can-i create pods -n "$ns" >/dev/null 2>&1; then echo "$login may not run the copy Pods in $ns." >&2; bad=1; fi
+    # The copy tool starts a Job on the source and a Deployment on the target.
+    if ! KUBECONFIG="$cfg" kubectl --context "$login" auth can-i create "$2" -n "$ns" >/dev/null 2>&1; then echo "$login may not run the copy in $ns." >&2; bad=1; fi
     if [ "${#allow[@]}" -gt 0 ] && ! KUBECONFIG="$cfg" kubectl --context "$login" auth can-i patch "namespace/$ns" >/dev/null 2>&1; then echo "$login may not relax Pod Security on $ns." >&2; bad=1; fi
   done
 done
