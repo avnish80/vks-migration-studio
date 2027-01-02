@@ -28,7 +28,7 @@ _spec=importlib.util.spec_from_file_location('velero_runner',str(Path(__file__).
 V=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(V)
 Refused,Kubectl,get,kubectl,NAME=V.Refused,V.Kubectl,V.get,V.kubectl,V.NAME
 
-LABEL='migration-studio.openai/cutover'
+LABEL='vks-migration-studio.io/cutover'
 # Never part of the objects backup or restore: volumes (moved separately), what controllers recreate,
 # what is only history, and what belongs to a run that is over.
 EXCLUDED=['persistentvolumeclaims','persistentvolumes','pods','replicasets.apps','controllerrevisions.apps','endpoints','endpointslices.discovery.k8s.io','events','events.events.k8s.io',

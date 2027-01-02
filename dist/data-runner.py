@@ -26,8 +26,17 @@ Rules this runner keeps:
 import argparse,datetime,decimal,json,os,re,signal,subprocess,sys,time
 from pathlib import Path
 
-LABEL='migration-studio.openai/copy'
-COPIED_FROM='migration-studio.openai/copied-from'
+LABEL='vks-migration-studio.io/copy'
+COPIED_FROM='vks-migration-studio.io/copied-from'
+# What earlier versions wrote. Claims that carry these are still recognised as the Studio's own.
+OLD_LABEL='migration-studio.openai/copy'
+OLD_COPIED_FROM='migration-studio.openai/copied-from'
+def mark_of(obj):
+    labels=(obj or {}).get('metadata',{}).get('labels') or {}
+    return labels.get(LABEL) or labels.get(OLD_LABEL)
+def copied_from_of(obj):
+    notes=(obj or {}).get('metadata',{}).get('annotations') or {}
+    return notes.get(COPIED_FROM) or notes.get(OLD_COPIED_FROM)
 PSA='pod-security.kubernetes.io/enforce'
 RELEASE_PREFIX='pv-migrate-'
 RESTRICTED_VALUES=Path(__file__).with_name('pv-migrate-restricted-values.yaml')
@@ -176,8 +185,8 @@ def preflight(r):
     tpvc,tpv=bound_claim('target',dst,checks)
     # The copy's own claim: created by this copy, or by an earlier copy of the same source claim (a copy that was
     # discarded and prepared again). Both marks are written only when the runner creates a claim.
-    mark=tpvc['metadata'].get('labels',{}).get(LABEL) if tpvc else None
-    earlier=bool(mark) and mark!=r['copyId'] and tpvc['metadata'].get('annotations',{}).get(COPIED_FROM)==src['namespace']+'/'+src['claim']
+    mark=mark_of(tpvc) if tpvc else None
+    earlier=bool(mark) and mark!=r['copyId'] and copied_from_of(tpvc)==src['namespace']+'/'+src['claim']
     ours=bool(mark) and (mark==r['copyId'] or earlier)
     if verify and (tpvc is None or tpv is None):raise Refused('There is no Bound target claim to compare with. Run a copy first.')
     if tpvc is None:
@@ -355,7 +364,9 @@ def migrate_args(r,facts,delete_extraneous):
     args=['--source',src['claim'],'--source-context',src['context'],'--source-namespace',src['namespace'],
           '--dest',dst['claim'],'--dest-context',dst['context'],'--dest-namespace',dst['namespace'],
           '--strategies',r['strategy'],'--rsync-push','--id',r['operationId'],
-          '--helm-timeout',r.get('helmTimeout','5m'),'--loadbalancer-timeout',r.get('loadBalancerTimeout','5m')]
+          '--helm-timeout',r.get('helmTimeout','5m'),'--loadbalancer-timeout',r.get('loadBalancerTimeout','5m'),
+          # Without a terminal pv-migrate reports how far the copy is only at this level; the engine reads it from the log.
+          '--log-level','debug']
     if facts['live']:args.append('--ignore-mounted')
     if delete_extraneous:args.append('--dest-delete-extraneous-files')
     # A filesystem's own lost+found (ext4, as on vSphere volumes) is not application data, and only root can
@@ -401,10 +412,37 @@ def files_vanished(log):
     except OSError:return False
     return 'source files vanished' in text or 24 in rsync_codes(log)
 
+PROGRESS_LINE=re.compile(r'^\s*(?:\d\d:\d\d:\d\d\s+)?DBG\b')
 def tail(log,lines=40):
+    """The end of the log without the progress reports, which would be all of it."""
     try:text=Path(log).read_text(errors='replace')
     except OSError:return []
-    return [l[:400] for l in text.splitlines()[-lines:]]
+    return [l[:400] for l in [x for x in re.split(r'[\r\n]+',text) if x.strip() and not PROGRESS_LINE.match(x)][-lines:]]
+
+RSYNC_PROGRESS=re.compile(r'(?:^|\s)(\d{1,3}(?:,\d{3})+|\d+)\s+(100|\d{1,2})%')
+POD_LINE=re.compile(r'(sshd pod is ready|Job pod is running)\b.*?\bpod=(\S+).*?\bnode=(\S+)')
+def measured(log):
+    """What the log says about the copy itself: how many bytes rsync went through, and the nodes its Pods ran on.
+    With --rsync-push the rsync Job runs on the source and sshd on the target."""
+    try:text=Path(log).read_text(errors='replace')
+    except OSError:return {}
+    out={};amount=None
+    for line in re.split(r'[\r\n]+',text):
+        m=RSYNC_PROGRESS.search(line)
+        if m and 'DBG' in line:amount=max(amount or 0,int(m.group(1).replace(',','')))
+        p=POD_LINE.search(line)
+        if p:out.setdefault('nodes',{})['target' if p.group(1).startswith('sshd') else 'source']=p.group(3)[:253]
+    if amount:out['bytes']=amount
+    return out
+
+def placement_values(r,log):
+    """A values file that keeps the receiving Pod off the nodes the operator named, or None."""
+    avoid=[n for n in (r.get('avoidTargetNodes') or [])]
+    if not avoid:return None
+    if len(avoid)>20 or not all(isinstance(n,str) and re.fullmatch(r'[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?',n) for n in avoid):raise Refused('Invalid copy request')
+    path=Path(log).with_name('placement-values.json')   # JSON is YAML
+    path.write_text(json.dumps({'sshd':{'affinity':{'nodeAffinity':{'requiredDuringSchedulingIgnoredDuringExecution':{'nodeSelectorTerms':[{'matchExpressions':[{'key':'kubernetes.io/hostname','operator':'NotIn','values':avoid}]}]}}}}}))
+    return str(path)
 
 def attempt(command,r,log,binary,journal,receipt,relaxed):
     try:
@@ -427,9 +465,12 @@ def attempt(command,r,log,binary,journal,receipt,relaxed):
             receipt['targetClaimUid']=create_claim(r,facts);receipt['targetCreated']=True;ours=True
         delete_extraneous=(r['phase']=='final' or bool(r.get('mirror'))) and ours
         args=migrate_args(r,facts,delete_extraneous)
+        placement=placement_values(r,log)
+        if placement:args+=['--helm-values',placement]
         receipt.update({'arguments':args,'deletedExtraneous':delete_extraneous,'status':'Failed'})
         t1=time.time();code,why=run_migrate(binary,args,log,int(r.get('timeoutSeconds',86400)))
         receipt['exitCode']=code;receipt['copySeconds']=round(time.time()-t1,1)
+        receipt.update(measured(log))
         # Normal while the application runs; a final copy has no writer, so there a vanished file is a failure (below).
         gone=not why and files_vanished(log)
         if gone:receipt['vanished']=True

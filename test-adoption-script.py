@@ -208,7 +208,7 @@ assert pv['spec']['csi']=={'driver':'csi.vsphere.vmware.com','fsType':'ext4','vo
 assert pv['spec']['persistentVolumeReclaimPolicy']=='Retain' and pv['spec']['storageClassName']=='' and pv['spec']['capacity']=={'storage':'5Gi'}
 assert pv['spec']['claimRef']=={'namespace':'shop','name':'data'} and pv['spec']['accessModes']==['ReadWriteOnce']
 assert pvc['spec']['volumeName']=='studio-adopted-shop-data' and pvc['spec']['storageClassName']=='' and pvc['spec']['resources']=={'requests':{'storage':'5Gi'}}
-assert pvc['metadata']['annotations']=={'migration-studio.openai/adopted-from':'shop/data'}
+assert pvc['metadata']['annotations']=={'vks-migration-studio.io/adopted-from':'shop/data'}
 stopped(w.run('adopt'),'The target already has claim')
 
 ok(w.run('verify'),'first.txt')

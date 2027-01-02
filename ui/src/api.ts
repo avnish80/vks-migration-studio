@@ -42,7 +42,7 @@ export async function download(path: string): Promise<void> {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, /** A command that settles it, for the operator to run. */ public command?: string) { super(message); }
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -54,7 +54,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   try { response = await fetch(path, { ...init, headers }); }
   catch { throw new ApiError(0, 'Cannot reach the engine. Check that the container is running.'); }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new ApiError(response.status, typeof body.message === 'string' ? body.message : `Request failed (${response.status}).`);
+  if (!response.ok) throw new ApiError(response.status, typeof body.message === 'string' ? body.message : `Request failed (${response.status}).`, typeof body.command === 'string' ? body.command : undefined);
   return body as T;
 }
 
@@ -87,10 +87,15 @@ export interface VolumePlan {
   targetClass: { name: string; provisioner: string; why: string } | null; copyHours: number | null; reference?: string | null; vksSource?: boolean;
   decision: Record<string, string>; status: string; missing: string[]; blockers: string[]; unknowns: string[];
 }
-export interface CopyRunning { phase: string; startedAt: string; progress: { percent: number; bytes?: number; total?: number; bytesPerSecond?: number; secondsLeft?: number } | null }
+export interface CopyRunning { phase: string; startedAt: string; progress: { percent: number; bytes?: number; total?: number; bytesPerSecond?: number; secondsLeft?: number } | null;
+  /** The nodes the copy's Pods run on, once they have started. */ nodes?: { source?: string; target?: string };
+  /** Set when this pass runs at less than half the speed of the last one that worked. */ slow?: { bytesPerSecond: number; usualBytesPerSecond: number } | null }
+/** One finished pass of a sync. */
+export interface PassRecord { startedAt: string; status: string; seconds: number | null; bytes: number | null; sourceNode: string | null; targetNode: string | null }
 export interface GroupSync {
   state: 'On' | 'Paused'; intervalMinutes: number; note: string | null; /** Why no pass is started right now. */ held: string | null; asOf: string | null;
-  volumes: { claimId: string; copy: string | null; running: boolean; asOf: string | null; seconds: number | null; failures: number; stuck: boolean; nextAt: string | null; problem: string | null }[];
+  volumes: { claimId: string; copy: string | null; running: boolean; asOf: string | null; seconds: number | null; /** The longest of the last passes that worked. */ typicalSeconds?: number | null; /** Finished passes, newest first. */ passes?: PassRecord[]; failures: number; stuck: boolean; nextAt: string | null; problem: string | null }[];
+  /** Target nodes the receiving copy Pod keeps off. */ avoidTargetNodes?: string[];
 }
 export interface AppGroup {
   id: string; name: string; scope: 'namespace' | 'multi'; namespace: string | null; namespaces: string[];
@@ -100,6 +105,7 @@ export interface AppGroup {
   volumes: { count: number; gib: number; decided: number; byMethod: Record<string, number>; copies: Record<string, number>; items: { id: string; namespace: string; name: string; gib: number | null; method: string; suggested?: boolean; decided: boolean; copy: string | null; /** A copy of this volume that runs now: since when, and how far its log says it is. */ running?: CopyRunning | null }[] };
   /** The one command that creates every missing data login of the group and adds it to the engine's kubeconfig. */
   loginCommand?: string | null;
+  /** Takes the group's data logins away again, when some exist. */ loginRemoveCommand?: string | null;
   logins: { namespace: string; side: string; context: string | null; present: boolean | null; command: string | null }[];
   cutover?: GroupCutoverView | null;
   rehearsal?: GroupRehearsalView | null;

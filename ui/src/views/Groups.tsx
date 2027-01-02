@@ -1,12 +1,12 @@
 import { SyncPanel } from './SyncPanel';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { formatTime } from '../time';
 import { COPY_WORDS } from '../groupStage';
 import { GroupCutover } from './GroupCutover';
 import { Command } from './parts';
 import { GroupPilot } from './GroupPilot';
 import { GroupRehearsal } from './GroupRehearsal';
-import { api, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
+import { api, ApiError, type AppGroup, type GroupList, type GroupSuggestion, type Workload } from '../api';
 
 const METHOD_LABEL: Record<string, string> = { 'app-replication': 'application replication', 'fcd-adoption': 'zero-copy adoption', 'vmotion-adoption': 'vMotion, then adoption', 'rsync-copy': 'keep in sync', 'velero-kopia': 'Velero' };
 const scopeText = (g: { scope: string; namespace: string | null; namespaces: string[] }) =>
@@ -41,6 +41,16 @@ export function showLast(kind: string, stage: GroupPageStage | undefined): boole
 export type GroupPageStage = 'pilot' | 'data' | 'cutover' | 'edit';
 
 /**
+ * What holds the view. On a group's page it is the open stage's work, under the stage's name: the
+ * stages are chosen above it, so it does not fold. The list of groups on a project folds away.
+ */
+function Shell({ page, summary, children }: { page?: string; summary: ReactNode; children: ReactNode }) {
+  return page
+    ? <section className="card stage-card" aria-label={`Stage: ${page}`}><p className="eyebrow">{page}</p>{children}</section>
+    : <details className="card" open><summary>{summary}</summary>{children}</details>;
+}
+
+/**
  * With `page`, this is one group's working area on its own page: only the part for the chosen stage
  * is shown, and the list of groups is left to the caller. Without it, the list of groups with their
  * editor.
@@ -51,6 +61,8 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
   const [suggestions, setSuggestions] = useState<GroupSuggestion[]>([]);
   const [draft, setDraft] = useState<Draft>();
   const [error, setError] = useState<string>();
+  // A refusal can come with the command that settles it.
+  const [errorCommand, setErrorCommand] = useState<string>();
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -72,9 +84,9 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
   const [mode, setMode] = useState<'root' | 'relax' | 'nonRoot'>('relax');
 
   const run = async (work: () => Promise<unknown>, done?: () => void) => {
-    setBusy(true); setError(undefined);
+    setBusy(true); setError(undefined); setErrorCommand(undefined);
     try { await work(); done?.(); await load(); }
-    catch (e) { setError(e instanceof Error ? e.message : 'The request failed.'); }
+    catch (e) { setError(e instanceof Error ? e.message : 'The request failed.'); setErrorCommand(e instanceof ApiError ? e.command : undefined); }
     finally { if (alive.current) setBusy(false); }
   };
   const create = (s: { name: string; scope: string; namespace: string | null; members: string[] }) =>
@@ -112,9 +124,8 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
   const toggle = (resource: string) => setDraft(d => { if (!d) return d; const members = new Set(d.members); if (members.has(resource)) members.delete(resource); else members.add(resource); return { ...d, members }; });
 
   return (
-    <details className="card" open>
-      {page ? <summary><strong>{{ pilot: 'Pilot', data: 'Data', cutover: 'Cutover', edit: 'Edit group' }[page.stage]}</strong></summary> : <summary><strong>Application groups</strong> <span className="hint">{list.items.length} group{list.items.length === 1 ? '' : 's'} · {list.ungrouped} of {list.applications} applications not in a group · actions run only when you start them</span></summary>}
-      {error && <div className="alert error" role="alert">{error}</div>}
+    <Shell page={page ? { pilot: 'Pilot', data: 'Data', cutover: 'Cutover', edit: 'Edit group' }[page.stage] : undefined} summary={<><strong>Application groups</strong> <span className="hint">{list.items.length} group{list.items.length === 1 ? '' : 's'} · {list.ungrouped} of {list.applications} applications not in a group · actions run only when you start them</span></>}>
+      {error && <div className="alert stack error" role="alert"><p>{error}</p>{errorCommand && <Command text={errorCommand} />}</div>}
       {!page && list.items.length > 0 && (
         <table className="spaced">
           <thead><tr><th>Group</th><th>Scope</th><th>Workloads</th><th>Pilots</th><th>Volumes</th><th>Data</th><th></th></tr></thead>
@@ -263,6 +274,6 @@ export function Groups({ projectId, snapshotId, applications, page, onOpen, onCl
           </div>}
         </form>
       )}
-    </details>
+    </Shell>
   );
 }

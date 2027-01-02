@@ -99,7 +99,7 @@ copy=$(api POST "/projects/$pid/copies" -d "{\"claimId\":\"$claim\",\"strategy\"
 echo "== First copy, application running"
 api POST "/copies/$copy/seed" -d '{}' >/dev/null
 expect_copy "$copy" Seeded
-label=$(kubectl --context kind-target -n app get pvc data -o jsonpath='{.metadata.labels.migration-studio\.openai/copy}')
+label=$(kubectl --context kind-target -n app get pvc data -o jsonpath='{.metadata.labels.vks-migration-studio\.io/copy}')
 [ "$label" = "$copy" ] || { echo "target claim label ($label) is not the copy id"; exit 1; }
 files=$(target_files); echo "$files"
 [ "$files" = "./dir/n.txt=nested
@@ -218,7 +218,8 @@ job=$(api POST "/projects/$pid/collect" -d '{"side":"source"}' | py 'print(d["jo
 for _ in $(seq 1 120); do s=$(api GET "/jobs/$job" | py 'print(d["state"])'); [ "$s" = Succeeded ] && break; sleep 2; done
 g2=$(api POST "/projects/$pid/groups" -d '{"name":"churn","scope":"namespace","namespace":"app","members":["app/Deployment/churn"]}' | py 'print(d["id"])')
 api POST "/groups/$g2/method" -d '{"method":"rsync-copy","targetClass":"standard"}' >/dev/null
-api POST "/groups/$g2/sync" -d '{"intervalMinutes":5,"strategy":"nodeport"}' | py 'print("sync:", d["state"], d["held"])'
+# A node to keep off is passed to the real chart; one that does not exist leaves the Pod free to run anywhere.
+api POST "/groups/$g2/sync" -d '{"intervalMinutes":5,"strategy":"nodeport","avoidTargetNodes":["no-such-node"]}' | py 'print("sync:", d["state"], d["held"], d["avoidTargetNodes"])'
 sync() { api GET "/projects/$pid/groups" | py "g=next(x for x in d['items'] if x['id']=='$g2'); s=g['sync']; $1"; }
 copy=$(api GET "/projects/$pid/copies" | py 'print(next(c["id"] for c in d["items"] if c["claim"]=="busy"))')
 wait_pass() {   # wait for a pass that started after the one given; print when the target is from
@@ -233,6 +234,12 @@ first=$(wait_pass none); echo "first pass: $first"; [ "$first" != timeout ] || {
 sleep 2; api POST "/groups/$g2/sync/resume" -d '{}' >/dev/null   # sync now
 second=$(wait_pass "$first"); echo "second pass: $second"; [ "$second" != timeout ] || { sync 'print(s)'; exit 1; }
 api GET "/copies/$copy" | py '[print(h["n"], h["phase"], h["status"], h["seconds"], h["deletedExtraneous"]) for h in d["history"]]; print("rsync:", [l for l in d["log"] if "vanish" in l or "code " in l or "total size" in l][-6:]); sys.exit(0 if len(d["history"])>=2 and d["history"][0]["deletedExtraneous"] else 1)'
+# What the real copy tool wrote: where its Pods ran is in the pass's record, how far it was is in the log, and no key is.
+sync 'p=s["volumes"][0]["passes"][0]; print("pass record:", p); sys.exit(0 if p["status"]=="Passed" and p["targetNode"] and p["sourceNode"] and p["seconds"] else 1)'
+log=$(ls -t "$work"/data/copies/"$copy"/*/copy.log | head -1)
+echo "progress lines in $log: $(grep -c 'progress.percentage=' "$log" || true)"; grep -m2 'progress.percentage=' "$log" | cut -c1-300 || true
+grep -q -- '--helm-values' "$log" && ls "$(dirname "$log")"/placement-values.json >/dev/null
+if grep -rl 'PRIVATE KEY' "$work/data/copies"; then echo "a private key is in a copy's files"; exit 1; fi
 # The files the application replaced must not pile up on the target: about 3000, not every one it ever wrote.
 kubectl --context kind-target -n app run count --image=busybox:1.36 --restart=Never --overrides='{"spec":{"containers":[{"name":"count","image":"busybox:1.36","command":["sh","-c","ls /data/parts | wc -l"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}],"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"busy"}}]}}' >/dev/null
 kubectl --context kind-target -n app wait --for=jsonpath='{.status.phase}'=Succeeded pod/count --timeout=180s >/dev/null

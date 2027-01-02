@@ -5,14 +5,23 @@ spec=importlib.util.spec_from_file_location('pilot','dist/pilot-runner.py');r=im
 P=json.loads(subprocess.check_output(['node','test-execution.cjs','--fixture'],text=True))
 class Recovery(unittest.TestCase):
  def setUp(self):
-  self.p=copy.deepcopy(P);self.objects={};self.children=[];self.calls=[];self.saves=[]
-  self.receipt={k:self.p[k] for k in ['binding','planRevision','workload']};self.receipt.update(schemaVersion=1,kind='PilotExecutionResult',context='target',clusterUID='target-cluster',runId='run-1',mode='deploy',status='Failed',observedAt=r.now(),preflightPassed=True,created=[],uncertain=[],rollout={'status':'Error'},smoke={'status':'NotRun'},images=[],error='Stopped after create')
+  r.LABEL=r.NEW_LABEL;self.p=copy.deepcopy(P);self.objects={};self.children=[];self.calls=[];self.saves=[]
+  self.receipt={k:self.p[k] for k in ['binding','planRevision','workload']};self.receipt.update(schemaVersion=1,kind='PilotExecutionResult',context='target',clusterUID='target-cluster',runId='run-1',labelKey=r.NEW_LABEL,mode='deploy',status='Failed',observedAt=r.now(),preflightPassed=True,created=[],uncertain=[],rollout={'status':'Error'},smoke={'status':'NotRun'},images=[],error='Stopped after create')
   for obj in self.p['preflight']['manifests']['items']:
    obj=copy.deepcopy(obj);m=obj['metadata'];m.update(uid=obj['kind']+'-uid',resourceVersion='10');m.setdefault('labels',{})[r.LABEL]='run-1';
    if obj['kind']=='Deployment':obj['spec']['selector'].setdefault('matchLabels',{})[r.LABEL]='run-1';obj['spec']['template']['metadata'].setdefault('labels',{})[r.LABEL]='run-1'
    else:obj['spec']['selector'][r.LABEL]='run-1'
    self.objects[(obj['kind'],m['name'])]=obj;self.receipt['created'].append({'kind':obj['kind'],'name':m['name'],'namespace':m['namespace'],'uid':m['uid']})
  def save(self,obj):self.saves.append(copy.deepcopy(obj))
+ def test_pilot_deployed_before_the_label_was_renamed(self):
+  del self.receipt['labelKey']
+  for obj in self.objects.values():
+   text=json.dumps(obj).replace(r.NEW_LABEL,r.OLD_LABEL);obj.clear();obj.update(json.loads(text))
+  inspection=self.inspect();self.assertEqual(inspection['status'],'ReviewRequired');self.assertEqual(self.cleanup(inspection)['status'],'Absent')
+  self.assertTrue(any(a[:2]==['get','replicasets.apps,pods'] and r.OLD_LABEL+'=run-1' in a for a,_ in self.calls))
+ def test_receipt_with_an_unknown_label_is_refused(self):
+  self.receipt['labelKey']='example.com/other'
+  with self.assertRaises(ValueError):self.inspect()
  def command(self,context,args,body=None,timeout=60):
   self.assertEqual(context,'target');self.calls.append((args,body))
   if args[:3]==['get','namespaces','kube-system']:return '{"metadata":{"uid":"target-cluster"}}'

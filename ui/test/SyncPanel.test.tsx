@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { behind, finalCopyNote, progressLine, syncLine, SyncPanel } from '../src/views/SyncPanel';
+import { behind, finalCopyNote, nodeList, nodesLine, progressLine, slowLine, syncLine, SyncPanel } from '../src/views/SyncPanel';
 import { GroupCutover } from '../src/views/GroupCutover';
 import { GoneWorkloads } from '../src/views/Project';
 import { nextStep, stagesOf } from '../src/groupStage';
-import type { AppGroup, GroupCutoverView, GroupSync, Workload } from '../src/api';
+import { api, ApiError, type AppGroup, type GroupCutoverView, type GroupSync, type Workload } from '../src/api';
 
 const NOW = Date.parse('2026-12-24T10:00:00Z');
 const id = 'shop/PersistentVolumeClaim/data';
@@ -90,6 +90,49 @@ describe('keep in sync', () => {
     const withProgress = { ...g, volumes: { ...g.volumes, items: g.volumes.items.map(v => ({ ...v, copy: 'Seeding', running: { phase: 'seed', startedAt: new Date(Date.now() - 125_000).toISOString(), progress: { percent: 42, bytesPerSecond: 23_000_000 } } })) } } as AppGroup;
     render(<SyncPanel group={withProgress} busy={false} run={run} />);
     expect(screen.getByText(/^42% · 23 MB\/s · running for 2 min$/)).toBeTruthy();
+  });
+
+  it('names the nodes a copy runs on, says when a pass is slow, and lists the earlier passes', async () => {
+    const running = { phase: 'seed', startedAt: new Date(Date.now() - 330_000).toISOString(), progress: { percent: 9, bytes: 1_066_840_860, total: 11_853_787_333, bytesPerSecond: 2_990_000 }, nodes: { source: 'src-np-1', target: 'tgt-np-4' }, slow: { bytesPerSecond: 3_200_000, usualBytesPerSecond: 23_000_000 } };
+    expect(nodesLine(running)).toBe('receiving on target node tgt-np-4 · sending from source node src-np-1');
+    expect(nodesLine({})).toBe('');
+    expect(slowLine({ ...running, slow: null })).toBeNull();
+    expect(slowLine(running)).toMatch(/^This pass is averaging 3 MB\/s; the last one that finished averaged 23 MB\/s\. Its receiving Pod is on target node tgt-np-4/);
+    expect(nodeList(' tgt-np-4, tgt-np-2\n tgt-np-4 ')).toEqual(['tgt-np-4', 'tgt-np-2']);
+    const passes = [{ startedAt: '2026-12-24T09:40:00Z', status: 'Passed', seconds: 660, bytes: 11_000_000_000, sourceNode: 'src-np-1', targetNode: 'tgt-np-2' }, { startedAt: '2026-12-24T09:20:00Z', status: 'Failed', seconds: 30, bytes: null, sourceNode: null, targetNode: null }, { startedAt: '2026-12-24T09:00:00Z', status: 'Passed', seconds: 480, bytes: 11_000_000_000, sourceNode: 'src-np-1', targetNode: 'tgt-np-2' }];
+    const g = group({ sync: sync({ avoidTargetNodes: [], volumes: [volume({ running: true, copy: 'Seeding', seconds: 480, typicalSeconds: 660, passes })] }) });
+    const shown = { ...g, volumes: { ...g.volumes, items: g.volumes.items.map(v => ({ ...v, copy: 'Seeding', running })) } } as AppGroup;
+    render(<SyncPanel group={shown} busy={false} run={run} />);
+    expect(screen.getByText('receiving on target node tgt-np-4 · sending from source node src-np-1')).toBeTruthy();
+    expect(screen.getByText('shop/data is copying slowly.')).toBeTruthy();
+    // The downtime is planned with the longest of the last passes, not the quickest.
+    expect(screen.getByText(/at about the time the longest of the last passes took \(11 min\)/)).toBeTruthy();
+    const rows = [...screen.getByText('Earlier passes').closest('details')!.querySelectorAll('tbody tr')].map(r => [...r.querySelectorAll('td')].map(c => c.textContent));
+    expect(rows.map(r => [r[2], r[3], r[4], r[5], r[6]])).toEqual([['finished', '11 min', '11 GB', '17 MB/s', 'tgt-np-2'], ['failed', '30 s', '', '', ''], ['finished', '8 min', '11 GB', '23 MB/s', 'tgt-np-2']]);
+    // The slow pass opens the place where the node is kept off; what is typed is sent as a list.
+    const field = screen.getByLabelText('Target nodes the receiving copy Pod must not run on') as HTMLInputElement;
+    expect(field.closest('details')!.open).toBe(true);
+    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.change(field, { target: { value: 'Not A Node' } });
+    expect(screen.getByRole('alert').textContent).toContain('Not a node name');
+    fireEvent.change(field, { target: { value: 'tgt-np-4, tgt-np-3' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(calls.at(-1)).toEqual({ url: '/api/groups/g1/sync/placement', body: { avoidTargetNodes: ['tgt-np-4', 'tgt-np-3'] } }));
+  });
+
+  it('carries the command of a refusal apart from its message', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'Conflict', message: 'The data logins are not ready.', command: 'scripts/group-logins.sh a b shop' }), { status: 409, headers: { 'content-type': 'application/json' } })));
+    const refused = await api('/api/groups/g1/sync', { method: 'POST', body: '{}' }).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(ApiError);
+    expect(refused).toMatchObject({ status: 409, message: 'The data logins are not ready.', command: 'scripts/group-logins.sh a b shop' });
+  });
+
+  it('takes nodes to keep off when the sync is started', async () => {
+    render(<SyncPanel group={group({ sync: null })} busy={false} run={run} />);
+    fireEvent.change(screen.getByLabelText('Target nodes the receiving copy Pod must not run on'), { target: { value: 'tgt-np-4' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Start syncing' }));
+    await waitFor(() => expect(calls.at(-1)).toEqual({ url: '/api/groups/g1/sync', body: { intervalMinutes: 15, nonRoot: false, relaxPodSecurity: true, avoidTargetNodes: ['tgt-np-4'] } }));
   });
 
   it('says that the final copy runs instead of offering it again, and names what failed', () => {

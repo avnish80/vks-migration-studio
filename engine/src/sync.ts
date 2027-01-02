@@ -2,7 +2,7 @@ import type { Config } from './config.js';
 import type { Core } from './core.js';
 import type { DB } from './db/index.js';
 import { record } from './audit.js';
-import { CopyError, dataContext, projectClusters, requestCopy, type CopyOptions } from './copy.js';
+import { CopyError, dataContext, NODE_NAME, projectClusters, requestCopy, type CopyOptions } from './copy.js';
 import { groupClaims, prepareItems, saveAction } from './groupCopies.js';
 import type { JobRunner } from './jobs.js';
 import { canI, listContexts } from './kube.js';
@@ -28,7 +28,19 @@ const MIN_GAP_MS = 60_000;
 
 type Group = { id: string; project_id: string; name: string };
 interface Pass { copy_id: string; status: string; started_at: string; finished_at: string | null; receipt: string | null }
-export interface PassState { /** The target holds the source as it was at this time, or later. */ asOf: string | null; seconds: number | null; failures: number; nextAt: number | null; stuck: boolean }
+/** One finished pass, as it is listed: how long the copy itself took, how much rsync went through, and where its Pods ran. */
+export interface PassRecord { startedAt: string; status: string; seconds: number | null; bytes: number | null; sourceNode: string | null; targetNode: string | null }
+export interface PassState { /** The target holds the source as it was at this time, or later. */ asOf: string | null; seconds: number | null; /** The longest of the last passes that worked: what a final copy is planned with. */ typicalSeconds: number | null; failures: number; nextAt: number | null; stuck: boolean; /** Finished passes, newest first. */ passes: PassRecord[] }
+
+/** How many finished passes are listed, and how many of the ones that worked the planning figure looks at. */
+const LISTED = 5, PLANNED_FROM = 3;
+
+function passRecord(p: Pass): PassRecord {
+  let r: { seconds?: unknown; copySeconds?: unknown; bytes?: unknown; nodes?: { source?: unknown; target?: unknown } } = {};
+  try { r = p.receipt ? JSON.parse(p.receipt) as typeof r : {}; } catch { r = {}; }
+  const number = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null, text = (v: unknown) => typeof v === 'string' && v ? v : null;
+  return { startedAt: p.started_at, status: p.status, seconds: number(r.seconds), bytes: number(r.bytes), sourceNode: text(r.nodes?.source), targetNode: text(r.nodes?.target) };
+}
 
 /** Where one volume stands, from its passes (newest first), and when the next one is due. */
 export function passState(passes: Pass[], intervalMinutes: number, resumedAt: string): PassState {
@@ -42,7 +54,9 @@ export function passState(passes: Pass[], intervalMinutes: number, resumedAt: st
   // From start to start, but always with a gap: a pass that takes longer than the interval does not run without a pause.
   const wait = intervalMinutes * 60_000 * 2 ** Math.min(failures, 3);
   const nextAt = stuck ? null : !last ? Date.parse(resumedAt) : Math.max(Date.parse(last.started_at) + wait, Date.parse(last.finished_at ?? last.started_at) + MIN_GAP_MS);
-  return { asOf: good?.started_at ?? null, seconds, failures, nextAt, stuck };
+  const done = passes.filter(p => p.status !== 'Running').map(passRecord);
+  const worked = done.filter(p => p.status === 'Passed' && p.seconds !== null).slice(0, PLANNED_FROM).map(p => p.seconds!);
+  return { asOf: good?.started_at ?? null, seconds, typicalSeconds: worked.length ? Math.max(...worked) : null, failures, nextAt, stuck, passes: done.slice(0, LISTED) };
 }
 
 /** Why a group's volumes must not be synced right now, or null. */
@@ -81,7 +95,7 @@ export async function startSync(db: DB, core: Core, config: Config, group: Group
   const namespaces = [...new Set(mine.map(c => c.namespace))].sort();
   const command = loginCommand(clusters.source.context, clusters.target.context, namespaces, !!options.relaxPodSecurity);
   const missing = namespaces.flatMap(ns => (['source', 'target'] as const).filter(side => !contexts.has(dataContext(clusters[side].context, ns))).map(side => `${ns} (${side})`));
-  if (missing.length) throw new CopyError(409, `The engine has no data login for ${missing.join(', ')}. Create and add them with: ${command}`);
+  if (missing.length) throw new CopyError(409, `The engine has no data login for ${missing.join(', ')}. Nothing was started. Create and add them with the command below, then start again.`, command);
   // What a login may do is asked now, not found out by a pass that fails later.
   const lacking: string[] = [];
   for (const ns of namespaces) for (const side of ['source', 'target'] as const) {
@@ -92,7 +106,8 @@ export async function startSync(db: DB, core: Core, config: Config, group: Group
       else if (options.relaxPodSecurity && !await canI(config, context, ['patch', `namespace/${ns}`])) lacking.push(`${ns} (${side}): may not relax Pod Security`);
     } catch { lacking.push(`${ns} (${side}): the login did not answer`); }
   }
-  if (lacking.length) throw new CopyError(409, `The data logins are not ready: ${lacking.join('; ')}. Nothing was started. Run this again, which only updates their rights: ${command}`);
+  // A login whose namespace was deleted answers the same way as one that lacks a right, so both are said.
+  if (lacking.length) throw new CopyError(409, `The data logins are not ready: ${lacking.join('; ')}. Nothing was started. A login answers like this when it lacks a right, and also when its namespace is gone or was created again since. Run the command below: it renews the logins and their rights. If it says a namespace is missing on the target, add --create-target-namespaces.`, command);
   const items = await prepareItems(db, core, group, options);
   const open = await db.selectFrom('copies').select('claim_id').where('project_id', '=', group.project_id).where('claim_id', 'in', mine.map(c => c.id)).where('state', 'not in', ['Copied', 'Discarded']).execute();
   if (!open.length) throw new CopyError(409, items.find(i => i.outcome !== 'created' && i.message)?.message ?? 'No volume of this group can be copied.');
@@ -129,7 +144,7 @@ async function passesOf(db: DB, copyIds: string[]): Promise<Map<string, Pass[]>>
 }
 
 const claimsOf = (s: { claims: string }) => JSON.parse(s.claims) as string[];
-const copiesOf = (db: DB, projectId: string, claims: string[]) => db.selectFrom('copies').select(['id', 'claim_id', 'state', 'detail', 'created_at']).where('project_id', '=', projectId).where('claim_id', 'in', claims).where('state', '!=', 'Discarded').orderBy('created_at').execute();
+const copiesOf = (db: DB, projectId: string, claims: string[]) => db.selectFrom('copies').select(['id', 'claim_id', 'state', 'detail', 'created_at', 'options']).where('project_id', '=', projectId).where('claim_id', 'in', claims).where('state', '!=', 'Discarded').orderBy('created_at').execute();
 
 /**
  * Starts the passes that are due, the longest overdue first. Returns how many were started.
@@ -172,6 +187,46 @@ export async function syncTick(db: DB, config: Config, copyJobs: JobRunner, now 
   return started;
 }
 
+/**
+ * Whether a running pass is slow: it has run long enough to tell (two minutes) and its average so far
+ * is under half the average of the last pass that worked. Returns both speeds, or null.
+ */
+export function slowPass(startedAt: string, bytes: number | undefined, passes: PassRecord[], now = Date.now()): { bytesPerSecond: number; usualBytesPerSecond: number } | null {
+  const last = passes.find(p => p.status === 'Passed' && p.bytes && p.seconds);
+  const elapsed = (now - Date.parse(startedAt)) / 1000;
+  if (!last || bytes === undefined || !(elapsed >= 120)) return null;
+  const usual = last.bytes! / last.seconds!, rate = bytes / elapsed;
+  return rate < usual / 2 ? { bytesPerSecond: Math.round(rate), usualBytesPerSecond: Math.round(usual) } : null;
+}
+
+/** The target nodes the copies of a group keep off, from their options. */
+function avoided(copies: { options: string }[]): string[] {
+  const out = new Set<string>();
+  for (const c of copies) { try { for (const n of (JSON.parse(c.options) as CopyOptions).avoidTargetNodes ?? []) out.add(n); } catch { /* unreadable options: nothing avoided */ } }
+  return [...out].sort();
+}
+
+/**
+ * Names the target nodes the receiving copy Pod of this group's volumes must keep off, from the next
+ * pass on. A pass that is running stays where it is. An empty list lifts it.
+ */
+export async function setPlacement(db: DB, group: Group, nodes: string[]): Promise<string[]> {
+  const list = [...new Set(nodes.map(n => n.trim()).filter(Boolean))].sort();
+  if (list.length > 20 || list.some(n => !NODE_NAME.test(n))) throw new CopyError(400, 'Give up to 20 node names, as kubectl get nodes shows them.');
+  const s = await row(db, group.id);
+  if (!s) throw new CopyError(409, 'This group is not kept in sync.');
+  const copies = (await copiesOf(db, s.project_id, claimsOf(s))).filter(c => c.state !== 'Copied');
+  const now = new Date().toISOString();
+  for (const c of copies) {
+    let options: CopyOptions;
+    try { options = JSON.parse(c.options) as CopyOptions; } catch { continue; }
+    const { avoidTargetNodes: _before, ...rest } = options;
+    await db.updateTable('copies').set({ options: JSON.stringify(list.length ? { ...rest, avoidTargetNodes: list } : rest), updated_at: now }).where('id', '=', c.id).execute();
+  }
+  await record(db, 'group.sync.placement', `project/${group.project_id}`, { group: group.id, name: group.name, avoidTargetNodes: list });
+  return list;
+}
+
 /** Runs syncTick on a timer, one at a time. Returns what stops it. */
 export function startSyncLoop(db: DB, config: Config, copyJobs: JobRunner, everyMs = 10_000): () => Promise<void> {
   let current: Promise<unknown> = Promise.resolve(), busy = false, stopped = false;
@@ -191,11 +246,11 @@ export async function syncView(db: DB, groupId: string) {
   const passes = await passesOf(db, [...copies.values()].map(c => c.id));
   const volumes = claims.map(claimId => {
     const c = copies.get(claimId), p = c ? passState(passes.get(c.id) ?? [], s.interval_minutes, s.resumed_at) : null;
-    return { claimId, copy: c?.state ?? null, running: c?.state === 'Seeding', asOf: p?.asOf ?? null, seconds: p?.seconds ?? null, failures: p?.failures ?? 0, stuck: p?.stuck ?? false,
+    return { claimId, copy: c?.state ?? null, running: c?.state === 'Seeding', asOf: p?.asOf ?? null, seconds: p?.seconds ?? null, typicalSeconds: p?.typicalSeconds ?? null, passes: p?.passes ?? [], failures: p?.failures ?? 0, stuck: p?.stuck ?? false,
       nextAt: p?.nextAt && c && RESTING.includes(c.state) ? new Date(p.nextAt).toISOString() : null, problem: p?.failures ? c?.detail ?? null : null };
   });
   const waiting = volumes.filter(v => v.copy !== 'Copied');
   // The group is only as fresh as its oldest volume; until every volume has had a pass there is no such time.
   const asOf = waiting.length && waiting.every(v => v.asOf) ? waiting.map(v => v.asOf!).sort()[0]! : null;
-  return { state: s.state as 'On' | 'Paused', intervalMinutes: s.interval_minutes, note: s.note, held: waiting.length ? await held(db, groupId) : 'Every volume has had its final copy.', asOf, volumes };
+  return { state: s.state as 'On' | 'Paused', intervalMinutes: s.interval_minutes, note: s.note, held: waiting.length ? await held(db, groupId) : 'Every volume has had its final copy.', asOf, volumes, avoidTargetNodes: avoided([...copies.values()] as { options: string }[]) };
 }
