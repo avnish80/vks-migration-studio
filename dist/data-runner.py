@@ -387,7 +387,8 @@ def keep(stream,out,every=1.0):
     held=None;last=0.0
     def write(line):out.write(line);out.flush()
     for line in iter(stream.readline,b''):
-        if REPORT.match(line):
+        # rsync's closing line ("total size is …") is passed on as a report too; it is the size of everything, not how far the copy is.
+        if REPORT.match(line) and b'total size is' not in line:
             if time.monotonic()-last>=every:write(line);last=time.monotonic();held=None
             else:held=line
             continue
@@ -447,7 +448,7 @@ def measured(log):
     out={};amount=None
     for line in re.split(r'[\r\n]+',text):
         m=RSYNC_PROGRESS.search(line)
-        if m and 'DBG' in line:amount=max(amount or 0,int(m.group(1).replace(',','')))
+        if m and 'DBG' in line and 'total size is' not in line:amount=max(amount or 0,int(m.group(1).replace(',','')))
         p=POD_LINE.search(line)
         if p:out.setdefault('nodes',{})['target' if p.group(1).startswith('sshd') else 'source']=p.group(3)[:253]
     if amount:out['bytes']=amount

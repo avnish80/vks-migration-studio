@@ -243,6 +243,11 @@ for log in "$work"/data/copies/"$copy"/*/copy.log; do
   grep -m2 'progress.percentage=' "$log" | cut -c1-300 || true
   grep -q -- '--helm-values' "$log" && ls "$(dirname "$log")"/placement-values.json >/dev/null
 done
+# The first pass carried the 600 MB file. If the tool followed it, the pass's record has about that amount, not the log's first or last figure.
+first_log="$work/data/copies/$copy/1/copy.log"
+if [ -f "$first_log" ] && grep -q 'progress.percentage=' "$first_log"; then
+  sync 'p=s["volumes"][0]["passes"][-1]; print("first pass amount:", p["bytes"]); sys.exit(0 if p["bytes"] and 300_000_000 <= p["bytes"] <= 700_000_000 else 1)'
+fi
 if grep -rl 'PRIVATE KEY' "$work/data/copies"; then echo "a private key is in a copy's files"; exit 1; fi
 # The files the application replaced must not pile up on the target: about 3000, not every one it ever wrote.
 kubectl --context kind-target -n app run count --image=busybox:1.36 --restart=Never --overrides='{"spec":{"containers":[{"name":"count","image":"busybox:1.36","command":["sh","-c","ls /data/parts | wc -l"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}],"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"busy"}}]}}' >/dev/null
