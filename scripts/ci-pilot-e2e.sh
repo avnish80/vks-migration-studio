@@ -68,7 +68,7 @@ run=$(api POST "/plans/$plan_id/runs" -d '{"acknowledgePrerequisites":true}' | p
 expect_state "$run" Validated
 api POST "/runs/$run/deploy" -d '{"confirmWorkload":"app/Deployment/web"}' >/dev/null
 expect_state "$run" PilotPassed
-on_target=$(kubectl --context kind-target -n app get deploy web -o jsonpath='{.metadata.labels.migration-studio\.openai/pilot-run}')
+on_target=$(kubectl --context kind-target -n app get deploy web -o jsonpath='{.metadata.labels.vks-migration-studio\.io/pilot-run}')
 [ -n "$on_target" ] && [ "$on_target" = "$(api GET "/runs/$run" | py 'print(d["runLabel"])')" ] || { echo "run label on target ($on_target) does not match the run"; exit 1; }
 kubectl --context kind-target -n app get deploy,svc
 lb_type=$(kubectl --context kind-target -n app get svc web-lb -o jsonpath='{.spec.type}')

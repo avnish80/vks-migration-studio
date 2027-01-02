@@ -7,7 +7,9 @@ import { kubectl } from './kube.js';
  * only: the partial receipt the runner keeps, then the Deployment, its Pod and that Pod's latest
  * event, through the same pilot login. Container logs are never read.
  */
-const RUN_LABEL = 'migration-studio.openai/pilot-run';
+const RUN_LABEL = 'vks-migration-studio.io/pilot-run';
+/** What pilots deployed by earlier versions carry; their receipt names no label. */
+const OLD_RUN_LABEL = 'migration-studio.openai/pilot-run';
 const NAME = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/, RUN = /^[a-z0-9-]{1,80}$/;
 
 export interface Observed {
@@ -45,7 +47,7 @@ export async function observe(config: Config, context: string, receiptFile: stri
   const base = ['--context', context, '--namespace', d.namespace];
   const deployment = await json(config, [...base, 'get', 'deployment', d.name, '-o', 'json']);
   if (deployment) seen.deployment = { ready: Number(deployment.status?.readyReplicas ?? 0), wanted: Number(deployment.spec?.replicas ?? 1) };
-  const pods = await json(config, [...base, 'get', 'pods', '-l', `${RUN_LABEL}=${runId}`, '-o', 'json']);
+  const pods = await json(config, [...base, 'get', 'pods', '-l', `${receipt.labelKey === RUN_LABEL ? RUN_LABEL : OLD_RUN_LABEL}=${runId}`, '-o', 'json']);
   if (!pods) return seen;
   const list = (Array.isArray(pods.items) ? pods.items as Obj[] : []).sort((a, b) => String(b.metadata?.creationTimestamp ?? '').localeCompare(String(a.metadata?.creationTimestamp ?? '')));
   const pod = list[0];

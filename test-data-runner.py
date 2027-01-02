@@ -104,7 +104,7 @@ assert any(c['name']=='target claim' and 'will be created' in c['detail'] for c 
 r,args,after=run('copy')
 assert r['status']=='Passed' and r['targetCreated'] and r['targetClaimUid']=='created-data',r
 made=after['dst']['pvcs']['app/data']
-assert made['metadata']['labels']=={'migration-studio.openai/copy':REQUEST['copyId']} and made['spec']['storageClassName']=='vsan' and made['spec']['resources']['requests']['storage']=='10Gi'
+assert made['metadata']['labels']=={'vks-migration-studio.io/copy':REQUEST['copyId']} and made['spec']['storageClassName']=='vsan' and made['spec']['resources']['requests']['storage']=='10Gi'
 assert args[:12]==['--source','data','--source-context','src','--source-namespace','app','--dest','data','--dest-context','dst','--dest-namespace','app']
 assert '--rsync-push' in args and args[args.index('--strategies')+1]=='loadbalancer' and args[args.index('--id')+1]=='c0123abcd0000-1'
 assert '--dest-delete-extraneous-files' not in args and '--ignore-mounted' not in args and '--non-root' not in args and '--source-mount-read-write' not in args
@@ -300,4 +300,35 @@ r,_,_=run('copy',req(mirror=True),live,env=warned);assert r['status']=='Passed' 
 r,_,_=run('copy',req(phase='final'),env=warned);assert r['status']=='Failed' and 'still writing' in r['reason'],r
 r,_,_=run('copy',req(mirror=True),live,env={'FAKE_EXIT':'1'})
 assert r['status']=='Failed'
+# The same for a claim marked by this version, which writes the new label and annotation.
+newer=pvc('app','data','claim-t','pv-t',labels={'vks-migration-studio.io/copy':'ffffffff-0000-0000-0000-000000000000'});newer['metadata']['annotations']={'vks-migration-studio.io/copied-from':'app/data'}
+r,args,_=run('copy',req(phase='final'),changed(dst__pvcs={'app/data':newer},dst__pvs={'pv-t':pv('pv-t','claim-t',handle='other')}))
+assert r['status']=='Passed' and r['deletedExtraneous'],r
+
+# How far the copy is comes from pv-migrate's debug lines: the copy asks for them, keeps what they say, and leaves them out of the log's end.
+said='\n'.join(['07:27:17 INF       🏃 sshd pod is ready pod=pv-migrate-x-dest-sshd-1 namespace=app node=target-node-2 image=i mounts=data:/dest',
+  '07:27:20 INF    🏃 Job pod is running pod=pv-migrate-x-src-rsync-9 node=source-node-1',
+  '07:29:01 DBG     1,066,840,860   9%    2.99MB/s    0:53:29 progress.transferred=1066840860 progress.total=11853787333 progress.percentage=9',
+  '07:29:02 DBG   2,157,327,132  19%   10.99MB/s    0:03:07 (xfr#344, to-chk=1014/1363) progress.transferred=2157327132 progress.total=11354353326 progress.percentage=19',
+  '07:29:59 DBG total size is 11,354,353,326  speedup is 1.00 progress.transferred=11354353326 progress.total=11354353326 progress.percentage=100 source=rsync',
+  '07:30:00 INF 📂 Copied data transferred=2.0GiB','07:30:00 INF ✅ Migration succeeded strategy=loadbalancer duration=2m40s'])
+r,args,_=run('copy',req(mirror=True),live,env={'FAKE_ACT':'say:'+said})
+assert r['status']=='Passed' and r['bytes']==2157327132 and r['nodes']=={'source':'source-node-1','target':'target-node-2'},r
+assert args[args.index('--log-level')+1]=='debug' and not any(' DBG ' in l for l in r['logTail']) and any('Migration succeeded' in l for l in r['logTail']),r
+
+# pv-migrate reports progress for every file: the log keeps about one report a second and always the last one.
+many='\n'.join(['07:27:20 INF    Job pod is running pod=r node=source-node-1']+['07:29:01 DBG   %d,000  %d%%    2.99MB/s    0:00:09 progress.transferred=%d000 progress.total=500000 progress.percentage=%d'%(i,i//5,i,i//5) for i in range(1,501)]+['07:29:59 DBG total size is 9,000,000  speedup is 1.00 progress.transferred=9000000 progress.total=9000000 progress.percentage=100 source=rsync','07:30:00 INF Migration succeeded'])
+r,args,_=run('copy',req(mirror=True),live,env={'FAKE_ACT':'say:'+many})
+kept=[l for l in (last_dir/'copy.log').read_text().splitlines() if ' DBG ' in l]
+# The closing line does not push out the last report of how far the copy was, and is not taken for the amount.
+assert r['status']=='Passed' and 2<=len(kept)<=6 and 'total size is' in kept[-1] and '500,000  100%' in kept[-2] and r['bytes']==500000,(len(kept),kept[-2:],r.get('bytes'))
+assert (last_dir/'copy.log').read_text().splitlines()[-1].endswith('Migration succeeded')
+
+# The receiving Pod is kept off the nodes the operator named; a name that is not a node name is refused.
+r,args,_=run('copy',req(avoidTargetNodes=['target-node-2','target-node-3']),live)
+values=[args[i+1] for i,a in enumerate(args) if a=='--helm-values']
+assert r['status']=='Passed' and len(values)==1,r
+expr=json.loads(Path(values[0]).read_text())['sshd']['affinity']['nodeAffinity']['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms'][0]['matchExpressions'][0]
+assert expr=={'key':'kubernetes.io/hostname','operator':'NotIn','values':['target-node-2','target-node-3']},expr
+refused(run('copy',req(avoidTargetNodes=['bad name; rm']),live)[0],'Invalid copy request')
 print('data runner ok')

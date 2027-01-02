@@ -17,7 +17,7 @@ Rules this runner keeps:
 import argparse,datetime,json,os,re,signal,subprocess,sys,time
 from pathlib import Path
 
-LABEL='migration-studio.openai/move'
+LABEL='vks-migration-studio.io/move'
 NAME=re.compile(r'^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
 STOP=[]
 

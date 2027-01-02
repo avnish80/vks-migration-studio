@@ -26,9 +26,12 @@ const VERIFIABLE: CopyState[] = ['Seeded', 'SeedFailed', 'FinalFailed', 'Copied'
 const RESTING: CopyState[] = ['Ready', 'Seeded', 'SeedFailed', 'FinalFailed'];
 export const RSYNC_STRATEGY = 'Rsync volume copy';
 
-export class CopyError extends Error { constructor(public status: number, message: string) { super(message); } }
+export class CopyError extends Error { constructor(public status: number, message: string, /** A command for the operator that settles it, shown in a box of its own. */ public command?: string) { super(message); } }
 
-export interface CopyOptions { nonRoot: boolean; /** Relax both namespaces' Pod Security to baseline for each attempt, then put it back. */ relaxPodSecurity?: boolean; strategy: 'loadbalancer' | 'nodeport' }
+/** A node name as Kubernetes allows it. */
+export const NODE_NAME = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/;
+
+export interface CopyOptions { nonRoot: boolean; /** Relax both namespaces' Pod Security to baseline for each attempt, then put it back. */ relaxPodSecurity?: boolean; strategy: 'loadbalancer' | 'nodeport'; /** Target nodes the receiving copy Pod must not run on. */ avoidTargetNodes?: string[] }
 const journalFile = (config: Config, copyId: string, attempt: number) => path.join(config.dataDir, 'copies', copyId, String(attempt), 'podsecurity.json');
 interface Receipt { status?: string; reason?: string; warning?: string; sourceClaimUid?: string; targetClaimUid?: string | null; targetCreated?: boolean; [k: string]: unknown }
 
@@ -199,7 +202,7 @@ async function buildRequest(db: DB, config: Config, copy: CopyRecord, phase: Pha
   const side = (s: 'source' | 'target') => ({ context: dataContext(clusters[s].context, copy.namespace), namespace: copy.namespace, claim: copy.claim, clusterUid: clusters[s].uid });
   return {
     kind: 'VolumeCopyRequest', phase, copyId: copy.id, operationId: `c${copy.id.replace(/-/g, '').slice(0, 12)}-${attempt}`,
-    source: side('source'), target: side('target'), createClass: copy.target_class, strategy: opts.strategy, nonRoot: opts.nonRoot, relaxPodSecurity: opts.relaxPodSecurity === true, ...(mirror ? { mirror: true } : {}),
+    source: side('source'), target: side('target'), createClass: copy.target_class, strategy: opts.strategy, nonRoot: opts.nonRoot, relaxPodSecurity: opts.relaxPodSecurity === true, ...(mirror ? { mirror: true } : {}), ...(opts.avoidTargetNodes?.length ? { avoidTargetNodes: opts.avoidTargetNodes } : {}),
     valuesFiles: config.pvMigrateValues ? [config.pvMigrateValues] : [], timeoutSeconds, ...(config.verifyImage ? { verifyImage: config.verifyImage } : {}),
     expect: { ...(copy.source_claim_uid ? { sourceClaimUid: copy.source_claim_uid } : {}), ...(copy.target_claim_uid ? { targetClaimUid: copy.target_claim_uid } : {}) },
   };
@@ -336,6 +339,19 @@ const ACTIONS: Record<CopyState, string[]> = {
   Seeding: [], Finalizing: [], Verifying: [], Copied: ['verify'], Discarded: [],
 };
 
+/**
+ * The end of a copy's log as it is shown: its last lines without the progress reports the copy tool
+ * writes at debug level, which would otherwise be all of it. Only the end of the file is read.
+ */
+export function logEnd(file: string, lines = 40): string[] {
+  const size = fs.statSync(file).size, fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(Math.min(size, 512 * 1024));
+    fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+    return buf.toString('utf8').split(/[\r\n]+/).filter(l => l.trim() && !/^\s*(?:\d\d:\d\d:\d\d\s+)?DBG\b/.test(l)).slice(-lines).map(l => l.slice(0, 400));
+  } finally { fs.closeSync(fd); }
+}
+
 type CopyRow = { id: string; project_id: string; claim_id: string; namespace: string; claim: string; target_class: string; options: string; state: string; detail: string | null; verification?: string | null; attempts: number; seeded_at: string | null; created_at: string; updated_at: string };
 export function copySummary(c: CopyRow) {
   return { id: c.id, projectId: c.project_id, claimId: c.claim_id, namespace: c.namespace, claim: c.claim, targetClass: c.target_class, options: JSON.parse(c.options) as CopyOptions,
@@ -356,7 +372,7 @@ export async function copyView(db: DB, config: Config, copyId: string) {
   let log: string[] = [];
   const latest = attempts[0];
   if (latest) {
-    try { log = fs.readFileSync(path.join(config.dataDir, 'copies', copyId, String(latest.n), 'copy.log'), 'utf8').split('\n').filter(Boolean).slice(-40).map(l => l.slice(0, 400)); } catch { /* no log yet */ }
+    try { log = logEnd(path.join(config.dataDir, 'copies', copyId, String(latest.n), 'copy.log')); } catch { /* no log yet */ }
   }
   return {
     ...copySummary(c), logins, log,

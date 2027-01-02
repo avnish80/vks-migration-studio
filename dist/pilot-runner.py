@@ -2,7 +2,14 @@
 """Explicit-context, create-only one-replica pilot. Recovery cleanup is a separate confirmed operation. No source mutation or automatic rollback."""
 import argparse,copy,datetime,importlib.util,json,os,queue,re,subprocess,sys,threading,time,tempfile,urllib.error,urllib.request,uuid
 from pathlib import Path
-LABEL='migration-studio.openai/pilot-run'
+NEW_LABEL='vks-migration-studio.io/pilot-run'
+# What pilots deployed by earlier versions carry. Their receipt names no label, and they are still observed, inspected and cleaned up by this one.
+OLD_LABEL='migration-studio.openai/pilot-run'
+LABEL=NEW_LABEL
+def label_of(receipt):
+    """The label the pilot of this receipt was deployed with."""
+    global LABEL
+    LABEL=NEW_LABEL if receipt.get('labelKey')==NEW_LABEL else OLD_LABEL
 KINDS={'Deployment':'deployments.apps','Service':'services'}
 spec=importlib.util.spec_from_file_location('pilot_preflight',Path(__file__).with_name('target-preflight.py'));preflight=importlib.util.module_from_spec(spec);spec.loader.exec_module(preflight)
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -248,7 +255,7 @@ def smoke(context,ns,pod,settings):
         if process.stdout:process.stdout.close()
 
 def run(p,context,mode,save,validation=None,confirm='',ack=False):
-    d,ns=validate_plan(p,context);run_id=str(uuid.uuid4());report={'schemaVersion':1,'kind':'PilotExecutionResult','binding':p['binding'],'planRevision':p['planRevision'],'workload':p['workload'],'context':context,'clusterUID':p['preflight']['expectedClusterUID'],'runId':run_id,'mode':mode,'status':'Started','observedAt':now(),'preflightPassed':False,'created':[],'uncertain':[],'rollout':{'status':'NotRun'},'smoke':{'status':'NotRun'},'images':[],'error':'','productionReady':False};save(report)
+    d,ns=validate_plan(p,context);run_id=str(uuid.uuid4());report={'schemaVersion':1,'kind':'PilotExecutionResult','binding':p['binding'],'planRevision':p['planRevision'],'workload':p['workload'],'context':context,'clusterUID':p['preflight']['expectedClusterUID'],'runId':run_id,'labelKey':NEW_LABEL,'mode':mode,'status':'Started','observedAt':now(),'preflightPassed':False,'created':[],'uncertain':[],'rollout':{'status':'NotRun'},'smoke':{'status':'NotRun'},'images':[],'error':'','productionReady':False};save(report)
     try:
         if mode not in ['validate','deploy']:raise ValueError('Choose validate or deploy')
         no_tracking_labels(p)
@@ -297,7 +304,8 @@ def run(p,context,mode,save,validation=None,confirm='',ack=False):
 
 def receipt_scope(p,context,receipt):
     validate_plan(p,context)
-    if not isinstance(receipt,dict) or any(receipt.get(k)!=p[k] for k in ['binding','planRevision','workload']) or receipt.get('schemaVersion')!=1 or receipt.get('kind')!='PilotExecutionResult' or receipt.get('mode')!='deploy' or receipt.get('status') not in ['Started','Failed','Passed'] or receipt.get('context')!=context or receipt.get('clusterUID')!=p['preflight']['expectedClusterUID'] or not re.fullmatch(r'[a-z0-9-]{1,80}',receipt.get('runId','')):raise ValueError('Original deploy receipt must match this plan, context and target cluster')
+    if not isinstance(receipt,dict) or any(receipt.get(k)!=p[k] for k in ['binding','planRevision','workload']) or receipt.get('schemaVersion')!=1 or receipt.get('kind')!='PilotExecutionResult' or receipt.get('mode')!='deploy' or receipt.get('status') not in ['Started','Failed','Passed'] or receipt.get('context')!=context or receipt.get('clusterUID')!=p['preflight']['expectedClusterUID'] or not re.fullmatch(r'[a-z0-9-]{1,80}',receipt.get('runId','')) or receipt.get('labelKey') not in (None,NEW_LABEL):raise ValueError('Original deploy receipt must match this plan, context and target cluster')
+    label_of(receipt)
     expected={(x['kind'],x['metadata']['name'],x['metadata']['namespace']) for x in p['preflight']['manifests']['items']};created=receipt.get('created');uncertain=receipt.get('uncertain',[])
     if not isinstance(created,list) or len(created)>11 or not isinstance(uncertain,list) or len(uncertain)>11:raise ValueError('Invalid deploy receipt object scope')
     seen=set()

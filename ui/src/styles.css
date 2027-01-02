@@ -378,3 +378,17 @@ ul.plain.entries > li.entry { display: flex; flex-wrap: wrap; gap: 6px 24px; ali
 .option .hint { display: block; margin-top: 2px; }
 .checklist .more { margin: 4px 0 0; }
 .checklist .command, .go-back .command { max-width: 110ch; }
+
+/* The open stage's work on a group's page: named, not folded. */
+.eyebrow { margin: 0 0 10px; font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.stage-card > .alert:first-of-type { margin-top: 0; }
+ol.numbered { margin: 8px 0 12px; padding-left: 20px; max-width: 92ch; }
+ol.numbered > li { padding: 3px 0; }
+ol.numbered .command { margin-top: 6px; }
+.alert.stack .command { margin-top: 6px; }
+/* The sync's tables: names and headings stay on one line; a list of passes may use the card's width. */
+table.passes th, table.passes td:first-child { white-space: nowrap; }
+table.passes + .alert { margin-top: 12px; }
+.more-body:has(> table) { max-width: none; }
+table.passes.history td { white-space: nowrap; }
+table.passes.history td.mono:not(:first-child) { white-space: normal; overflow-wrap: anywhere; }

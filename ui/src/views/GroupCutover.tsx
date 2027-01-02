@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { api, type AppGroup } from '../api';
-import { behind, finalCopyNote, progressLine } from './SyncPanel';
+import { behind, finalCopyNote, nodesLine, progressLine } from './SyncPanel';
 import { Command, More } from './parts';
 
 const SOURCES: { value: 'velero' | 'gitops' | 'manual'; label: string; hint: string }[] = [
@@ -59,17 +59,15 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
       <p className="lead">One step at a time. You stop the application on the source and switch traffic; the Studio checks, moves the data and, if you choose so, brings the application up. It stops nothing, deletes nothing and switches no traffic.</p>
       {c && !open && <p>Last cutover: {STATE[c.state] ?? c.state}{c.closedAt ? ` · ${new Date(c.closedAt).toLocaleString()}` : ''}</p>}
       {c?.state === 'Completed' && (
-        <details>
-          <summary>Cleaning up the source afterwards</summary>
+        <More title="Cleaning up the source afterwards">
           <p className="hint">The engine removes nothing on the source; this is the order that works when you do. Remove the application first and wait until it is gone, and only then an operator that manages it: an operator that is removed first leaves its application stuck while it is being deleted. {operators.length > 0 ? `In this group that operator runs ${operators.join(', ')}. ` : ''}Volumes kept by a Retain policy stay until you delete their claims; that removes the source copy of the data, so do it last. Backups this group made in Velero expire on their own; to remove one sooner, create a DeleteBackupRequest for it, which also removes its data from S3.</p>
-        </details>
+        </More>
       )}
       {c && !open && c.rollback.length > 0 && (
-        <details>
-          <summary>Rollback commands of the last cutover, for reference</summary>
+        <More title="Rollback commands of the last cutover, for reference">
           <p className="hint">The engine runs none of these. They remove what runs on the target; Services, ConfigMaps, Secrets and volumes stay there. Whatever was written on the target since it came up is not on the source.</p>
           <Command text={c.rollback.join('\n')} label="Copy the rollback commands" />
-        </details>
+        </More>
       )}
       {!open && held && <p className="hint">{held}</p>}
       {!open && !held && c?.state !== 'Completed' && (
@@ -80,10 +78,23 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
           <div className="actions"><button className="btn" type="button" disabled={!idle} onClick={() => void run(() => post('/cutover', { source }))}>Begin cutover</button><span className="hint">Beginning changes nothing on either cluster: it opens the list of steps. The downtime starts only when you stop the application.</span></div>
         </>
       )}
+      {c?.state === 'Completed' && group.loginRemoveCommand && (
+        <section aria-label="Remove the data logins">
+          <h4>Take the data logins away</h4>
+          <p className="hint">The logins this group's copies used never expire. When nothing more is to be copied or compared for these namespaces, this one command removes their service accounts, tokens and rights on both clusters, and their entries in the engine's kubeconfig. Run it where your admin contexts are, in the folder of this repository. It touches nothing of the application, its namespaces or its volumes; the Studio itself removes nothing.</p>
+          <Command text={group.loginRemoveCommand} />
+          <p className="hint">Keep them if you will move this group once more, below.</p>
+        </section>
+      )}
       {c?.state === 'Completed' && (
         <section aria-label="Start over">
           <h4>Move this group once more</h4>
           <p className="hint">For a test you want to repeat, or an application that was taken back to the source. Starting over keeps the completed cutover on record and treats the group as not moved: what was copied before is out of date, and the group can be synced, rehearsed and cut over again from the beginning. It changes nothing on a cluster.</p>
+          <ol className="numbered hint">
+            <li>Take the application back yourself: remove it from the target and start it on the source again.{c.rollback.length > 0 ? ' The rollback commands of the last cutover, above, do that; the engine runs none of them.' : ''} Whatever was written on the target since it came up is not on the source.</li>
+            <li>Leave the namespaces on the target in place. The data logins' rights live in them: if a namespace was deleted, run the login command on the Data stage again with <span className="mono">--create-target-namespaces</span> before the next copy.</li>
+            <li>Tick the box and start over. The Data stage then begins again with a first pass.</li>
+          </ol>
           <label className="check"><input type="checkbox" checked={removed} onChange={e => setRemoved(e.target.checked)} /> The application no longer runs on the target, and runs on the source again</label>
           <div className="actions"><button className="btn outline" type="button" disabled={!idle || !removed} onClick={() => void run(() => post('/cutover/start-over', { confirmGroup: group.name, targetRemoved: true }), () => setRemoved(false))}>Start over</button><span className="hint">The volumes on the target stay; the next copy brings them up to date and removes what is no longer on the source.</span></div>
         </section>
@@ -108,11 +119,10 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
                   {act?.state === 'Running' && <p role="status">Running… {act.note}</p>}
                   {act && (act.state === 'Refused' || act.state === 'Failed') && s.status !== 'done' && <div className="alert warn" role="status">{act.state === 'Refused' ? 'Refused, nothing was changed: ' : 'Failed: '}{act.note}</div>}
                   {s.key === 'frozen' && s.status !== 'done' && (c.stop?.length ?? 0) > 0 && (
-                    <details open={isNext}>
-                      <summary>Commands to stop it on the source</summary>
+                    <More title="Commands to stop it on the source" open={isNext}>
                       <p className="hint">You run these, in this order; the engine does not. {managed.length > 0 ? 'A line that starts with # names what manages part of this group and would start it again: deal with that first.' : 'If an operator or a GitOps tool manages a workload, stop it there, or it is started again.'}</p>
                       <Command text={(c.stop ?? []).join('\n')} label="Copy the commands to stop it" />
-                    </details>
+                    </More>
                   )}
                   {s.key === 'bringup' && isNext && c.source !== 'velero' && (
                     <p className="hint">Deploy from your own manifests or Git, not from a plain <span className="mono">kubectl get -o yaml</span> of the source: that carries the source's resourceVersion, uid and cluster IP, and an apply over an existing object is refused. Secrets and ConfigMaps are yours to carry; the engine never reads them.</p>
@@ -128,7 +138,7 @@ export function GroupCutover({ group, busy, run, held }: { group: AppGroup; busy
                   {s.key === 'data' && s.status === 'blocked' && step('frozen')?.status === 'done' && (move
                     ? finishing > 0
                       ? <><p role="status">Final copy running: {finishing} volume{finishing === 1 ? '' : 's'} still to finish. Leave the application stopped, and do not start it on the target yet.</p>
-                        <ul className="plain hint">{(group.volumes?.items ?? []).filter(v => v.copy === 'Finalizing' && v.running).map(v => <li key={v.id}><span className="mono">{v.namespace}/{v.name}</span> {progressLine(v.running!)}</li>)}</ul></>
+                        <ul className="plain hint">{(group.volumes?.items ?? []).filter(v => v.copy === 'Finalizing' && v.running).map(v => <li key={v.id}><span className="mono">{v.namespace}/{v.name}</span> {progressLine(v.running!)}{nodesLine(v.running!) ? ` · ${nodesLine(v.running!)}` : ''}</li>)}</ul></>
                       : unprepared > 0 && move.path === '/copies/final'
                       ? <>
                           <p className="hint">{unprepared} volume{unprepared === 1 ? ' was' : 's were'} not synced before, so {unprepared === 1 ? 'it is' : 'they are'} copied in full now, while the application is stopped. The data logins for these namespaces are needed.</p>

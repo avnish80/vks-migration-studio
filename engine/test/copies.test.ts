@@ -6,8 +6,8 @@ import type { FastifyInstance } from 'fastify';
 import type { DB } from '../src/db/index.js';
 import type { JobRunner } from '../src/jobs.js';
 import type { Config } from '../src/config.js';
-import { recoverCopies } from '../src/copy.js';
-import { MAX_FAILURES, passState, syncTick } from '../src/sync.js';
+import { logEnd, recoverCopies } from '../src/copy.js';
+import { MAX_FAILURES, passState, slowPass, syncTick } from '../src/sync.js';
 import { auth, makeApp } from './helpers.js';
 
 const FAKE_KUBECTL = path.resolve('test/fixtures/fake-kubectl.cjs');
@@ -422,22 +422,34 @@ describe('volume copies', () => {
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app']));
     const refused = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
     expect(refused.statusCode).toBe(409);
-    expect(refused.json().message).toBe('The engine has no data login for app (target). Create and add them with: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    expect(refused.json()).toMatchObject({ message: 'The engine has no data login for app (target). Nothing was started. Create and add them with the command below, then start again.', command: 'scripts/group-logins.sh lab-source lab-target app --allow-pod-security' });
     expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
     fs.writeFileSync(path.join(dir, 'contexts.json'), JSON.stringify(['lab-source-data-app', 'lab-target-data-app']));
     // A login that is there but may not do what the chosen way of copying needs is said now, not by a failed pass.
     fs.writeFileSync(path.join(dir, 'lab-source-data-app.admin'), '');
     const lacking = await call('POST', `/api/groups/${gid}/sync`, { relaxPodSecurity: true });
     expect(lacking.statusCode).toBe(409);
-    expect(lacking.json().message).toBe('The data logins are not ready: app (target): may not run the copy. Nothing was started. Run this again, which only updates their rights: scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    // A login whose namespace was deleted answers the same way, so the message names both causes; the command is its own field.
+    expect(lacking.json().command).toBe('scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    expect(lacking.json().message).toMatch(/^The data logins are not ready: app \(target\): may not run the copy\. Nothing was started\. .*its namespace is gone.*--create-target-namespaces\.$/);
+    expect(lacking.json().message).not.toContain('scripts/');
     expect((await call('GET', `/api/projects/${pid}/copies`)).json().items).toEqual([]);
     expect((await view()).loginCommand).toBe('scripts/group-logins.sh lab-source lab-target app --allow-pod-security');
+    // The logins never expire, so the command that takes them away is offered while some exist.
+    expect((await view()).loginRemoveCommand).toBe('scripts/group-logins.sh lab-source lab-target app --remove');
     fs.writeFileSync(path.join(dir, 'lab-target-data-app.admin'), '');
 
     const on = await call('POST', `/api/groups/${gid}/sync`, { intervalMinutes: 15, relaxPodSecurity: true });
     expect(on.statusCode, on.body).toBe(201);
     expect(on.json()).toMatchObject({ state: 'On', intervalMinutes: 15, held: null, asOf: null, volumes: [{ claimId: CLAIM, copy: 'Ready', failures: 0, stuck: false }] });
     expect((await call('POST', `/api/groups/${gid}/sync`, {})).statusCode).toBe(409);
+    // Target nodes the receiving Pod keeps off: set while the sync is on, kept with the copies, lifted by an empty list.
+    expect((await call('POST', `/api/groups/${gid}/sync/placement`, { avoidTargetNodes: ['Not A Node'] })).statusCode).toBe(400);
+    expect((await call('POST', `/api/groups/${gid}/sync/placement`, { avoidTargetNodes: ['node-b', 'node-a', 'node-b'] })).json()).toEqual({ avoidTargetNodes: ['node-a', 'node-b'] });
+    expect((await view()).sync.avoidTargetNodes).toEqual(['node-a', 'node-b']);
+    expect(JSON.parse((await db.selectFrom('copies').select('options').executeTakeFirstOrThrow()).options)).toMatchObject({ relaxPodSecurity: true, avoidTargetNodes: ['node-a', 'node-b'] });
+    expect((await call('POST', `/api/groups/${gid}/sync/placement`, { avoidTargetNodes: [] })).json()).toEqual({ avoidTargetNodes: [] });
+    expect(JSON.parse((await db.selectFrom('copies').select('options').executeTakeFirstOrThrow()).options).avoidTargetNodes).toBeUndefined();
     expect((await call('POST', `/api/groups/${gid}/method`, { method: 'velero-kopia' })).json().message).toContain('Stop the sync');
     const copyId = (await call('GET', `/api/projects/${pid}/copies`)).json().items[0].id;
 
@@ -503,6 +515,13 @@ describe('volume copies', () => {
     expect(again.json().message).toContain('was cut over');
   });
 
+  it('shows the end of a copy log without the progress reports', () => {
+    const file = path.join(dir, 'shown.log');
+    fs.writeFileSync(file, ['$ pv-migrate --source data', '07:27:20 INF    Job pod is running pod=x node=n', ...Array.from({ length: 200 }, (_, i) => `07:29:${String(i % 60).padStart(2, '0')} DBG   ${i},000,000  ${i % 100}%  2.99MB/s  0:53:29 progress.percentage=${i % 100}`), '07:30:00 INF Copied data transferred=2.0GiB', '07:30:00 INF Migration succeeded'].join('\n').replace('0:53:29 progress.percentage=7\n', '0:53:29 progress.percentage=7\r'));
+    expect(logEnd(file)).toEqual(['$ pv-migrate --source data', '07:27:20 INF    Job pod is running pod=x node=n', '07:30:00 INF Copied data transferred=2.0GiB', '07:30:00 INF Migration succeeded']);
+    expect(logEnd(file, 1)).toEqual(['07:30:00 INF Migration succeeded']);
+  });
+
   it('waits longer after each failed pass and stops trying after several', () => {
     const t = (m: number) => new Date(Date.parse('2026-12-24T00:00:00Z') + m * 60_000).toISOString();
     const pass = (status: string, m: number, seconds = 60) => ({ copy_id: 'c', status, started_at: t(m), finished_at: t(m + seconds / 60), receipt: JSON.stringify({ seconds }) });
@@ -515,6 +534,22 @@ describe('volume copies', () => {
     expect(passState([...bad, pass('Passed', 10)], 15, t(0))).toMatchObject({ asOf: t(10), failures: MAX_FAILURES, stuck: true, nextAt: null });
     // Resuming forgets the failures but not how old the target is.
     expect(passState([...bad, pass('Passed', 10)], 15, t(200))).toMatchObject({ asOf: t(10), failures: 0, stuck: false, nextAt: Date.parse(t(200)) });
+    // What a final copy is planned with is the longest of the last three passes that worked, not only the last one.
+    const measured = { copy_id: 'c', status: 'Passed', started_at: t(50), finished_at: t(51), receipt: JSON.stringify({ seconds: 480, bytes: 11_000_000_000, nodes: { source: 'src-1', target: 'tgt-2' } }) };
+    const state = passState([{ copy_id: 'c', status: 'Running', started_at: t(90), finished_at: null, receipt: null }, pass('Passed', 80, 120), pass('Failed', 70), measured, pass('Passed', 40, 660), pass('Passed', 30, 9000)], 15, t(0));
+    expect(state).toMatchObject({ seconds: 120, typicalSeconds: 660 });
+    // The finished passes are listed newest first, with what each receipt measured; a running one is not among them.
+    expect(state.passes).toHaveLength(5);
+    expect(state.passes[0]).toEqual({ startedAt: t(80), status: 'Passed', seconds: 120, bytes: null, sourceNode: null, targetNode: null });
+    expect(state.passes[2]).toEqual({ startedAt: t(50), status: 'Passed', seconds: 480, bytes: 11_000_000_000, sourceNode: 'src-1', targetNode: 'tgt-2' });
+    expect(passState([], 15, t(0))).toMatchObject({ typicalSeconds: null, passes: [] });
+    // A running pass is called slow only once it can be told, and only against a pass that was measured.
+    const now = Date.parse(t(100)), usual = state.passes;   // the measured pass: 11 GB in 480 s, about 23 MB/s
+    expect(slowPass(t(94.5), 1_066_840_860, usual, now)).toEqual({ bytesPerSecond: Math.round(1_066_840_860 / 330), usualBytesPerSecond: Math.round(11_000_000_000 / 480) });
+    expect(slowPass(t(99), 10_000_000, usual, now)).toBeNull();                 // one minute in: too early
+    expect(slowPass(t(94.5), 5_000_000_000, usual, now)).toBeNull();            // 15 MB/s: more than half the usual
+    expect(slowPass(t(94.5), undefined, usual, now)).toBeNull();                // the log reports no amount
+    expect(slowPass(t(94.5), 1_000_000, [state.passes[0]!], now)).toBeNull();   // no pass that was measured
   });
 
   it('cuts over a part of a namespace when the operator deploys the target, but not a shared volume', async () => {

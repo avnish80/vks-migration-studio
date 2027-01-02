@@ -107,7 +107,7 @@ kind: PersistentVolume
 metadata:
   name: ${pv}
   annotations:
-    migration-studio.openai/adopted-from: "${v.ns}/${v.claim}"
+    vks-migration-studio.io/adopted-from: "${v.ns}/${v.claim}"
 spec:
   capacity:
     storage: \${SIZE}
@@ -132,7 +132,7 @@ metadata:
   name: ${claim}
   namespace: ${ns}
   annotations:
-    migration-studio.openai/adopted-from: "${v.ns}/${v.claim}"
+    vks-migration-studio.io/adopted-from: "${v.ns}/${v.claim}"
 spec:
   volumeMode: Filesystem
   accessModes:

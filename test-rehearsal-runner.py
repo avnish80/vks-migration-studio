@@ -105,14 +105,14 @@ d=w.dst()
 # The source gets the objects backup and nothing else; it expires by itself.
 assert w.created('src')==['Backup/studio-reh-abc-objects']
 ob=w.load()['src']['backups']['velero/studio-reh-abc-objects']
-assert ob['spec']['ttl']=='24h0m0s' and ob['spec']['snapshotVolumes'] is False and ob['metadata']['labels']=={'migration-studio.openai/cutover':'r-1'}
+assert ob['spec']['ttl']=='24h0m0s' and ob['spec']['snapshotVolumes'] is False and ob['metadata']['labels']=={'vks-migration-studio.io/cutover':'r-1'}
 # On the target, in this order: snapshot the claims, copy them into the side namespace, cut it off, and only then the objects.
 assert w.created(T)==['Backup/studio-reh-abc-data','Restore/studio-reh-abc-data','NetworkPolicy/migration-studio-rehearsal','Restore/studio-reh-abc-up'],w.created(T)
 b=d['backups']['velero/studio-reh-abc-data']
 assert b['spec']['snapshotVolumes'] is True and b['spec']['snapshotMoveData'] is False and b['spec']['defaultVolumesToFsBackup'] is False,'snapshots only: no volume data goes to S3'
 assert b['spec']['storageLocation']=='own' and b['spec']['includedNamespaces']==['shop'] and 'persistentvolumeclaims' in b['spec']['includedResources'] and 'deployments.apps' not in b['spec']['includedResources']
 # The only snapshot class is not marked for Velero, so the backup names it.
-assert b['metadata']['annotations']=={'velero.io/csi-volumesnapshot-class_csi.vsphere.vmware.com':'snap'} and b['metadata']['labels']=={'migration-studio.openai/rehearsal':'r-1'}
+assert b['metadata']['annotations']=={'velero.io/csi-volumesnapshot-class_csi.vsphere.vmware.com':'snap'} and b['metadata']['labels']=={'vks-migration-studio.io/rehearsal':'r-1'}
 for name in ('studio-reh-abc-data','studio-reh-abc-up'):
     x=d['restores']['velero/'+name]['spec']
     assert x['namespaceMapping']=={'shop':'shop-rehearsal'} and x['includedNamespaces']==['shop'] and x['existingResourcePolicy']=='none',x

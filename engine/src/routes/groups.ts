@@ -5,7 +5,7 @@ import type { Core } from '../core.js';
 import type { DB } from '../db/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { changeSync, DEFAULT_INTERVAL, loginCommand, startSync, syncView } from '../sync.js';
+import { changeSync, DEFAULT_INTERVAL, loginCommand, setPlacement, slowPass, startSync, syncView } from '../sync.js';
 import { claimUids, copiesCountFrom, movedClaims, targetInUse } from '../moved.js';
 import { isGone, latestSourceSnapshot } from '../inventory.js';
 import { getBlob } from '../blobs.js';
@@ -64,7 +64,7 @@ function withOwnSteps(actions: Activity[], cutover: Awaited<ReturnType<typeof cu
 class GroupError extends Error { constructor(public status: number, message: string) { super(message); } }
 const fail = (reply: FastifyReply, e: unknown) => {
   if (e instanceof PilotError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
-  if (e instanceof CopyError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
+  if (e instanceof CopyError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message, ...(e.command ? { command: e.command } : {}) });
   if (e instanceof GroupError) return reply.code(e.status).send({ error: e.status === 404 ? 'NotFound' : e.status === 409 ? 'Conflict' : 'BadRequest', message: e.message });
   throw e;
 };
@@ -136,16 +136,20 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     } catch { /* kubeconfig unreadable: logins are shown as unknown */ }
 
     // A copy that runs now: since when, and how far its log says it is.
-    const parse = (core.modules.progress as { parse: (text: string) => Record<string, number> | null }).parse;
-    const runningCopies = new Map<string, { phase: string; startedAt: string; progress: Record<string, number> | null }>();
+    const { parse, nodes: nodesOf } = core.modules.progress as { parse: (text: string) => Record<string, number> | null; nodes: (text: string) => { source?: string; target?: string } };
+    const runningCopies = new Map<string, { phase: string; startedAt: string; progress: Record<string, number> | null; nodes: { source?: string; target?: string } }>();
     for (const a of await db.selectFrom('copy_attempts').innerJoin('copies', 'copies.id', 'copy_attempts.copy_id').select(['copies.claim_id as claim_id', 'copy_attempts.copy_id as copy_id', 'copy_attempts.n as n', 'copy_attempts.phase as phase', 'copy_attempts.started_at as started_at'])
       .where('copies.project_id', '=', p.id).where('copy_attempts.status', '=', 'Running').execute()) {
-      let progress: Record<string, number> | null = null;
+      let progress: Record<string, number> | null = null, nodes: { source?: string; target?: string } = {};
       try {
         const file = path.join(config.dataDir, 'copies', a.copy_id, String(a.n), 'copy.log'), size = fs.statSync(file).size, fd = fs.openSync(file, 'r');
-        try { const buf = Buffer.alloc(Math.min(size, 16384)); fs.readSync(fd, buf, 0, buf.length, size - buf.length); progress = parse(buf.toString('utf8')); } finally { fs.closeSync(fd); }
+        try {
+          const buf = Buffer.alloc(Math.min(size, 16384)); fs.readSync(fd, buf, 0, buf.length, size - buf.length); progress = parse(buf.toString('utf8'));
+          // Where the copy's Pods run is said once, at the beginning.
+          const head = Buffer.alloc(Math.min(size, 65536)); fs.readSync(fd, head, 0, head.length, 0); nodes = nodesOf(head.toString('utf8'));
+        } finally { fs.closeSync(fd); }
       } catch { progress = null; }   // no log yet
-      runningCopies.set(a.claim_id, { phase: a.phase, startedAt: a.started_at, progress });
+      runningCopies.set(a.claim_id, { phase: a.phase, startedAt: a.started_at, progress, nodes });
     }
     const actions = await lastActions(db, p.id);
     const history = await recentActions(db, p.id);
@@ -161,6 +165,12 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
     for (const g of rows) rehearsals.set(g.id, await rehearsalView(db, g, config.veleroNamespace));
     const syncs = new Map<string, Awaited<ReturnType<typeof syncView>>>();
     for (const g of rows) syncs.set(g.id, await syncView(db, g.id));
+    // A pass that runs at less than half the speed of the last one that worked is said to be slow, once it has run long enough to tell.
+    const runningOf = (groupId: string, claimId: string) => {
+      const r = runningCopies.get(claimId);
+      if (!r) return null;
+      return { ...r, slow: slowPass(r.startedAt, r.progress?.bytes, syncs.get(groupId)?.volumes.find(v => v.claimId === claimId)?.passes ?? []) };
+    };
     const grouped = new Set(memberRows.map(m => m.resource_id));
     const applications = workloads.filter(w => !isGone(w, latest) && effectivePlatform(w.platform, w.platform_override) === null);
     return {
@@ -194,10 +204,12 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
           volumes: {
             count: mine.length, gib: Math.round(mine.reduce((n, v) => n + (v.gib ?? 0), 0) * 10) / 10, decided: mine.filter(v => decided.has(v.id)).length,
             byMethod: count(methodOf), copies: count(v => copyOf(g.id, v.id) ?? 'No copy'),
-            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyOf(g.id, v.id), running: runningCopies.get(v.id) ?? null })),
+            items: mine.map(v => ({ id: v.id, namespace: v.namespace, name: v.name, gib: v.gib, method: methodOf(v), suggested: !decidedMethod.has(v.id), decided: decided.has(v.id), copy: copyOf(g.id, v.id), running: runningOf(g.id, v.id) })),
           },
           cutover: cutovers.get(g.id) ?? null, rehearsal: rehearsals.get(g.id) ?? null, sync: syncs.get(g.id) ?? null,
           loginCommand: clusters.source && clusters.target && copyNamespaces.length ? loginCommand(clusters.source, clusters.target, copyNamespaces, true) : null,
+          // The logins never expire: once the group is done, this takes them away again.
+          loginRemoveCommand: clusters.source && clusters.target && copyNamespaces.length && contexts && copyNamespaces.some(ns => contexts!.has(dataContext(clusters.source!, ns)) || contexts!.has(dataContext(clusters.target!, ns))) ? `scripts/group-logins.sh ${clusters.source} ${clusters.target} ${copyNamespaces.join(',')} --remove` : null,
           logins: copyNamespaces.flatMap(ns => (['source', 'target'] as const).map(side => {
             const cluster = clusters[side];
             const context = cluster ? dataContext(cluster, ns) : null;
@@ -285,13 +297,22 @@ export function groupRoutes(app: FastifyInstance, db: DB, core: Core, config: Co
 
   /** Keep the group's direct-copy volumes in sync until the switch: prepares what is missing, then repeats the copy on a schedule. */
   const interval = { type: 'integer', minimum: 5, maximum: 1440 } as const;
-  app.post<{ Params: { gid: string }; Body: { intervalMinutes?: number; nonRoot?: boolean; relaxPodSecurity?: boolean; strategy?: 'loadbalancer' | 'nodeport' } }>('/api/groups/:gid/sync', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { intervalMinutes: interval, nonRoot: { type: 'boolean' }, relaxPodSecurity: { type: 'boolean' }, strategy: { type: 'string', enum: ['loadbalancer', 'nodeport'] } } } },
+  const nodeNames = { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$' } } as const;
+  app.post<{ Params: { gid: string }; Body: { intervalMinutes?: number; nonRoot?: boolean; relaxPodSecurity?: boolean; strategy?: 'loadbalancer' | 'nodeport'; avoidTargetNodes?: string[] } }>('/api/groups/:gid/sync', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { intervalMinutes: interval, nonRoot: { type: 'boolean' }, relaxPodSecurity: { type: 'boolean' }, strategy: { type: 'string', enum: ['loadbalancer', 'nodeport'] }, avoidTargetNodes: nodeNames } } },
   }, async (request, reply) => {
     const g = await group(request.params.gid); if (!g) return noGroup(reply);
     const b = request.body ?? {};
     if (b.nonRoot && b.relaxPodSecurity) return reply.code(400).send({ error: 'BadRequest', message: 'Choose either to run without root or to relax Pod Security, not both.' });
-    try { await startSync(db, core, config, g, b.intervalMinutes ?? DEFAULT_INTERVAL, { nonRoot: b.nonRoot ?? false, relaxPodSecurity: b.relaxPodSecurity ?? false, strategy: b.strategy ?? 'loadbalancer' }); return reply.code(201).send(await syncView(db, g.id)); }
+    try { await startSync(db, core, config, g, b.intervalMinutes ?? DEFAULT_INTERVAL, { nonRoot: b.nonRoot ?? false, relaxPodSecurity: b.relaxPodSecurity ?? false, strategy: b.strategy ?? 'loadbalancer', ...(b.avoidTargetNodes?.length ? { avoidTargetNodes: [...new Set<string>(b.avoidTargetNodes)].sort() } : {}) }); return reply.code(201).send(await syncView(db, g.id)); }
+    catch (e) { return fail(reply, e); }
+  });
+  /** Which target nodes the receiving copy Pod keeps off, from the next pass on. */
+  app.post<{ Params: { gid: string }; Body: { avoidTargetNodes: string[] } }>('/api/groups/:gid/sync/placement', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['avoidTargetNodes'], properties: { avoidTargetNodes: nodeNames } } },
+  }, async (request, reply) => {
+    const g = await group(request.params.gid); if (!g) return noGroup(reply);
+    try { return { avoidTargetNodes: await setPlacement(db, g, request.body.avoidTargetNodes) }; }
     catch (e) { return fail(reply, e); }
   });
   for (const what of ['pause', 'resume', 'stop'] as const) {

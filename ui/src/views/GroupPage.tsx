@@ -64,7 +64,7 @@ export function GroupPage({ projectId, projectName, snapshotId, groupId, applica
   };
   const show = (to: GroupPageStage) => { setChosen(to); setTab('steps'); setTimeout(() => document.getElementById('stage-work')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }), 0); };
   const chosenAll = group.volumes.count > 0 && group.volumes.decided >= group.volumes.count, cutOver = group.cutover?.state === 'Completed';
-  const adviser = stage === 'data' && group.volumes.count > 0 && !cutOver && <MethodAdviser groupId={groupId} collapsed={chosenAll} measuredSeconds={Math.max(0, ...(group.sync?.volumes ?? []).map(v => v.seconds ?? 0)) || null} refresh={JSON.stringify(group.volumes.byMethod)} onDecided={reload} />;
+  const adviser = stage === 'data' && group.volumes.count > 0 && !cutOver && <MethodAdviser groupId={groupId} collapsed={chosenAll} measuredSeconds={Math.max(0, ...(group.sync?.volumes ?? []).map(v => v.typicalSeconds ?? v.seconds ?? 0)) || null} refresh={JSON.stringify(group.volumes.byMethod)} onDecided={reload} />;
   // Older engines report only the last action.
   const activity = group.history?.length ? group.history : last ? [{ id: last.id, kind: last.kind, state: last.state, at: last.at, note: last.note }] : [];
   // The final copy's action is over once its checks passed and the copies were started; what counts is the copies.

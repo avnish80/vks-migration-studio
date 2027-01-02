@@ -107,6 +107,21 @@ describe('group cutover', () => {
     expect(screen.queryByText('Record the rollback')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Begin cutover' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Start over' })).toBeTruthy();
+    // Starting over says what comes first, and that the target namespaces stay.
+    expect(screen.getByText(/Leave the namespaces on the target in place/)).toBeTruthy();
+    expect(screen.queryByText('Take the data logins away')).toBeNull();
+  });
+
+  it('offers the command that takes the data logins away once the group is cut over', () => {
+    const remove = 'scripts/group-logins.sh lab-source lab-target shop --remove';
+    const { unmount } = render(<GroupCutover group={{ ...base, loginRemoveCommand: remove, cutover: cutover({ state: 'Completed', closedAt: '2026-12-21T02:00:00Z' }) } as AppGroup} busy={false} run={run} />);
+    expect(screen.getByText('Take the data logins away')).toBeTruthy();
+    expect(screen.getByText(remove)).toBeTruthy();
+    expect(screen.getByRole('button', { name: `Copy command: ${remove}` })).toBeTruthy();
+    unmount();
+    // Not while the cutover is still open: the final copy needs them.
+    render(<GroupCutover group={{ ...base, loginRemoveCommand: remove, cutover: cutover({ steps: [step('frozen', 'Application stopped on the source', 'ready')] }) } as AppGroup} busy={false} run={run} />);
+    expect(screen.queryByText('Take the data logins away')).toBeNull();
   });
 
   it('gives the commands to stop the source at the step that needs them, and lists a Service that is reachable inside the cluster only', () => {

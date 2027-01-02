@@ -32,7 +32,7 @@ _spec=importlib.util.spec_from_file_location('cutover_runner',str(Path(__file__)
 C=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(C)
 V=C.V;Refused,Kubectl,get,kubectl,NAME=V.Refused,V.Kubectl,V.get,V.kubectl,V.NAME
 
-LABEL='migration-studio.openai/rehearsal'
+LABEL='vks-migration-studio.io/rehearsal'
 SUFFIX='-rehearsal'
 POLICY='migration-studio-rehearsal'
 SNAPSHOT_MARK='velero.io/csi-volumesnapshot-class'
