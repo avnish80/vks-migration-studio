@@ -315,6 +315,13 @@ r,args,_=run('copy',req(mirror=True),live,env={'FAKE_ACT':'say:'+said})
 assert r['status']=='Passed' and r['bytes']==2157327132 and r['nodes']=={'source':'source-node-1','target':'target-node-2'},r
 assert args[args.index('--log-level')+1]=='debug' and not any(' DBG ' in l for l in r['logTail']) and any('Migration succeeded' in l for l in r['logTail']),r
 
+# pv-migrate reports progress for every file: the log keeps about one report a second and always the last one.
+many='\n'.join(['07:27:20 INF    Job pod is running pod=r node=source-node-1']+['07:29:01 DBG   %d,000  %d%%    2.99MB/s    0:00:09 progress.transferred=%d000 progress.total=500000 progress.percentage=%d'%(i,i//5,i,i//5) for i in range(1,501)]+['07:30:00 INF Migration succeeded'])
+r,args,_=run('copy',req(mirror=True),live,env={'FAKE_ACT':'say:'+many})
+kept=[l for l in (last_dir/'copy.log').read_text().splitlines() if ' DBG ' in l]
+assert r['status']=='Passed' and 1<=len(kept)<=5 and 'progress.percentage=100' in kept[-1] and r['bytes']==500000,(len(kept),r.get('bytes'))
+assert (last_dir/'copy.log').read_text().splitlines()[-1].endswith('Migration succeeded')
+
 # The receiving Pod is kept off the nodes the operator named; a name that is not a node name is refused.
 r,args,_=run('copy',req(avoidTargetNodes=['target-node-2','target-node-3']),live)
 values=[args[i+1] for i,a in enumerate(args) if a=='--helm-values']

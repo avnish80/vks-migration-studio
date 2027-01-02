@@ -23,7 +23,7 @@ Rules this runner keeps:
     for the length of one copy and then put back. What was there before is written to a journal
     first, so it can be put back even if this process dies.
 """
-import argparse,datetime,decimal,json,os,re,signal,subprocess,sys,time
+import argparse,datetime,decimal,json,os,re,signal,subprocess,sys,time,threading
 from pathlib import Path
 
 LABEL='vks-migration-studio.io/copy'
@@ -380,23 +380,41 @@ def migrate_args(r,facts,delete_extraneous):
     return args
 
 STOP=[]
+REPORT=re.compile(rb'^\s*(?:\d\d:\d\d:\d\d\s+)?DBG\b.*progress\.percentage=')
+def keep(stream,out,every=1.0):
+    """Writes pv-migrate's output to the log. It reports progress for every file it sends: of those lines one a
+    second is kept, and always the last, or a volume of many small files would fill the disk with its own log."""
+    held=None;last=0.0
+    def write(line):out.write(line);out.flush()
+    for line in iter(stream.readline,b''):
+        if REPORT.match(line):
+            if time.monotonic()-last>=every:write(line);last=time.monotonic();held=None
+            else:held=line
+            continue
+        if held:write(held);held=None
+        write(line)
+    if held:write(held)
+
 def run_migrate(binary,args,log,timeout):
     """Runs pv-migrate with its output in the log file. Returns (exit code, why it was stopped or None)."""
     with open(log,'ab') as out:
         out.write(('$ pv-migrate '+' '.join(args)+'\n').encode())
         out.flush()
-        try:proc=subprocess.Popen([binary]+args,stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
+        try:proc=subprocess.Popen([binary]+args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
         except FileNotFoundError:raise Refused('pv-migrate is not installed where the engine runs.')
-        deadline=time.time()+timeout
-        while True:
-            try:return proc.wait(timeout=0.5),None
-            except subprocess.TimeoutExpired:
-                if not STOP and time.time()<deadline:continue
-            why='stopped' if STOP else 'timeout'
-            proc.send_signal(signal.SIGTERM)   # pv-migrate removes its temporary objects on SIGTERM
-            try:proc.wait(timeout=180)
-            except subprocess.TimeoutExpired:proc.kill();proc.wait()
-            return proc.returncode,why
+        pump=threading.Thread(target=keep,args=(proc.stdout,out),daemon=True);pump.start()
+        try:
+            deadline=time.time()+timeout
+            while True:
+                try:return proc.wait(timeout=0.5),None
+                except subprocess.TimeoutExpired:
+                    if not STOP and time.time()<deadline:continue
+                why='stopped' if STOP else 'timeout'
+                proc.send_signal(signal.SIGTERM)   # pv-migrate removes its temporary objects on SIGTERM
+                try:proc.wait(timeout=180)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+                return proc.returncode,why
+        finally:pump.join(timeout=15)   # the log is complete before it is read and closed
 
 RSYNC_END=re.compile(r'rsync (?:error|warning): .*\(code (\d+)\)')
 def rsync_codes(log):
