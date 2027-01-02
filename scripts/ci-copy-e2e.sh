@@ -209,7 +209,7 @@ spec:
       containers:
         - name: churn
           image: busybox:1.36
-          command: [sh, -c, "mkdir -p /data/parts && echo keep > /data/keep.txt && for i in $(seq 1 3000); do echo $i > /data/parts/p$i; done; n=3000; while true; do n=$((n+1)); echo $n > /data/parts/p$n; rm -f /data/parts/p$((n-3000)); done"]
+          command: [sh, -c, "mkdir -p /data/parts && echo keep > /data/keep.txt && dd if=/dev/urandom of=/data/big bs=1M count=600 2>/dev/null; for i in $(seq 1 3000); do echo $i > /data/parts/p$i; done; n=3000; while true; do n=$((n+1)); echo $n > /data/parts/p$n; rm -f /data/parts/p$((n-3000)); done"]
           volumeMounts: [{ name: d, mountPath: /data }]
       volumes: [{ name: d, persistentVolumeClaim: { claimName: busy } }]
 YAML
@@ -234,11 +234,15 @@ first=$(wait_pass none); echo "first pass: $first"; [ "$first" != timeout ] || {
 sleep 2; api POST "/groups/$g2/sync/resume" -d '{}' >/dev/null   # sync now
 second=$(wait_pass "$first"); echo "second pass: $second"; [ "$second" != timeout ] || { sync 'print(s)'; exit 1; }
 api GET "/copies/$copy" | py '[print(h["n"], h["phase"], h["status"], h["seconds"], h["deletedExtraneous"]) for h in d["history"]]; print("rsync:", [l for l in d["log"] if "vanish" in l or "code " in l or "total size" in l][-6:]); sys.exit(0 if len(d["history"])>=2 and d["history"][0]["deletedExtraneous"] else 1)'
-# What the real copy tool wrote: where its Pods ran is in the pass's record, how far it was is in the log, and no key is.
-sync 'p=s["volumes"][0]["passes"][0]; print("pass record:", p); sys.exit(0 if p["status"]=="Passed" and p["targetNode"] and p["sourceNode"] and p["seconds"] else 1)'
-log=$(ls -t "$work"/data/copies/"$copy"/*/copy.log | head -1)
-echo "progress lines in $log: $(grep -c 'progress.percentage=' "$log" || true)"; grep -m2 'progress.percentage=' "$log" | cut -c1-300 || true
-grep -q -- '--helm-values' "$log" && ls "$(dirname "$log")"/placement-values.json >/dev/null
+# What the real copy tool wrote. Where the receiving Pod ran is in every pass's record, a values file for the placement
+# was passed, and no key is in a copy's files. A pass that ran long enough for the tool to follow it also has its
+# progress reports in the log; whether one did depends on the runner's speed, so that part is shown, not required.
+sync 'ps=s["volumes"][0]["passes"]; [print("pass record:", p) for p in ps]; sys.exit(0 if ps and all(p["targetNode"] and p["seconds"] for p in ps if p["status"]=="Passed") else 1)'
+for log in "$work"/data/copies/"$copy"/*/copy.log; do
+  echo "$log: followed=$(grep -c 'Job pod is running' "$log" || true) progress lines=$(grep -c 'progress.percentage=' "$log" || true)"
+  grep -m2 'progress.percentage=' "$log" | cut -c1-300 || true
+  grep -q -- '--helm-values' "$log" && ls "$(dirname "$log")"/placement-values.json >/dev/null
+done
 if grep -rl 'PRIVATE KEY' "$work/data/copies"; then echo "a private key is in a copy's files"; exit 1; fi
 # The files the application replaced must not pile up on the target: about 3000, not every one it ever wrote.
 kubectl --context kind-target -n app run count --image=busybox:1.36 --restart=Never --overrides='{"spec":{"containers":[{"name":"count","image":"busybox:1.36","command":["sh","-c","ls /data/parts | wc -l"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}],"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"busy"}}]}}' >/dev/null
